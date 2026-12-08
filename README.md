@@ -215,6 +215,21 @@ pip install -e "maestro_review/"
 maestro-review --repo owner/repo --pr 42
 ```
 
+## Support & hire
+
+If this project saves you time, you can support its maintenance:
+
+- **[Support my open-source AI tools](https://buy.stripe.com/6oUaEQ2Rq0dScUyerDebu00)**: pay what you want, from $1.
+
+Want help putting AI review and agents to work on your own code?
+
+- **[AI PR review setup for your repo, $99](https://buy.stripe.com/14AfZabnWgcQg6KfvHebu01)**: I install and tune
+  [answerable-ai-review](https://github.com/thomas-sodon/answerable-ai-review) on your GitHub repository.
+- **[30-minute Claude agent consult, $49](https://buy.stripe.com/4gM3coajS1hW2fU3MZebu02)**: Claude Agent SDK, Claude Code
+  workflows, or agent design.
+
+Payments are processed by Stripe. After a purchase I email you within one business day.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
