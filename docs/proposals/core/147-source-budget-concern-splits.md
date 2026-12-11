@@ -70,7 +70,7 @@ is announced before anyone reaches it.
 
 ## Production Evidence
 
-Source: `$DATA_DIR` = `/opt/maestro/data` (host bind-mount of `maestro-loop`), read-only, plus `git log` on `main`. The guard landed in `16f6cec9` on 2026-09-16, so the **measurement window is 2026-09-16 → 2026-10-06 (21 days)** unless stated otherwise.
+Source: `$DATA_DIR` = `/home/maestro/maestro/data` (host bind-mount of `maestro-loop`), read-only, plus `git log` on `main`. The guard landed in `16f6cec9` on 2026-09-16, so the **measurement window is 2026-09-16 → 2026-10-06 (21 days)** unless stated otherwise.
 
 - **Repo churn caused by the pin (git, 21 days).** 23 commits touched `tests/test_source_file_size.py`. 18 commits on `main`'s ancestry have a message about staying under or re-pinning the size pin. **12 of those are pure compliance commits with no feature content**: `62aa8571`, `87139dd0`, `5ebd705d`, `30fa8213`, `c8a4ab70`, `1abc661c`, `b7db289d`, `69ec9d73`, `3b58bc6a`, `5b950c45`, `b07dabed`, `8761f938`. That is one every ~1.75 days. Of 128 non-merge commits touching `maestro/agent.py`, 14 also had to edit the size test.
 - **The shrink-only guarantee was broken twice by procedure.** `b7db289d` and `69ec9d73` both *raised* the `agent.py` pin (724_796 → 724_805 → 724_814) to absorb a merge with `main`. This is the merge race in its plainest form.
@@ -81,7 +81,7 @@ Source: `$DATA_DIR` = `/opt/maestro/data` (host bind-mount of `maestro-loop`), r
   -                reset_wait and get_warning_hold_resets_at(),
   +                "Warning hold probe %d: sleeping %ds", probe_attempt + 1, probe_sleep
   ```
-- **A loop PR stalled on it (`task_history.jsonl`, `messages.jsonl`).** PR #3971 was open from 2026-09-19 to 2026-09-23 (4.5 days) and took **4 remediation laps, all `partial`**. It went red on the guard twice. The first time was `maestro/agent.py` +62 B on 09-19. The second was `tests/test_audit_checks.py` +3,005 B on 09-23, introduced by an *unrelated* task's commit on the shared branch. PR #3972 lost a lap on 09-19 to a merge-introduced +116 B breach. On 09-19 the operator asked whether the agent was stuck and why no new PRs had appeared (task `8a23588cc2d7`). The answer was:
+- **A loop PR stalled on it (`task_history.jsonl`, `messages.jsonl`).** PR #3971 was open from 2026-09-19 to 2026-09-23 (4.5 days) and took **4 remediation laps, all `partial`**. It went red on the guard twice. The first time was `maestro/agent.py` +62 B on 09-19. The second was `tests/test_audit_checks.py` +3,005 B on 09-23, introduced by an *unrelated* task's commit on the shared branch. PR #3972 lost a lap on 09-19 to a merge-introduced +116 B breach. On 09-19 the operator asked "Are you stuck on something? Why no new PRs from you?" (task `8a23588cc2d7`). The answer was:
   ```
   It's blocked by ONE deterministic red CI check:
     tests/test_source_file_size.py::test_pinned_file_may_only_shrink[maestro/agent.py]

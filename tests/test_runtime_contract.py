@@ -531,7 +531,9 @@ def test_distribution_entries_match_gate_environment_siblings() -> None:
         (e.name, e.submodule) for e in load_contract().entries
         if e.kind == "distribution"
     }
-    assert declared == set(gate_environment._SIBLINGS)
+    assert declared == set(gate_environment._SIBLINGS) | set(
+        gate_environment._PINNED_DEV_DEPENDENCIES
+    )
 
 
 @pytest.mark.parametrize("prefix", EXTERNAL_MCP_PREFIXES)

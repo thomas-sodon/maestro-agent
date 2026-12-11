@@ -1,8 +1,8 @@
 """evolve() spends nothing until a gap issue fuels it (proposal 155 step 4).
 
 The zero-SDK self-health detectors run first, then fuel selection, then — for
-any fuel but a red gate — the WIP-primacy and pre-mint gates. A refused or
-fuel-less tick awaits neither ``introspect`` nor the priced planner, and no
+any fuel but a red gate — WIP primacy, all inside ``admit_mint``. A refused or
+fuel-less tick never awaits the priced planner, and no
 tick runs the quality-gate subprocess (its only reader, reflect, is deleted).
 """
 
@@ -26,25 +26,8 @@ def _stub_common(agent, monkeypatch, fuel=None) -> None:  # type: ignore[no-unty
         self_health, "select_fuel", MagicMock(return_value=FuelSelection(selected=fuel)),
     )
     agent.evolution.run_quality_gates = MagicMock()  # type: ignore[method-assign]
-    agent.consciousness.introspect = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.propose_plan = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
-
-
-@pytest.mark.asyncio
-async def test_pre_mint_refusal_skips_the_planner(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    agent = make_agent()
-    _stub_common(agent, monkeypatch, make_fuel(owner_id=_BUDGET))
-    agent._wip_owns_slot = MagicMock(return_value=False)  # type: ignore[method-assign]
-    agent._pre_mint_generation_verdict = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(admit=False, reason="saturated"),
-    )
-
-    await agent.evolve()
-
-    agent.consciousness.introspect.assert_not_awaited()
-    agent.evolution.propose_plan.assert_not_awaited()
-    agent.evolution.run_quality_gates.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -52,29 +35,23 @@ async def test_wip_owned_slot_skips_the_planner(make_agent, monkeypatch) -> None
     agent = make_agent()
     _stub_common(agent, monkeypatch, make_fuel(owner_id=_BUDGET))
     agent._wip_owns_slot = MagicMock(return_value=True)  # type: ignore[method-assign]
-    agent._pre_mint_generation_verdict = MagicMock(return_value=None)  # type: ignore[method-assign]
 
     await agent.evolve()
 
     agent.evolution.propose_plan.assert_not_awaited()
-    agent._pre_mint_generation_verdict.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_gate_fuel_is_planned_while_wip_owns_the_slot(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """A3: a maestro:gate issue bypasses WIP primacy and the pre-mint gate."""
+    """A3: a maestro:gate issue bypasses WIP primacy."""
     agent = make_agent()
     _stub_common(agent, monkeypatch, make_fuel())
     agent._wip_owns_slot = MagicMock(return_value=True)  # type: ignore[method-assign]
-    agent._pre_mint_generation_verdict = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(admit=False, reason="saturated"),
-    )
 
     await agent.evolve()
 
     agent.evolution.propose_plan.assert_awaited_once()
     agent.evolution.run_quality_gates.assert_not_called()
-    agent.consciousness.introspect.assert_not_awaited()
 
 
 @pytest.mark.asyncio

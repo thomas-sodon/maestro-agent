@@ -30,7 +30,6 @@ _SMOKE_SKIPPED_PHASES = (
     "implement_approved_plans",
     "check_merged_plans",
     "process_rejected_plans",
-    "generate_task",
     "evolve",
     "dream",
 )

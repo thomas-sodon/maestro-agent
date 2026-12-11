@@ -52,7 +52,6 @@ def _default_work_target() -> WorkTarget:
         gate_source_path="maestro/",
         gate_tests_path="tests/",
         gate_lint_extra_paths=("scripts/",),
-        task_framing="self_evolution",
         focus_profile="self_evolution",
     )
 
@@ -379,7 +378,6 @@ def test_build_gate_commands_honours_overridden_atoms() -> None:
         gate_source_path="widget/",
         gate_tests_path="widget_tests/",
         gate_lint_extra_paths=(),
-        task_framing="external_delivery",
         focus_profile="external_delivery",
     )
     assert build_gate_commands(target) == (
@@ -687,33 +685,29 @@ def test_gate_check_registered_in_cli_handlers() -> None:
 
 
 def test_build_sibling_gate_commands_mirrors_the_ci_package_quality_job() -> None:
-    """The six sibling entries name both packages with their CI cwd.
+    """The three sibling entries name the package with its CI cwd.
 
-    CI's ``package-quality`` job runs three ``maestro_review`` gates from the
-    repo root and three ``maestro_sdk`` gates under ``working-directory:
-    maestro_sdk``; the local mirror must carry that split, or a green here is
-    still not CI-faithful.
+    CI's ``package-quality`` job runs three ``maestro_sdk`` gates under
+    ``working-directory: maestro_sdk``; the local mirror must carry that cwd, or
+    a green here is still not CI-faithful.
     """
     entries = build_sibling_gate_commands()
 
     assert [name for name, _argv, _cwd in entries] == [
-        "ruff:maestro_review",
-        "mypy:maestro_review",
-        "pytest:maestro_review",
         "ruff:maestro_sdk",
         "mypy:maestro_sdk",
         "pytest:maestro_sdk",
     ]
     assert [cwd for _name, _argv, cwd in entries] == [
-        None, None, None, "maestro_sdk", "maestro_sdk", "maestro_sdk",
+        "maestro_sdk", "maestro_sdk", "maestro_sdk",
     ]
     assert [argv[0] for _name, argv, _cwd in entries] == [
-        "ruff", "mypy", "pytest", "ruff", "mypy", "pytest",
+        "ruff", "mypy", "pytest",
     ]
 
 
-def test_run_gate_check_full_invokes_all_nine_gates() -> None:
-    """``full=True`` fans out to the three maestro gates plus the six sibling ones."""
+def test_run_gate_check_full_invokes_all_six_gates() -> None:
+    """``full=True`` fans out to the three maestro gates plus the three sibling ones."""
     with patch(
         "maestro.gate_check.subprocess.run",
         return_value=_completed(0),
@@ -724,19 +718,16 @@ def test_run_gate_check_full_invokes_all_nine_gates() -> None:
         "ruff",
         "mypy",
         "pytest",
-        "ruff:maestro_review",
-        "mypy:maestro_review",
-        "pytest:maestro_review",
         "ruff:maestro_sdk",
         "mypy:maestro_sdk",
         "pytest:maestro_sdk",
     ]
-    assert mock_run.call_count == 9
+    assert mock_run.call_count == 6
     assert result.aggregate == 0
 
 
 def test_run_gate_check_full_passes_each_siblings_cwd() -> None:
-    """The three ``maestro_sdk`` gates run under that directory; the rest at root."""
+    """The three ``maestro_sdk`` gates run under that directory."""
     with patch(
         "maestro.gate_check.subprocess.run",
         return_value=_completed(0),
@@ -745,7 +736,7 @@ def test_run_gate_check_full_passes_each_siblings_cwd() -> None:
 
     sibling_calls = mock_run.call_args_list[3:]
     assert [call.kwargs["cwd"] for call in sibling_calls] == [
-        None, None, None, "maestro_sdk", "maestro_sdk", "maestro_sdk",
+        "maestro_sdk", "maestro_sdk", "maestro_sdk",
     ]
 
 
@@ -831,7 +822,7 @@ def test_run_gate_check_full_widens_the_json_payload() -> None:
 
     payload = json.loads(format_gate_check_json(result))
     assert payload["pytest:maestro_sdk"] == 0
-    assert payload["ruff:maestro_review"] == 0
+    assert payload["ruff:maestro_sdk"] == 0
     assert payload["passed"] is True
 
 
@@ -852,7 +843,7 @@ def test_run_gate_check_full_false_is_byte_identical_to_today() -> None:
     ]
 
 
-def test_run_gate_check_full_holds_one_slot_for_all_nine_gates() -> None:
+def test_run_gate_check_full_holds_one_slot_for_all_six_gates() -> None:
     """The sibling gates run inside the same lease slot, not a second one."""
     entered = 0
 
@@ -904,15 +895,15 @@ def test_cmd_gate_check_breakdown_aligns_package_qualified_names(
     """The breakdown column is wide enough for the sibling gate names."""
     from maestro.cli import cmd_gate_check
 
-    result = GateCheckResult({"ruff": 0, "pytest:maestro_review": 1})
+    result = GateCheckResult({"ruff": 0, "pytest:maestro_sdk": 1})
     with patch(
         "maestro.gate_check.run_gate_check", return_value=result
     ), pytest.raises(SystemExit):
         cmd_gate_check(argparse.Namespace(full=True), _gate_config())
 
     out = capsys.readouterr().out
-    assert "  pytest:maestro_review  FAIL (exit 1)" in out
-    assert "failing: pytest:maestro_review" in out
+    assert f"  {'pytest:maestro_sdk':<22} FAIL (exit 1)" in out
+    assert "failing: pytest:maestro_sdk" in out
 
 
 def test_gate_check_full_flag_parsed_and_dispatched(
@@ -1017,7 +1008,7 @@ def test_sibling_gate_commands_match_the_ci_package_quality_job() -> None:
     """The local sibling mirror is pinned to the CI job it claims to reproduce.
 
     ``--full`` exists for one reason: a local green must mean CI's
-    ``package-quality`` job is green too. Pinning the six literals to themselves
+    ``package-quality`` job is green too. Pinning the three literals to themselves
     would let a workflow edit — a new gate step, a dropped one, a changed path
     atom or ``working-directory`` — silently desync the mirror while every test
     still passed. This guard reads the workflow itself, so that edit fails here.
@@ -1030,7 +1021,7 @@ def test_sibling_gate_commands_match_the_ci_package_quality_job() -> None:
 
     # Non-vacuity: a renamed job or a parser drift must not empty the CI side
     # and make the comparison below trivially true.
-    assert len(ci_rows) == 6
+    assert len(ci_rows) == 3
     assert local_rows == ci_rows
 
 
@@ -1043,7 +1034,7 @@ def test_package_quality_parser_detects_a_desynced_mirror() -> None:
     """
     assert _normalize_gate_args(["check", "src/", "tests/", "-v"]) == ["check", "src", "tests"]
     assert _normalize_gate_args(["tests", "--no-cov"]) != _normalize_gate_args(["tests"])
-    assert _normalize_gate_args(["maestro_review"]) != _normalize_gate_args(["maestro_sdk"])
+    assert _normalize_gate_args(["maestro_other"]) != _normalize_gate_args(["maestro_sdk"])
 
 
 # ── refresh_runnability_verdict: the agent-free evidence assembly (133 step 9) ──

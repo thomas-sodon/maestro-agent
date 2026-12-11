@@ -306,3 +306,16 @@ def test_section_between_raises_assertion_error_on_missing_marker() -> None:
         _section_between(text, "ZZZ_MISSING_START", "beta")
     with pytest.raises(AssertionError):
         _section_between(text, "alpha", "ZZZ_MISSING_END")
+
+
+def test_fuel_label_is_human_opt_in() -> None:
+    """``--fuel`` adds ``gap:maestro`` only on a human's typed opt-in, never otherwise."""
+    doc = _RCA_DOC.read_text(encoding="utf-8")
+    flag_line = next(line for line in doc.splitlines() if line.startswith("- `--fuel`"))
+    assert "human-typed only" in flag_line
+    assert "gap:maestro" in flag_line
+    rule = next(line for line in doc.splitlines() if "**`--fuel` (human opt-in).**" in line)
+    assert '--label "gap:maestro"' in rule
+    assert "root cause is unidentified" in rule
+    assert "designed refusal" in rule
+    assert "Never add it otherwise." in rule

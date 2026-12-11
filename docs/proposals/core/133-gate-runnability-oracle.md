@@ -143,7 +143,7 @@ owning width, deadline and scope) restores the flow.
 
 ## Production Evidence
 
-Live data read from `$DATA_DIR = /opt/maestro/data` (the loop
+Live data read from `$DATA_DIR = /home/maestro/maestro/data` (the loop
 container's `/workspace/data` bind-mount, resolved via `docker inspect`), all
 reads strictly read-only. At the time of reading (2026-09-15 ~12:00 UTC)
 `maestro-loop` is `Exited (1)` since ~08:43 UTC with `lifecycle.json` showing
@@ -201,9 +201,9 @@ auto-fix changed nothing because there was nothing to fix), 2 `INHERITED`.
 
 **What it cost** (`usage.jsonl`, 2026-09-01 → 2026-09-15): 26 iterations carried
 an `implement_plan` call; the implementation lineage (`implement_plan` +
-`self_review` + `auto_fix` + `replan_for_scope`) spent **$— for zero merges**,
-p50 $— / max $— per attempt. The journal's own status sweep (2026-09-15 02:27)
-attributes ~$— of overnight burn to the `7cc6182899d1` episode including a
+`self_review` + `auto_fix` + `replan_for_scope`) spent **$92 for zero merges**,
+p50 $3 / max $7 per attempt. The journal's own status sweep (2026-09-15 02:27)
+attributes ~$46 of overnight burn to the `7cc6182899d1` episode including a
 rate-limit + stream-stall crash and a maintenance trip.
 
 **The mint storm the symptom spawned** (`evolution_plans.jsonl`, titles matching
@@ -673,7 +673,7 @@ collector, `gate_runs.jsonl`, and `rev_parse`.
   convergence terminal still runs — so a wrong `SOUND` degrades to today's
   behaviour, never below it.
 - **`UNFIT` holds park plans until 134 lands.** By design: a held plan costs
-  nothing and loses nothing; today the same plan costs $— and a demotion per
+  nothing and loses nothing; today the same plan costs $3–7 and a demotion per
   attempt. The written tripwire is spend, not throughput — throughput is 134's.
 - **`ENVIRONMENT` excusing a real regression.** `attribute` grants it only when
   the oracle's verdict names *every* non-clean gate's identity and no gate is

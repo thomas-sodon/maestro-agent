@@ -1,7 +1,5 @@
 # Burn-rate baseline (proposal 084, Phase 1)
 
-> **Figures redacted.** Dollar figures tied to the operator's billing were removed and are shown as `$—` / `€—`.
-
 **Captured:** 2026-06-23 (production instance) · **Baseline note created:** 2026-06-20
 
 This is the burn-rate reference for [proposal 084](../proposals/core/084-code-indexing-retrieval-tooling-burn-rate.md)
@@ -73,17 +71,17 @@ per the capture instructions.
 
 | Task shape | Tasks | Total $ | $/task |
 |------------|------:|--------:|-------:|
-| remediation | 20 | $— | $— |
-| other | 1 | $— | $— |
-| construction | 1 | $— | $— |
-| module_extension | 1 | $— | $— |
-| **all** | 23 | $— | $— |
+| remediation | 20 | $430.5976 | $21.5299 |
+| other | 1 | $30.4923 | $30.4923 |
+| construction | 1 | $18.4894 | $18.4894 |
+| module_extension | 1 | $9.2140 | $9.2140 |
+| **all** | 23 | $488.7932 | $21.2519 |
 
 Prompt-cache hit rate: 99.9%
 
 > **Read this baseline with two caveats.** (1) **`remediation` dominates** — 20 of
-> 23 metered tasks and $— of the $— total, so the aggregate `$/task`
-> ($—) is essentially the remediation cost; the implementation-heavy shapes
+> 23 metered tasks and $430.60 of the $488.79 total, so the aggregate `$/task`
+> ($21.25) is essentially the remediation cost; the implementation-heavy shapes
 > `construction` and `module_extension` have a single task each, so their `$/task`
 > is a point estimate, not a stable mean. (2) **Cache is already near-saturated at
 > 99.9%** — there is effectively no caching headroom left to capture, so the

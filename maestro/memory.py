@@ -6,11 +6,11 @@ import functools
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args, runtime_checkable
 from uuid import uuid4
 
 from maestro.consciousness import (
@@ -39,30 +39,45 @@ from maestro.plan_feedback import (
     MAX_ADDRESSED_FEEDBACK_KEPT,
     MAX_UNADDRESSED_FEEDBACK,
     PlanFeedback,
+    clip_refusal,
     coerce_feedback,
     truncate_hash_prefix,
     unaddressed_feedback,
 )
 from maestro.plan_grounding import GroundingProbe
+from maestro.planning.plan_edits import (
+    ForcedCallsite,
+    PlanEdit,
+    UnaffectedSite,
+    coerce_edits,
+    coerce_forced_callsites,
+    coerce_unaffected_sites,
+)
+from maestro.planning.plan_status_history import (
+    PLAN_STATUS_HISTORY_FILENAME,
+    PlanStatusChange,
+    archive_history,
+    record_plan_status_change,
+)
 from maestro.pr_facts import LIVE_STATUSES, LivePlan, select_live_plans
 from maestro.search import bm25_rank
 from maestro.types import (
     ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
     ACCEPTANCE_CRITERIA_MAX_ITEMS,
     LEGACY_PRIORITY_REMAP,
+    REFRESH_TRIGGERS,
     Category,
     DocStatus,
     DocType,
     EvolutionProposalStatus,
     PlanStatus,
     Priority,
-    ProposalStatus,
     QuestionDisposition,
+    RefreshTrigger,
     RejectionCategory,
     StepStatus,
     TaskOutcome,
     TaskSource,
-    Verdict,
     remap_plan_field_aliases,
     validate_acceptance_criteria_count,
 )
@@ -81,14 +96,6 @@ class DuplicatePlanError(ValueError):
     Subclasses :class:`ValueError` for backward compatibility.  Callers that
     need to treat idempotent retries differently from hard errors can catch
     this specific subclass instead of the base ``ValueError``.
-    """
-
-
-class DuplicateProposalError(ValueError):
-    """Raised when a publication proposal with the same proposal_id already exists.
-
-    Mirrors :class:`DuplicatePlanError` so idempotent-retry callers can
-    distinguish an already-seen proposal from a schema violation.
     """
 
 
@@ -137,11 +144,6 @@ class TaskRecord:
     # from a lost race (base moved underneath a correct resolution); no stop
     # condition reads it yet.
     base_head_sha: str | None = None
-    # Per-criterion MET/UNMET verdicts from ``_assess_criteria_outcome``;
-    # each item is ``{"criterion": str, "verdict": "MET"|"UNMET",
-    # "evidence": str}``. ``None`` when no acceptance criteria were assessed
-    # or the assessment fell back to the step-based outcome.
-    criteria_verdicts: list[dict[str, str]] | None = None
     # Merge-readiness probe captured at task completion via
     # ``contributions.check_merge_clean`` while the kept branch is freshest:
     # ``True`` clean merge into ``origin/main``, ``False`` conflicts, ``None``
@@ -153,8 +155,7 @@ class TaskRecord:
     # ``dataclasses.asdict`` form of the :class:`~maestro.pr_facts.PRReadiness`
     # observed when this lap's outcome was recorded (proposal 089 step 4).
     # ``None`` for non-remediation tasks and legacy records written before the
-    # field existed (the same append-only optional pattern as ``criteria_verdicts``
-    # / ``merge_clean``). The consecutive-no-progress lap sensor
+    # field existed (the same append-only optional pattern as ``merge_clean``). The consecutive-no-progress lap sensor
     # (``measure_no_progress_laps``) reads it to tell a lap that cleared a fresh
     # blocker from one that ground in place.
     pr_readiness_snapshot: dict[str, object] | None = None
@@ -162,31 +163,15 @@ class TaskRecord:
     # step 1). ``True`` the push reached ``origin/<pr_branch>`` (after at most
     # one fetch+retry), ``False`` it failed both attempts, ``None`` for
     # non-remediation tasks, checkout-fallback runs, and legacy records (the
-    # same append-only optional pattern as ``criteria_verdicts`` /
-    # ``merge_clean`` / ``pr_readiness_snapshot``). Lets the FORCED-QUIET sensor
-    # and the marker split tell "I delivered but the human has not merged yet"
-    # from "I never delivered."
+    # same append-only optional pattern as ``merge_clean`` /
+    # ``pr_readiness_snapshot``). Lets the marker split tell "I delivered but
+    # the human has not merged yet" from "I never delivered."
     push_delivered: bool | None = None
     # ``str(exc)`` of the push failure that left ``push_delivered`` ``False`` —
     # the retry's exception message, surfaced into ``result_summary`` so the
     # failure is visible in prior-task context. ``None`` when the push
     # succeeded, was never attempted, or on legacy records.
     push_error: str | None = None
-    # Conscious-access citation provenance (proposal 130 — data model only, no
-    # runtime read yet): which conscious *moment* the task-generation decision
-    # that produced this task saw, and which admitted workspace *item IDs* it
-    # declared it used. Pure provenance — nothing populates them yet and no stop
-    # condition reads them (the producer and the fail-closed citation validator
-    # land as separate increments). ``None`` (never cited / legacy row) is
-    # distinct from ``[]`` (saw the moment, cited no item). The same append-only
-    # optional pattern as ``criteria_verdicts`` / ``base_head_sha``: ``asdict``
-    # serialises them and ``_parse_task_dict``'s ``fields(TaskRecord)`` filter
-    # loads a legacy row with the defaults (no serialiser change), while
-    # ``_parse_task_dict`` coerces a malformed ``workspace_item_ids`` (a non-list
-    # collapses to ``None``, non-string members drop) exactly as
-    # ``_parse_plan_line`` does for the plan side.
-    workspace_moment_id: str | None = None
-    workspace_item_ids: list[str] | None = None
 
 
 @dataclass
@@ -205,11 +190,10 @@ class TaskCheckpoint:
     separate step-index field.  ``replans`` carries the re-plan budget across
     a resume so a resumed task does not silently regain a fresh budget.
 
-    ``linked_question`` and ``acceptance_criteria`` carry the run's
-    classification context so ``resume_task`` can re-anchor the resumed run:
-    without them a resumed task would lose criteria-anchored MET/UNMET
-    outcome classification (falling back to raw step counts) and would write
-    no ``QuestionResolution`` for the open question it was probing.
+    ``linked_question`` carries the run's anchor so ``resume_task`` can
+    re-anchor the resumed run: without it a resumed task would write no
+    ``QuestionResolution`` for the open question it was probing. A legacy
+    checkpoint's ``acceptance_criteria`` key is dropped on load.
 
     The run's ``context`` (the free-text task context passed to
     ``planner.decompose``) is intentionally *not* persisted: ``resume_task``
@@ -240,16 +224,6 @@ class TaskCheckpoint:
     replans: int = 0
     timestamp: str = ""
     linked_question: str | None = None
-    acceptance_criteria: list[str] = field(default_factory=list)
-    # Conscious-access citation provenance (proposal 130) carried across a
-    # crash-resume. By resume time the queued task is gone, so ``resume_task``
-    # restores these from the checkpoint to keep the resumed run's
-    # ``TaskRecord`` citing the same moment the original generation decision
-    # saw. ``None`` on legacy checkpoints written before the fields existed
-    # (``load_checkpoint`` filters unknown keys), and ``None`` (never cited)
-    # stays distinct from ``[]`` (saw the moment, cited no admitted item).
-    workspace_moment_id: str | None = None
-    workspace_item_ids: list[str] | None = None
 
 
 @dataclass
@@ -464,35 +438,39 @@ class EvolutionPlan:
     # new field stays out by construction, exactly like ``source_task_id``; the
     # probe is verification provenance, not reviewable change content.
     grounding: GroundingProbe | None = None
-    # Conscious-access citation provenance (proposal 130 — data model only, no
-    # runtime read yet): which conscious *moment* the plan-proposal decision saw
-    # and which admitted workspace *item IDs* it declared it used.
-    # ``workspace_moment_id`` is the opaque moment id; ``workspace_item_ids`` is
-    # the list of admitted ``item_id``s cited. Both are pure provenance — nothing
-    # populates them yet and no stop condition reads them (the producer and the
-    # fail-closed citation validator land as separate increments). ``None`` (never
-    # cited / legacy row) is deliberately distinct from ``[]`` (the decision saw
-    # the moment but cited no item). Excluded from ``compute_plan_content_hash``
-    # by that function's explicit allowlist, so an already-approved plan's review
-    # hash is provably unchanged when these fields appear — exactly like
-    # ``grounding`` / ``source_task_id``.
-    workspace_moment_id: str | None = None
-    workspace_item_ids: list[str] | None = None
     # Planner read provenance (proposal 143 — data model only, nothing stamps it
     # yet): the repo-relative paths and symbols the planner read while authoring
     # this plan, feeding ``measure_planning_grounding``'s read-coverage figure.
     # ``None`` (no reads recorded / legacy row) is deliberately distinct from
     # ``[]`` (recorded, read nothing). Excluded from ``compute_plan_content_hash``
-    # by its explicit allowlist, like ``workspace_item_ids``.
+    # by its explicit allowlist, like ``grounding``.
     grounded_reads: list[str] | None = None
-    # Generator reality-grounding declarations (proposal 136): the measured
-    # problem id the plan addresses (``audit:`` / ``sensor:`` / ``rejection:``)
-    # and the names it will newly define, cleared against the reality inventory
-    # at the submission door. ``None`` (undeclared / legacy row) stays distinct
-    # from ``[]`` (declared, defines nothing new). Provenance, excluded from
-    # ``compute_plan_content_hash`` by its explicit allowlist.
-    problem_ref: str | None = None
-    new_capability_names: list[str] | None = None
+    # Trigger-only refresh bookkeeping (proposal 163). All three are excluded by
+    # ``compute_plan_content_hash``'s positive field list, which also keeps them
+    # out of ``compute_curation_fingerprint``.
+    # ``base_sha`` — the head SHA the plan was last confirmed clean against.
+    base_sha: str | None = None
+    # ``last_refreshed_at`` — ISO UTC time of the last clean restamp.
+    last_refreshed_at: str | None = None
+    # ``refresh_trigger`` — the first trigger that owes a revise; a clean
+    # restamp clears it.
+    refresh_trigger: RefreshTrigger | None = None
+    # Mint workflow fields (proposal 163); ``None`` on every legacy plan.
+    # ``edits`` and ``verify_refs`` join the content hash only when non-null,
+    # so historical hashes hold; ``existing_owner`` is never hashed.
+    # ``edits`` — the authored ``(path, symbol, mode)`` edit triples.
+    edits: list[PlanEdit] | None = None
+    # ``verify_refs`` — one ref per acceptance criterion, parallel to it.
+    verify_refs: list[str | None] | None = None
+    # ``existing_owner`` — the symbol the author says already owns the concern.
+    existing_owner: str | None = None
+    # ``unaffected_sites`` — the author's disclaims of same-named reference
+    # sites (``[loop] plan_unaffected_sites_enabled``); hashed only when non-null.
+    unaffected_sites: list[UnaffectedSite] | None = None
+    # ``forced_callsites`` — caller files the author declares forced by a
+    # signature change in another file of the plan (``[loop]
+    # plan_forced_callsites_enabled``); hashed only when non-null.
+    forced_callsites: list[ForcedCallsite] | None = None
 
 
 def _norm_hash_text(value: object) -> str:
@@ -526,6 +504,12 @@ def compute_plan_content_hash(plan: EvolutionPlan) -> str:
     This is the single canonicalisation point — every stamping and
     verification site must call it (proposal 021; proposal 023 consumes
     the same hash in its HMAC payload).
+
+    The mint workflow's ``edits`` (sorted, de-duplicated ``[path, symbol,
+    mode]`` lists), ``verify_refs``, ``unaffected_sites`` (sorted ``[path,
+    site, reason]`` lists) and ``forced_callsites`` (sorted ``[path,
+    forced_by, change]`` lists) are appended only when non-null, so a
+    legacy plan's hash never moves; ``existing_owner`` is never hashed.
     """
     fields_: list[object] = [
         _norm_hash_text(plan.title),
@@ -537,6 +521,17 @@ def compute_plan_content_hash(plan: EvolutionPlan) -> str:
         plan.category,
         plan.priority,
     ]
+    if plan.edits is not None:
+        triples = sorted({(e.path, e.symbol, e.mode) for e in plan.edits})
+        fields_.append(["edits", [list(t) for t in triples]])
+    if plan.verify_refs is not None:
+        fields_.append(["verify_refs", list(plan.verify_refs)])
+    if plan.unaffected_sites is not None:
+        disclaims = sorted({(u.path, u.site, u.reason) for u in plan.unaffected_sites})
+        fields_.append(["unaffected_sites", [list(t) for t in disclaims]])
+    if plan.forced_callsites is not None:
+        forced = sorted({(f.path, f.forced_by, f.change) for f in plan.forced_callsites})
+        fields_.append(["forced_callsites", [list(t) for t in forced]])
     canonical = json.dumps(
         fields_,
         sort_keys=True,
@@ -655,20 +650,11 @@ ARCHIVABLE_PLAN_STATUSES: frozenset[str] = frozenset(
 #: *finished* set rather than the live one for the same reason
 #: :data:`ARCHIVABLE_PLAN_STATUSES` is an allowlist: a value later added to
 #: ``EvolutionProposalStatus`` then reads as unfinished, holding its slices hot
-#: rather than silently shedding them.
+#: rather than silently shedding them. ``paused`` is deliberately *not* finished:
+#: a paused proposal's slices stay hot for the later replan/abandon/hold decision.
 FINISHED_PROPOSAL_STATUSES: frozenset[str] = frozenset(
     {"complete", "abandoned"}
 )
-
-#: The :data:`~maestro.types.ProposalStatus` values that no longer reach
-#: ``Publisher._publish``'s hot-tier task lookup. A task a publication proposal
-#: *outside* this set cites as ``task_id`` stays hot so its artifacts dir still
-#: resolves on a later approval. An allowlist like the two above: a status later
-#: added to ``ProposalStatus`` defaults to holding its task hot.
-FINISHED_PUBLICATION_STATUSES: frozenset[str] = frozenset(
-    {"published", "rejected", "failed"}
-)
-
 
 def _plan_row_archivable(
     row: dict[str, object],
@@ -753,9 +739,8 @@ def slice_ended_without_pr(plan: EvolutionPlan, retry_budget: int) -> bool:
 def _live_cited_source_task_ids(plans: list[EvolutionPlan]) -> set[str]:
     """Pure extraction: non-null ``source_task_id``s cited by live plans.
 
-    Shared by :meth:`Memory.live_cited_source_task_ids` (which supplies the
-    on-disk plan list) and :func:`is_source_task_recited` (which is handed a
-    plan list) so both agree on exactly one notion of "live citation".
+    Shared by :func:`is_source_task_recited` (which is handed a plan list) so
+    callers agree on exactly one notion of "live citation".
     """
     return {
         p.source_task_id
@@ -857,8 +842,8 @@ def refine_cap_violation(fields: Mapping[str, object]) -> str | None:
     rationale = fields.get("rationale")
     if isinstance(rationale, str) and len(rationale) > _PLAN_RATIONALE_MAX_CHARS:
         return (
-            f"rationale is {len(rationale)} chars "
-            f"(max {_PLAN_RATIONALE_MAX_CHARS})"
+            f"rationale is {len(rationale)} chars, "
+            f"over the {_PLAN_RATIONALE_MAX_CHARS}-char cap"
         )
     caps = (
         ("proposed_changes", _PLAN_CHANGE_ITEM_MAX_CHARS, None),
@@ -879,12 +864,24 @@ def refine_cap_violation(fields: Mapping[str, object]) -> str | None:
             isinstance(item, str) for item in value
         ):
             continue
-        if any(len(item) > item_cap for item in value):
-            return f"{name} has an item over {item_cap} chars"
-        if name == "files_affected" and any(not i.strip() for i in value):
-            return f"{name} has a blank item"
+        over = next(
+            (i for i, item in enumerate(value) if len(item) > item_cap), None,
+        )
+        if over is not None:
+            return (
+                f"{name}[{over}] is {len(value[over])} chars, "
+                f"over the {item_cap}-char cap"
+            )
+        if name == "files_affected":
+            blank = next(
+                (i for i, item in enumerate(value) if not item.strip()), None,
+            )
+            if blank is not None:
+                return f"{name}[{blank}] is blank"
         if count_cap is not None and len(value) > count_cap:
-            return f"{name} has {len(value)} items (max {count_cap})"
+            return (
+                f"{name} has {len(value)} items, over the {count_cap}-item cap"
+            )
     return None
 
 
@@ -908,14 +905,6 @@ _CLUSTER_SWEEP_OBSOLETE_REASON = (
 _RESTATEMENT_SWEEP_OBSOLETE_REASON = (
     "Mechanical restatement sweep: this pending plan restates a "
     "strictly-newer surviving pending plan; the newest is kept canonical."
-)
-
-# Fixed ``obsolete_reason`` stamped by
-# :meth:`Memory.sweep_expired_pending_plans` on every stale plan it retires.
-# Held well under ``_OBSOLETE_REASON_MAX_CHARS`` so the write never raises.
-_EXPIRY_SWEEP_OBSOLETE_REASON = (
-    "Mechanical pending-plan expiry sweep: this plan sat in pending_review "
-    "past the age horizon un-reviewed; auto-obsoleted as stale (not rejected)."
 )
 
 # Fixed ``obsolete_reason`` stamped by :meth:`Memory.sweep_orphaned_cures`
@@ -1194,8 +1183,8 @@ class AuditHistoryBackend(Protocol):
     """The audit-history persistence surface (proposal 106).
 
     ``Memory.append_audit_result`` writes one row per ``audit_self_model``
-    cycle and the two readers (``get_most_recent_audit`` /
-    ``get_recent_audit_results``) load every row, so the history can live in
+    cycle and the reader ``get_most_recent_audit`` loads every row, so the
+    history can live in
     ``audit_history.jsonl`` or in ``state.db`` behind
     ``[paths] sqlite_state_enabled`` with no call-site branching. One row per
     cycle, append-only, oldest-first load. ``@runtime_checkable`` enables a structural
@@ -1348,11 +1337,11 @@ _QUESTION_RESOLUTION_FINDING_MAX_CHARS = 500
 class QuestionResolution:
     """One LLM verdict on a ``(question, finding)`` pair.
 
-    Recorded once per pair fed to ``Consciousness.update_self_model`` so the
-    self-directed-task feedback loop (``contemplate`` → ``update_self_model``
-    → ``open_questions`` diff) leaves a durable audit trail. Used by the
-    ``check_stalled_question`` audit rule to surface questions that have
-    been targeted ≥ 3 times without being closed.
+    Historically recorded once per pair the retired priced reflection fed to
+    ``update_self_model`` (proposal 169 step 2 deleted that writer); the
+    ledger stays readable so historical rows still load; no ``maestro/``
+    reader walks its lineage since self-directed generation was retired
+    (proposal 169 step 4).
 
     *question*, *finding*, and *refined_to* are head-truncated at
     :data:`_QUESTION_RESOLUTION_FINDING_MAX_CHARS` on append so a
@@ -1382,7 +1371,7 @@ class QuestionResolution:
 
 # Ledger filename, a sibling of the other JSONL state files under the memory
 # directory. Append-only; one ``QuestionResolution`` row per ``(question,
-# finding)`` pair fed to ``Consciousness.update_self_model``.
+# finding)`` pair.
 QUESTION_RESOLUTIONS_FILENAME = "question_resolutions.jsonl"
 
 
@@ -1391,11 +1380,9 @@ class QuestionResolutionBackend(Protocol):
     """The question-resolution persistence surface (proposal 106).
 
     ``Memory.append_question_resolution`` writes one row per ``(question,
-    finding)`` pair fed to ``Consciousness.update_self_model`` and the loop-side
-    readers (``get_recent_question_resolutions`` — consumed by the
-    stalled-question audit lineage walk in ``agent._resolve_open_questions`` and
-    by the ``dropped_directive_replay`` task gate) plus the migration reader
-    (``_load_all_question_resolutions``) load every row, so the ledger can live in
+    finding)`` pair and the SQLite seed loads every row (no maestro/ caller
+    reads them since proposal 169 r3 deleted the audit-stall gate), so the
+    ledger can live in
     ``question_resolutions.jsonl`` or in ``state.db`` behind
     ``[paths] sqlite_state_enabled`` with no call-site branching. Mirrors the
     append-only, single-writer idiom of :class:`RejectionHistoryBackend`: one row
@@ -1449,8 +1436,7 @@ def load_all_question_resolutions(
     it **skips and warns on every corrupt row and never raises** (a malformed
     line anywhere, interior or trailing, is dropped, not propagated), and returns
     ``[]`` on a missing file or an ``OSError``. Order is oldest-first, so
-    ``load_all()[-1]`` is the most recent resolution and ``load_all()[-n:]`` the
-    tail window ``get_recent_question_resolutions`` returns.
+    ``load_all()[-1]`` is the most recent resolution.
     """
     history_path = memory_dir / QUESTION_RESOLUTIONS_FILENAME
     if not history_path.exists():
@@ -1510,41 +1496,6 @@ class JsonlQuestionResolutionLedger:
 
 
 @dataclass
-class ArtifactReview:
-    review_id: str
-    task_id: str
-    verdict: Verdict
-    title: str
-    reasoning: str
-    bundle_file_names: list[str]
-    proposed_name: str | None
-    proposed_description: str | None
-    timestamp: str
-    proposed_readme: str | None = None
-
-
-@dataclass
-class PublicationProposal:
-    proposal_id: str
-    task_id: str
-    review_id: str
-    proposed_name: str
-    description: str
-    proposed_readme: str | None
-    # Each entry is treated as a path relative to the task artifacts dir;
-    # _stage rejects entries whose resolved src/dest escape the staging tree.
-    publishable_files: list[str]
-    status: ProposalStatus = "pending_approval"
-    created_at: str = ""
-    reviewed_at: str | None = None
-    rejection_reason: str | None = None
-    scrub_findings: list[str] = field(default_factory=list)
-    executing_started_at: str | None = None
-    published_url: str | None = None
-    error: str | None = None
-
-
-@dataclass
 class DocumentRecord:
     """One historical row per outcome of a retired doc-proposal decision.
 
@@ -1567,37 +1518,6 @@ class DocumentRecord:
     created_at: str
 
 
-#: Per-cycle behavioral-sensor scalar readings sidecar. Written once per
-#: ``contemplate`` cycle, read back tail-bounded by the SENSOR_THRESHOLD
-#: calibration-evidence path. Deliberately *not* a member of the tiered-memory
-#: archive set (``Memory.archive``): the calibration scorer only reads a bounded
-#: tail, so the file is never rewritten and its append needs no rotation.
-SENSOR_READINGS_FILENAME = "sensor_readings.jsonl"
-
-
-@dataclass(frozen=True)
-class SensorReading:
-    """One per-cycle behavioral-sensor scalar reading.
-
-    ``timestamp`` is an ISO-8601 UTC string (lexical order equals chronological,
-    matching :class:`~maestro.stats.BacklogSnapshot` and the reflection-bet
-    ``timestamp`` the calibration scorer filters against). ``tag`` is the
-    uppercase behavioral-sensor tag the reading is for — the same token the
-    reflection sees in ``contemplate``'s measured-data block, so a
-    ``sensor <tag> goes above/below <n>`` bet resolves against the number the
-    block showed. ``value`` is this cycle's scalar reading. ``crossed`` records
-    only whether the reading was a non-baseline (non-zero) value — informational
-    for a later human/CLI read; the SENSOR_THRESHOLD scorer
-    (:func:`maestro.self_calibration.score_loss_condition`) recomputes crossing
-    against each bet's own threshold from ``value`` and never reads this field.
-    """
-
-    timestamp: str
-    tag: str
-    value: float
-    crossed: bool
-
-
 @dataclass
 class EvolutionProposal:
     """Runtime owner of a multi-PR self-improvement (proposal 118).
@@ -1606,8 +1526,10 @@ class EvolutionProposal:
     individually-reviewed plan *slices* that share one goal. Slice content
     lives in the plan store — a proposal's slices are its ``EvolutionPlan``s
     filtered by ``parent_plan_id`` and ordered by ``phase_index`` — so no
-    slice-content field lives here. Nothing in the loop reads or writes a
-    proposal yet; this is inert persistence scaffolding.
+    slice-content field lives here. Under ``[loop] multi_pr_proposals_enabled``
+    the slice-rollout driver moves a ``rolling_out`` proposal to ``complete``
+    (every slice PR landed), ``abandoned`` (a slice ended without a PR), or
+    ``paused`` (an eligible slice's PR closed unlanded, proposal 167).
     """
 
     proposal_id: str
@@ -1615,6 +1537,20 @@ class EvolutionProposal:
     goal: str
     status: EvolutionProposalStatus = "slicing"
     created_at: str = ""
+
+
+def _check_obsolete_reason(reason: str) -> None:
+    """Refuse an ``obsolete_reason`` that is not a non-empty, bounded string."""
+    if not isinstance(reason, str):
+        raise TypeError(
+            f"reason must be a string, got {type(reason).__name__}"
+        )
+    if not reason.strip():
+        raise ValueError("reason must be non-empty when marking obsolete")
+    if len(reason) > _OBSOLETE_REASON_MAX_CHARS:
+        raise ValueError(
+            f"reason exceeds {_OBSOLETE_REASON_MAX_CHARS} chars"
+        )
 
 
 class Memory:
@@ -1631,6 +1567,10 @@ class Memory:
         self._dir.mkdir(parents=True, exist_ok=True)
         self._tasks_path = self._dir / "task_history.jsonl"
         self._plans_path = self._dir / "evolution_plans.jsonl"
+        # Append-only status history (proposal 160): one row per status write,
+        # refine and obsolete, appended while the plans lock is held (lock
+        # order: plans, then history). Not ``events.jsonl``.
+        self._plan_status_history_path = self._dir / PLAN_STATUS_HISTORY_FILENAME
         # High-frequency telemetry sidecars — one row per SDK call
         # (``cost_samples.jsonl``, the default JSONL cost store) and one per
         # loop iteration (``usage.jsonl``). Both are rotated by ``archive``
@@ -1639,13 +1579,9 @@ class Memory:
         # which resolve to the same ``memory_dir`` files).
         self._cost_samples_path = self._dir / "cost_samples.jsonl"
         self._usage_path = self._dir / "usage.jsonl"
-        self._rejections_path = self._dir / REJECTION_HISTORY_FILENAME
         # Persistence seam (proposal 106). An un-injected caller (and every
         # existing test) keeps today's JSONL behaviour; the loop-owning
-        # ``_build_agent`` site injects the flag-selected backend. The
-        # ``_rejections_path`` above is retained as the warning-source path,
-        # mirroring how ``_audit_history_path`` is kept alongside the injected
-        # audit backend.
+        # ``_build_agent`` site injects the flag-selected backend.
         self._rejections: RejectionHistoryBackend = (
             rejection_history or JsonlRejectionHistoryLedger(memory_dir)
         )
@@ -1655,14 +1591,9 @@ class Memory:
         self._versions: VersionArchiveBackend = (
             version_archive or JsonlVersionArchiveLedger(memory_dir)
         )
-        self._reviews_path = self._dir / "artifact_reviews.jsonl"
-        self._proposals_path = self._dir / "publication_proposals.jsonl"
-        self._audit_history_path = self._dir / AUDIT_HISTORY_FILENAME
         # Persistence seam (proposal 106). An un-injected caller (and every
         # existing test) keeps today's JSONL behaviour; the loop-owning
-        # ``_build_agent`` site injects the flag-selected backend. The
-        # ``_audit_history_path`` above is retained as the warning-source path
-        # for the ``_parse_audit_line`` wrapper.
+        # ``_build_agent`` site injects the flag-selected backend.
         self._audit_history: AuditHistoryBackend = (
             audit_history or JsonlAuditHistoryLedger(memory_dir)
         )
@@ -1670,19 +1601,9 @@ class Memory:
         self._evolution_proposals_path = (
             self._dir / "evolution_proposals.jsonl"
         )
-        self._question_resolutions_path = (
-            self._dir / QUESTION_RESOLUTIONS_FILENAME
-        )
-        # Per-cycle behavioral-sensor readings sidecar (SENSOR_THRESHOLD
-        # calibration scoring). Append-only, read back tail-bounded; never
-        # rotated by ``archive`` (see ``SENSOR_READINGS_FILENAME``).
-        self._sensor_readings_path = self._dir / SENSOR_READINGS_FILENAME
         # Persistence seam (proposal 106). An un-injected caller (and every
         # existing test) keeps today's JSONL behaviour; the loop-owning
-        # ``_build_agent`` site injects the flag-selected backend. The
-        # ``_question_resolutions_path`` above is retained as the warning-source
-        # path, mirroring how ``_rejections_path`` / ``_audit_history_path`` are
-        # kept alongside their injected backends.
+        # ``_build_agent`` site injects the flag-selected backend.
         self._question_resolutions: QuestionResolutionBackend = (
             question_resolutions
             or JsonlQuestionResolutionLedger(memory_dir)
@@ -1734,61 +1655,12 @@ class Memory:
             ]
             if d.get("errors") is None:
                 d["errors"] = []
-            # Conscious-access citation list (proposal 130). Coerce the task read
-            # path the same way ``_parse_plan_line`` coerces the plan side: a
-            # present non-list value collapses to ``None`` (never cited) while a
-            # present list is filtered to its string members, preserving the
-            # ``None`` (never cited) vs ``[]`` (cited nothing) distinction. An
-            # absent key is dropped by the ``task_known`` filter below and takes
-            # the dataclass default (``None``). Unlike the plan path this never
-            # feeds a line-splitter — ``workspace_item_ids`` has no legacy string
-            # form.
-            if "workspace_item_ids" in d:
-                citations = d["workspace_item_ids"]
-                if isinstance(citations, list):
-                    d["workspace_item_ids"] = [
-                        item for item in citations if isinstance(item, str)
-                    ]
-                else:
-                    d["workspace_item_ids"] = None
             task_known = {f.name for f in fields(TaskRecord)}
             return TaskRecord(
                 **{k: v for k, v in d.items() if k in task_known},
             )
         except (KeyError, TypeError, AttributeError):
             return None
-
-    @staticmethod
-    def _coerce_plan_steps_lenient(raw_plan: Any) -> list[PlanStep]:
-        """Coerce a raw plan list into ``PlanStep``s, dropping malformed steps.
-
-        Unlike :meth:`_parse_task_dict`, which discards the *whole* record when
-        any single step is broken, this coerces step-by-step: a step missing a
-        required field (``TypeError``) or that is not a mapping (``AttributeError``
-        on ``.items()``) is logged and skipped while its siblings survive.  Used
-        only by :meth:`_load_all_tasks`, the "preserve every record" migration
-        path where losing a whole task to one bad step is unacceptable.
-
-        A ``plan`` that is not a list at all (a truthy non-iterable such as an
-        ``int``/``bool``, or a ``str``/``dict`` that is not a list of steps) is
-        treated as an empty plan: it is logged and yields ``[]`` rather than
-        letting the iteration raise and drop the whole record — otherwise the
-        rarer container-level malformation would reintroduce the same silent
-        record loss this path exists to prevent.
-        """
-        step_known = {f.name for f in fields(PlanStep)}
-        steps: list[PlanStep] = []
-        if not isinstance(raw_plan, list):
-            if raw_plan:
-                logger.warning("Ignoring non-list plan container: %r", raw_plan)
-            return steps
-        for s in raw_plan:
-            try:
-                steps.append(PlanStep(**{k: v for k, v in s.items() if k in step_known}))
-            except (TypeError, AttributeError):
-                logger.warning("Skipping malformed plan step: %r", s)
-                continue
-        return steps
 
     @staticmethod
     def _parse_task_line(line: str) -> TaskRecord | None:
@@ -1869,121 +1741,6 @@ class Memory:
             )
         entries.reverse()  # public contract: oldest-first.
         return entries
-
-    # --- Per-cycle behavioral-sensor readings ---
-
-    def record_sensor_readings(self, readings: Iterable[SensorReading]) -> None:
-        """Append per-cycle sensor *readings* to ``sensor_readings.jsonl``.
-
-        One JSONL row per :class:`SensorReading`.  An empty iterable is a no-op
-        (no file is created).  The append takes ``file_lock`` per the JSONL
-        discipline — even though ``archive`` never rotates this sidecar, a
-        concurrent ``run-task`` / ``resume-task`` CLI process could append at the
-        same instant, and the advisory ``flock`` serialises the two writers so
-        neither interleaves a half-written line.
-        """
-        rows = list(readings)
-        if not rows:
-            return
-        with (
-            file_lock(self._sensor_readings_path),
-            open(self._sensor_readings_path, "a", encoding="utf-8") as f,
-        ):
-            for reading in rows:
-                f.write(json.dumps(asdict(reading)) + "\n")
-
-    def get_recent_sensor_readings(self, n: int = 500) -> list[SensorReading]:
-        """Return the *n* most recent sensor readings, oldest-first.
-
-        Tail-bounded, mirroring :meth:`get_recent_tasks`: walks
-        ``sensor_readings.jsonl`` backwards via ``iter_jsonl_reverse`` and stops
-        once *n* well-formed rows are collected, so a long history never forces a
-        full-file scan.  Corrupted rows are skipped up to a cap of *n*; after
-        that the walk terminates with a partial result so a burst of corrupted
-        tail lines can't defeat the bound either.
-
-        The cap is a single :class:`~maestro.fileutil.SkipBudget` shared with
-        ``iter_jsonl_reverse``, so rows rejected by the *decoder* (invalid JSON,
-        a non-object value, invalid UTF-8) charge the same counter as rows
-        rejected by :meth:`_parse_sensor_reading`.  Without that sharing a
-        decode-level corrupt tail is invisible here — those rows are dropped
-        inside the generator and never reach this loop — and the bound does not
-        hold.
-        """
-        if n <= 0:
-            return []
-        entries: list[SensorReading] = []
-        budget = SkipBudget(remaining=n)
-        for data in iter_jsonl_reverse(
-            self._sensor_readings_path, skip_budget=budget
-        ):
-            reading = self._parse_sensor_reading(data)
-            if reading is None:
-                logger.warning(
-                    "Skipping corrupted sensor reading in %s",
-                    self._sensor_readings_path,
-                )
-                if not budget.consume():
-                    break
-                continue
-            entries.append(reading)
-            if len(entries) >= n:
-                break
-        entries.reverse()  # public contract: oldest-first.
-        return entries
-
-    def get_iteration_starts(self, n: int) -> dict[int, str]:
-        """Return ``{iteration: started_at}`` for the *n* most recent iterations in ``usage.jsonl``.
-
-        Tail-bounded like :meth:`get_recent_sensor_readings`: walks the file
-        backwards and stops before a well-formed row of an *(n+1)*-th distinct
-        iteration, with corrupted rows
-        (decoder- or shape-level) charging one shared :class:`SkipBudget` of *n*.
-        A row lacking an integer ``iteration`` or a non-empty string
-        ``started_at`` is corrupt. An iteration with several rows (a frozen
-        counter flushes one per body) maps to its *earliest* start, and counts
-        once toward *n*, so a long freeze cannot crowd older iterations out.
-        Feeds the calibration scorer's window end.
-        """
-        if n <= 0:
-            return {}
-        starts: dict[int, str] = {}
-        budget = SkipBudget(remaining=n)
-        for data in iter_jsonl_reverse(self._usage_path, skip_budget=budget):
-            iteration = data.get("iteration")
-            started_at = data.get("started_at")
-            if (
-                not isinstance(iteration, int)
-                or isinstance(iteration, bool)
-                or not isinstance(started_at, str)
-                or not started_at
-            ):
-                logger.warning("Skipping corrupted usage row in %s", self._usage_path)
-                if not budget.consume():
-                    break
-                continue
-            if iteration not in starts and len(starts) >= n:
-                break
-            # Reverse walk: the last assignment is the iteration's earliest row.
-            starts[iteration] = started_at
-        return starts
-
-    @staticmethod
-    def _parse_sensor_reading(d: dict) -> SensorReading | None:
-        """Coerce an already-decoded JSON dict into a ``SensorReading``.
-
-        Returns ``None`` for a row missing a field or carrying an
-        unconvertible value, so :meth:`get_recent_sensor_readings` can skip it.
-        """
-        try:
-            return SensorReading(
-                timestamp=str(d["timestamp"]),
-                tag=str(d["tag"]),
-                value=float(d["value"]),
-                crossed=bool(d["crossed"]),
-            )
-        except (KeyError, TypeError, ValueError):
-            return None
 
     # --- Task checkpoints (crash recovery) ---
 
@@ -2070,9 +1827,7 @@ class Memory:
 
         Uses a fast non-empty line count rather than JSON parsing on every
         line.  This is a hot path called from metrics endpoints; full JSON
-        validation would make it O(n) with a high per-line constant.  To
-        detect and count only structurally valid entries use
-        ``validate_task_history()`` instead.
+        validation would make it O(n) with a high per-line constant.
         """
         if not self._tasks_path.exists():
             return 0
@@ -2082,78 +1837,12 @@ class Memory:
             return 0
         return sum(1 for line in text.splitlines() if line.strip())
 
-    def validate_task_history(self) -> int:
-        """Count only valid JSON task records, skipping corrupted lines.
-
-        Slower than ``task_count()`` because it calls ``json.loads()`` on
-        every line.  Prefer ``task_count()`` for metrics / hot-path callers.
-        """
-        if not self._tasks_path.exists():
-            return 0
-        try:
-            text = self._tasks_path.read_text(encoding="utf-8")
-        except OSError:
-            return 0
-        if not text.strip():
-            return 0
-        count = 0
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            try:
-                json.loads(line)
-                count += 1
-            except json.JSONDecodeError:
-                continue
-        return count
-
-    def _load_all_tasks(self) -> list[TaskRecord]:
-        """Load every task record from disk without any count limit.
-
-        Prefer this method when all records must be preserved (e.g. migration).
-        Use :meth:`get_recent_tasks` only when a bounded tail is intentional.
-        """
-        if not self._tasks_path.exists():
-            return []
-        lines = self._tasks_path.read_text(encoding="utf-8").strip().splitlines()
-        entries = []
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                d = json.loads(line)
-                d["plan"] = self._coerce_plan_steps_lenient(d.get("plan"))
-                if d.get("errors") is None:
-                    d["errors"] = []
-                task_known = {f.name for f in fields(TaskRecord)}
-                entries.append(TaskRecord(**{k: v for k, v in d.items() if k in task_known}))
-            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-                logger.warning("Skipping corrupted task record in %s", self._tasks_path)
-                continue
-        return entries
-
     def get_success_rate(self, n: int = 30) -> float:
         tasks = self.get_recent_tasks(n=n)
         if not tasks:
             return 0.0
         successes = sum(1 for t in tasks if t.outcome == "success")
         return successes / len(tasks)
-
-    def get_task(self, task_id: str) -> TaskRecord | None:
-        """Return the most recent ``TaskRecord`` matching *task_id*, else ``None``.
-
-        Sibling to :meth:`get_proposal` for the publication pipeline:
-        the executor needs a public read path to look up a task's
-        ``artifacts_dir`` from a proposal, without reaching across the
-        ``_load_all_tasks`` underscore boundary.
-        """
-        if not task_id:
-            return None
-        match: TaskRecord | None = None
-        for task in self._load_all_tasks():
-            if task.task_id == task_id:
-                match = task
-        return match
 
     # --- Evolution plans ---
 
@@ -2317,22 +2006,11 @@ class Memory:
                 filtered.get("plan_id"), len(over_cap),
                 ACCEPTANCE_CRITERIA_MAX_ITEMS, ACCEPTANCE_CRITERIA_MAX_ITEMS,
             )
-        # Conscious-access citation list (proposal 130). Kept out of the loop
-        # above deliberately: that loop collapses ``None`` to ``[]``, which would
-        # erase the ``None`` (never cited) vs ``[]`` (cited nothing) distinction
-        # this field carries. A present list is filtered to its string members; a
-        # present non-list value collapses to ``None``; an absent key is not in
-        # ``filtered`` and takes the dataclass default (``None``).
-        if "workspace_item_ids" in filtered:
-            citations = filtered["workspace_item_ids"]
-            if isinstance(citations, list):
-                filtered["workspace_item_ids"] = [
-                    item for item in citations if isinstance(item, str)
-                ]
-            else:
-                filtered["workspace_item_ids"] = None
-        # Planner read provenance (proposal 143): same ``None``-vs-``[]``
-        # preserving coercion as ``workspace_item_ids`` above.
+        # Planner read provenance (proposal 143). Kept out of the loop above
+        # deliberately: that loop collapses ``None`` to ``[]``, which would
+        # erase the ``None`` (no reads recorded) vs ``[]`` (read nothing)
+        # distinction. A present list is filtered to its string members; a
+        # present non-list value collapses to ``None``.
         if "grounded_reads" in filtered:
             reads = filtered["grounded_reads"]
             if isinstance(reads, list):
@@ -2341,25 +2019,34 @@ class Memory:
                 ]
             else:
                 filtered["grounded_reads"] = None
-        # Reality-grounding declarations (proposal 136): the same
-        # ``None``-vs-``[]`` preserving coercion for the name list, and a
-        # non-``str`` ``problem_ref`` collapses to ``None``.
-        if "new_capability_names" in filtered:
-            names = filtered["new_capability_names"]
-            if isinstance(names, list):
-                filtered["new_capability_names"] = [
-                    item for item in names if isinstance(item, str)
-                ]
-            else:
-                filtered["new_capability_names"] = None
         if "reviewer_feedback" in filtered:
             filtered["reviewer_feedback"] = coerce_feedback(
                 filtered["reviewer_feedback"],
             )
-        if not isinstance(filtered.get("problem_ref"), (str, type(None))):
-            filtered["problem_ref"] = None
         if not isinstance(filtered.get("curated_hash"), (str, type(None))):
             filtered["curated_hash"] = None
+        # Trigger-only refresh bookkeeping (proposal 163).
+        for key in ("base_sha", "last_refreshed_at"):
+            if key in filtered and not isinstance(filtered[key], str):
+                filtered[key] = None
+        trigger = filtered.get("refresh_trigger")
+        if not (isinstance(trigger, str) and trigger in REFRESH_TRIGGERS):
+            filtered["refresh_trigger"] = None
+        # Mint workflow fields (proposal 163).
+        if "edits" in filtered:
+            filtered["edits"] = coerce_edits(filtered["edits"])
+        if "unaffected_sites" in filtered:
+            filtered["unaffected_sites"] = coerce_unaffected_sites(filtered["unaffected_sites"])
+        if "forced_callsites" in filtered:
+            filtered["forced_callsites"] = coerce_forced_callsites(filtered["forced_callsites"])
+        if "verify_refs" in filtered:
+            refs = filtered["verify_refs"]
+            filtered["verify_refs"] = (
+                [r if isinstance(r, str) else None for r in refs]
+                if isinstance(refs, list) else None
+            )
+        if not isinstance(filtered.get("existing_owner"), (str, type(None))):
+            filtered["existing_owner"] = None
         try:
             if isinstance(filtered.get("grounding"), dict):
                 probe_known = {f.name for f in fields(GroundingProbe)}
@@ -2394,10 +2081,41 @@ class Memory:
             plans.append(plan)
         return plans
 
+    def _preserved_plan_rows(self) -> list[str]:
+        """Raw plan rows a rewrite must carry forward untouched.
+
+        :meth:`_parse_plan_line` returns ``None`` for a *valid-JSON* row it
+        cannot build into an :class:`EvolutionPlan` (a grounding dict without
+        ``kind``, a legacy row missing a field, an empty ``plan_id``), so
+        :meth:`_load_all_plans` drops it from the in-memory list. Because every
+        mutator funnels its write through :meth:`_save_all_plans` over that
+        list, such a row would vanish from disk on the first RMW. We re-read the
+        live bytes (the caller holds ``file_lock`` across the RMW) and re-emit
+        these rows byte-for-byte. An *invalid-JSON* fragment (e.g. an
+        unterminated trailing write) is dropped, consistent with
+        :func:`~maestro.fileutil.append_jsonl_row_locked`.
+        """
+        if not self._plans_path.exists():
+            return []
+        preserved: list[str] = []
+        for raw in self._plans_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if self._parse_plan_line(line) is None:
+                preserved.append(line)
+        return preserved
+
     def _save_all_plans(self, plans: list[EvolutionPlan]) -> None:
+        preserved = self._preserved_plan_rows()
         atomic_write(
             self._plans_path,
-            "".join(json.dumps(asdict(p)) + "\n" for p in plans),
+            "".join(json.dumps(asdict(p)) + "\n" for p in plans)
+            + "".join(row + "\n" for row in preserved),
         )
         self._invalidate_plan_index()
 
@@ -2568,7 +2286,8 @@ class Memory:
         ``pending_review`` between this pass's snapshot and the locked write.
 
         Reuses the same content-word Jaccard machinery as the minting-time
-        guards — no LLM call, no new threshold. ``generate_task`` wires the
+        guards — no LLM call, no new threshold.
+        ``_preempt_yielded_slot_with_owned_prune`` wires the
         *threshold* / *min_cluster_size* arguments to ``[loop]
         pending_cluster_threshold`` / ``pending_cluster_max``.
         """
@@ -2684,75 +2403,6 @@ class Memory:
                 self.mark_plan_obsolete,
                 plan.plan_id,
                 _RESTATEMENT_SWEEP_OBSOLETE_REASON,
-                verify=functools.partial(
-                    verify_obsolete_persisted, self, plan.plan_id,
-                ),
-            )
-            if fired:
-                obsoleted.append(plan.plan_id)
-        return obsoleted
-
-    def sweep_expired_pending_plans(
-        self,
-        max_age_days: int,
-        lever_attempts: LeverAttemptsBackend | None = None,
-    ) -> list[str]:
-        """Retire ``pending_review`` plans older than *max_age_days*.
-
-        The age-based complement of the content-based cluster/restatement
-        sweeps: where those retire *redundant* plans, this retires plans that
-        have simply aged out of the review window un-reviewed. A genuinely
-        unique plan the content sweeps deliberately keep still rots against a
-        moving tree if it is never reviewed — approving one implements against
-        premises later-merged work may have superseded — so an unconditional
-        age horizon disposes of it.
-
-        Walks :meth:`get_pending_plans` and, for every plan whose
-        ``created_at`` is strictly older than *max_age_days* before
-        :func:`datetime.now`, fires the owned terminal act
-        :meth:`mark_plan_obsolete`, its literal return captured by
-        :func:`~maestro.lever_capture.fire_and_capture` through
-        *lever_attempts* (the injected
-        :class:`~maestro.lever_capture.LeverAttemptsBackend`, defaulting to a
-        JSONL adapter over this memory directory) — exactly as the restatement
-        sweep does. Auto-obsoleting an un-reviewed plan is disposal, not a code
-        change, and ``mark_plan_obsolete`` skips ``rejection_reason`` so the
-        expiry is never read as a human rejection. An approval moves a plan out
-        of ``pending_review`` (to ``approved``), which this sweep never sees —
-        the approval is the explicit hold.
-
-        A plan whose ``created_at`` is empty or unparseable is skipped, not
-        crashed — its age is unknown, so it is left for a human. Returns the
-        retired ``plan_id``\\ s in walk order.
-
-        Guarded as a no-op when ``max_age_days <= 0`` (returns ``[]``, fires
-        nothing, writes no ledger row). Zero SDK cost and **idempotent**: a
-        retired plan leaves ``pending_review``, so a second run over the drained
-        backlog matches nothing and writes no ledger row.
-        """
-        if max_age_days <= 0:
-            return []
-        ledger = lever_attempts or JsonlLeverAttemptsLedger(self._dir)
-        cutoff = datetime.now(UTC) - timedelta(days=max_age_days)
-        obsoleted: list[str] = []
-        for plan in self.get_pending_plans():
-            raw = plan.created_at
-            if not raw:
-                continue
-            try:
-                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            except (ValueError, TypeError):
-                # Unparseable timestamp: age is unknown, leave it for a human.
-                continue
-            created = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-            if created >= cutoff:
-                continue
-            fired = fire_and_capture(
-                ledger,
-                "mark_plan_obsolete",
-                self.mark_plan_obsolete,
-                plan.plan_id,
-                _EXPIRY_SWEEP_OBSOLETE_REASON,
                 verify=functools.partial(
                     verify_obsolete_persisted, self, plan.plan_id,
                 ),
@@ -2890,71 +2540,13 @@ class Memory:
         promotion attempts" re-trigger downstream rules; the union
         semantics treat any LLM nomination as proof the task was
         already noticed. Used by
-        :func:`audit_checks.check_kept_task_not_promoted` and
-        :meth:`EvolutionEngine._gap_context_inputs` to produce identically
-        shaped evidence.
+        :meth:`EvolutionEngine._gap_context_inputs`.
         """
         return {
             p.source_task_id
             for p in self._load_all_plans()
             if isinstance(p.source_task_id, str) and p.source_task_id
         }
-
-    def live_cited_source_task_ids(self) -> set[str]:
-        """Return non-null ``source_task_id``s cited by *live* plans.
-
-        A "live" citation is one made by a plan whose status is
-        ``pending_review``, ``approved`` or ``implemented`` (see
-        :data:`RECITE_LIVE_STATUSES`, which mirrors the canonical
-        :data:`~maestro.pr_facts.LIVE_STATUSES`) — a task branch already
-        claimed by an in-flight proposal, an approved-but-unimplemented plan,
-        or a plan sitting behind an open PR. Unlike
-        :meth:`get_cited_source_task_ids` (which unions across *every*
-        status), this excludes terminal citations
-        (``rejected``/``failed``/``obsolete``/``merged``): a branch a
-        terminal attempt named is free to be re-cited because that attempt
-        left no open claim. Empty when no live plan cites a branch. Zero LLM
-        cost — one file read.
-        """
-        return _live_cited_source_task_ids(self._load_all_plans())
-
-    def get_promotable_branches(
-        self,
-        recent_n: int = 30,
-        max_results: int = 5,
-    ) -> list[dict[str, str]]:
-        """Return successful task branches not yet cited by any evolution plan.
-
-        Reads recent tasks via :meth:`get_recent_tasks`, filters to
-        those with ``outcome == "success"`` and a non-empty ``branch``
-        field, then removes any whose ``task_id`` appears in the set
-        returned by :meth:`get_cited_source_task_ids`. Returns at most
-        *max_results* dicts with keys ``task_id``, ``branch``, and
-        ``goal`` (truncated to 120 chars), **most recent first**: when
-        more than *max_results* branches qualify, the freshest ones are
-        kept (the oldest branches have rotted most against
-        ``origin/main`` and are the worst promotion candidates). Zero
-        LLM cost — pure file reads and set difference.
-        """
-        tasks = self.get_recent_tasks(recent_n)
-        cited = self.get_cited_source_task_ids()
-        results: list[dict[str, str]] = []
-        # get_recent_tasks returns oldest-first; iterate in reverse so the
-        # max_results cap keeps the most recent qualifying branches.
-        for t in reversed(tasks):
-            if (
-                t.outcome == "success"
-                and t.branch
-                and t.task_id not in cited
-            ):
-                results.append({
-                    "task_id": t.task_id,
-                    "branch": t.branch,
-                    "goal": (t.goal or "")[:120],
-                })
-                if len(results) >= max_results:
-                    break
-        return results
 
     @staticmethod
     def _plan_search_text(plan: EvolutionPlan) -> str:
@@ -3127,7 +2719,8 @@ class Memory:
         unconditional.
 
         ``"obsolete"`` is rejected here: the obsolete path must go through
-        :meth:`mark_plan_obsolete` so ``obsolete_reason`` is always
+        :meth:`mark_plan_obsolete` (or, for a refused mint,
+        :meth:`save_refused_plan`) so ``obsolete_reason`` is always
         populated (the dataclass field's invariant). Without this guard
         a caller could leave ``obsolete_reason=None`` while flipping the
         status, silently breaking the audit trail the dashboard renders
@@ -3227,10 +2820,44 @@ class Memory:
                         p.blocked_question_id = blocked_question_id  # type: ignore[assignment]
                     if blocked_answer is not _UNSET:
                         p.blocked_answer = blocked_answer  # type: ignore[assignment]
+                    changed = p
                     break
             if found:
                 self._save_all_plans(plans)
+                self._record_status_change(
+                    changed, kind="status", from_status=prev_status,
+                    reason=changed.rejection_reason if status == "rejected" else None,
+                )
             return found
+
+    def _record_status_change(
+        self,
+        plan: EvolutionPlan,
+        *,
+        kind: Literal["status", "refine", "obsolete"],
+        from_status: str,
+        reason: str | None = None,
+    ) -> None:
+        """Append one ``plan_status_history.jsonl`` row for *plan*'s write.
+
+        Called with the plans lock held, after the plans save, so the lock
+        order is always plans then history and a raise leaves the plan written
+        and the error visible (fail loud).
+        """
+        record_plan_status_change(
+            self._plan_status_history_path,
+            PlanStatusChange(
+                timestamp=datetime.now(UTC).isoformat(),
+                plan_id=plan.plan_id,
+                kind=kind,
+                from_status=from_status,
+                to_status=plan.status,
+                reason=reason,
+                reviewed_at=plan.reviewed_at,
+                content_hash=compute_plan_content_hash(plan),
+                refused_at_submission=plan.refused_at_submission,
+            ),
+        )
 
     def update_plan_tend_fields(
         self,
@@ -3651,16 +3278,34 @@ class Memory:
                 if acceptance_criteria is not _UNSET:
                     assert isinstance(acceptance_criteria, list)
                     p.acceptance_criteria = list(acceptance_criteria)
+                    # A minted plan's refs ran parallel to the old criteria;
+                    # keeping them would pair refs with the wrong criteria.
+                    p.verify_refs = None
                 if files_affected is not _UNSET:
                     assert isinstance(files_affected, list)
                     p.files_affected = list(files_affected)
+                if (
+                    proposed_changes is not _UNSET or files_affected is not _UNSET
+                ):
+                    # The authored edits no longer describe the rewritten scope,
+                    # and the disclaims V4 checked against them go with them.
+                    p.edits = None
+                    p.unaffected_sites = None
+                    p.forced_callsites = None
                 p.refined_at = datetime.now(UTC).isoformat()
                 p.plan_content_hash = compute_plan_content_hash(p)
                 p.curated_hash = compute_curation_fingerprint(p)
+                # A content rewrite discharges the owed revise; ``base_sha`` is
+                # kept so the overlap trigger still reads commits since it.
+                p.refresh_trigger = None
                 found = True
+                refined = p
                 break
             if found:
                 self._save_all_plans(plans)
+                self._record_status_change(
+                    refined, kind="refine", from_status="pending_review",
+                )
             return found
 
     def touch_plan_curated(self, plan_id: str) -> bool:
@@ -3697,6 +3342,56 @@ class Memory:
             if found:
                 self._save_all_plans(plans)
             return found
+
+    def stamp_plan_refreshed(
+        self, plan_id: str, *, base_sha: str, refreshed_at: str,
+    ) -> bool:
+        """Restamp a still-``pending_review`` plan as clean against *base_sha*.
+
+        The trigger-only refresh door (proposal 163): sets ``base_sha`` and
+        ``last_refreshed_at`` and clears ``refresh_trigger``. A restamp is not
+        a content change, so it leaves ``plan_content_hash``,
+        ``notified_content_hash``, ``refined_at``, ``last_curated_at`` and
+        ``curated_hash`` alone and appends no status-history row. Returns
+        ``False`` with no write when the plan is missing or no longer pending.
+        """
+        if not base_sha.strip() or not refreshed_at.strip():
+            raise ValueError("stamp_plan_refreshed needs a base_sha and refreshed_at")
+        with file_lock(self._plans_path):
+            plans = self._load_all_plans()
+            for p in plans:
+                if p.plan_id != plan_id:
+                    continue
+                if p.status != "pending_review":
+                    return False
+                p.base_sha = base_sha
+                p.last_refreshed_at = refreshed_at
+                p.refresh_trigger = None
+                self._save_all_plans(plans)
+                return True
+            return False
+
+    def stamp_refresh_owed(self, plan_id: str, trigger: RefreshTrigger) -> bool:
+        """Record that a ``pending_review`` plan is owed a revise for *trigger*.
+
+        Bookkeeping only (proposal 163): no content field or hash changes. The
+        first owed trigger is kept until a clean restamp clears it, so a plan
+        that already carries one returns ``False`` with no write, as does a
+        missing or no-longer-pending plan.
+        """
+        if trigger not in REFRESH_TRIGGERS:
+            raise ValueError(f"unknown refresh trigger: {trigger!r}")
+        with file_lock(self._plans_path):
+            plans = self._load_all_plans()
+            for p in plans:
+                if p.plan_id != plan_id:
+                    continue
+                if p.status != "pending_review" or p.refresh_trigger is not None:
+                    return False
+                p.refresh_trigger = trigger
+                self._save_all_plans(plans)
+                return True
+            return False
 
     def add_plan_feedback(
         self,
@@ -3752,16 +3447,24 @@ class Memory:
             return True
 
     def record_feedback_attempt(
-        self, plan_id: str, feedback_ids: Collection[str],
+        self,
+        plan_id: str,
+        feedback_ids: Collection[str],
+        *,
+        refusal: str | None = None,
     ) -> dict[str, int] | None:
         """Count one failed curate pass against the given unaddressed entries.
 
         Increments ``curate_attempts`` on each entry in *feedback_ids* that is
         still unaddressed and returns each matched entry's own resulting count
         by ``feedback_id`` (empty when none matched), so a caller can release
-        only the entries that spent their budget. Returns ``None`` for a
-        missing or non-``pending_review`` plan.
+        only the entries that spent their budget. Each matched entry's
+        ``last_refusal`` is set to *refusal* (clipped to
+        ``FEEDBACK_REFUSAL_MAX_CHARS``; empty or ``None`` clears it) inside
+        the same lock, so the next curate prompt can name why the pass
+        failed. Returns ``None`` for a missing or non-``pending_review`` plan.
         """
+        stored_refusal = clip_refusal(refusal) if refusal else None
         ids = set(feedback_ids)
         with file_lock(self._plans_path):
             plans = self._load_all_plans()
@@ -3772,6 +3475,7 @@ class Memory:
             for entry in plan.reviewer_feedback:
                 if entry.feedback_id in ids and entry.addressed_at is None:
                     entry.curate_attempts += 1
+                    entry.last_refusal = stored_refusal
                     counts[entry.feedback_id] = entry.curate_attempts
             self._save_all_plans(plans)
             return counts
@@ -3828,7 +3532,6 @@ class Memory:
         allow_approved: bool = False,
         allow_blocked: bool = False,
         allow_failed: bool = False,
-        refused_at_submission: bool = False,
         allow_sliced: bool = False,
     ) -> bool:
         """Transition a ``pending_review`` plan to terminal ``obsolete``.
@@ -3837,10 +3540,10 @@ class Memory:
         accepted status: ``pending_review`` by default, widened to add
         ``"implemented"`` when *allow_implemented* is ``True`` (the
         orphaned-cure dispose sweep's opt-in), ``"approved"`` when
-        *allow_approved* is ``True`` (proposal 118's scope-rejection slicing
-        opt-in — an already-approved plan whose too-large intent is superseded
-        by an ``EvolutionProposal`` chain is retired as ``obsolete`` rather than
-        demoted to ``failed``), and/or ``"blocked"`` when *allow_blocked* is
+        *allow_approved* is ``True`` (the over-cap disposal's opt-in,
+        ``loop.plan_refusal.dispose_over_cap_plan`` — an already-approved plan
+        it cannot implement is retired as ``obsolete`` rather than demoted to
+        ``failed``), and/or ``"blocked"`` when *allow_blocked* is
         ``True`` (proposal 131's abandonment opt-in — a ``blocked`` plan whose
         blocking question Thomas answers with a decision to abandon is retired
         as ``obsolete`` rather than re-admitted, via
@@ -3851,35 +3554,25 @@ class Memory:
         and/or ``"sliced"`` when *allow_sliced* is ``True`` (proposal 118's
         abandonment opt-in — ``MaestroAgent._advance_slice_rollouts`` retires
         the dormant successors of a slice that ended without a PR).
-        Every other caller keeps the narrow default.
-        *refused_at_submission* stamps the plan's ``refused_at_submission``
-        provenance; its sole ``True`` caller is the submission door
-        (``evolution_submission._record_obsolete_duplicate``), which refuses a
-        just-minted plan rather than retiring an existing one.
+        Every other caller keeps the narrow default. A just-minted plan
+        refused at the submission door is born ``obsolete`` through
+        :meth:`save_refused_plan` instead — this method only retires an
+        existing row, so no caller stamps ``refused_at_submission``.
         Sets ``status="obsolete"``, ``reviewed_at`` to now, and
         ``obsolete_reason`` to *reason*. Skips ``rejection_reason`` so the
         rejection-learning cycle never treats a self-prune as a human
         rejection. Callers: the pending-plan curation phase
         (``curate_pending_plans``), the cluster/restatement pending-plan
-        sweeps, ``lever_capture.fire_directive_named_obsolete`` (the
-        directive-named obsolete actuator), and — via the opt-ins —
+        sweeps (:meth:`sweep_clustered_pending_plans` /
+        :meth:`sweep_restatement_pending_plans`), and — via the opt-ins —
         :meth:`sweep_orphaned_cures`,
-        ``MaestroAgent._slice_scope_rejected_plan`` and
-        ``MaestroAgent._advance_slice_rollouts``.
+        ``MaestroAgent._advance_slice_rollouts`` and
+        ``loop.plan_refusal.dispose_over_cap_plan``.
 
         Raises ``ValueError`` when *reason* is empty/whitespace or
         exceeds ``_OBSOLETE_REASON_MAX_CHARS``.
         """
-        if not isinstance(reason, str):
-            raise TypeError(
-                f"reason must be a string, got {type(reason).__name__}"
-            )
-        if not reason.strip():
-            raise ValueError("reason must be non-empty when marking obsolete")
-        if len(reason) > _OBSOLETE_REASON_MAX_CHARS:
-            raise ValueError(
-                f"reason exceeds {_OBSOLETE_REASON_MAX_CHARS} chars"
-            )
+        _check_obsolete_reason(reason)
         accepted_statuses = {"pending_review"}
         if allow_implemented:
             accepted_statuses.add("implemented")
@@ -3899,15 +3592,43 @@ class Memory:
                     continue
                 if p.status not in accepted_statuses:
                     return False
+                prior_status: str = p.status
+                retired = p
                 p.status = "obsolete"
                 p.obsolete_reason = reason
-                p.refused_at_submission = refused_at_submission
                 p.reviewed_at = datetime.now(UTC).isoformat()
                 found = True
                 break
             if found:
                 self._save_all_plans(plans)
+                self._record_status_change(
+                    retired, kind="obsolete", from_status=prior_status,
+                    reason=reason,
+                )
             return found
+
+    def save_refused_plan(self, plan: EvolutionPlan, reason: str) -> None:
+        """Persist a just-minted, refused *plan* already retired ``obsolete``.
+
+        The row is born terminal in one append (``refused_at_submission``
+        stamped, *reason* as ``obsolete_reason``), so no crash between two
+        writes can leave a refusal approvable as ``pending_review``; its one
+        ``obsolete`` status-history row follows under the plans lock. The
+        callers are ``plan_validity.record_invalid`` and the submission door
+        ``evolution_submission._record_obsolete_duplicate``. Raises
+        :class:`DuplicatePlanError` when *plan_id* already exists, and the
+        :meth:`mark_plan_obsolete` errors for a bad *reason*.
+        """
+        _check_obsolete_reason(reason)
+        plan.status = "obsolete"
+        plan.obsolete_reason = reason
+        plan.refused_at_submission = True
+        plan.reviewed_at = datetime.now(UTC).isoformat()
+        self.save_evolution_plan(plan)
+        with file_lock(self._plans_path):
+            self._record_status_change(
+                plan, kind="obsolete", from_status="pending_review", reason=reason,
+            )
 
     def mark_rejection_learned(self, plan_id: str) -> bool:
         """Mark a rejected plan's rejection as learned. Returns ``True`` if found."""
@@ -4056,13 +3777,8 @@ class Memory:
         holds every such row carrying a ``pr_url``); and a
         ``task_history.jsonl`` row cited as ``source_task_id`` by any plan row
         that stays hot, so ``get_task_record`` still resolves the base branch
-        ``implement`` cuts from, or as ``task_id`` by a publication proposal
-        outside ``FINISHED_PUBLICATION_STATUSES``, so ``Publisher._publish``
-        still resolves its artifacts.  ``plan_review_expiry_days``
-        — the horizon the expiry sweep scans for aged ``pending_review`` plans —
-        still lifts the floor the same way, a second, independent guard over the
-        same rows.  ``Config`` enforces the resulting
-        maximum of the three windows at validation time.  The operator-facing
+        ``implement`` cuts from.  ``Config`` enforces the resulting floor —
+        ``max(168h, budget_rate_window_hours)`` — at validation time.  The operator-facing
         ``usage.jsonl`` readers are outside that constraint by design —
         window-less ``cost_for_task`` (``maestro cost-per-task``) and the
         operator-chosen ``cost-report --days N`` /
@@ -4073,6 +3789,11 @@ class Memory:
         in: cold rows are operator-managed, never auto-read back.  No reader
         reads ``.archive.jsonl``, preserving the "cold storage never read by
         hot paths" invariant.
+
+        ``plan_status_history.jsonl`` (proposal 160) is not ``events.jsonl``
+        and has its own rule: once plan rotation ran, a history row rotates
+        to cold only together with its plan row
+        (:func:`~maestro.planning.plan_status_history.archive_history`).
 
         The exclusion is two-sided: every appender to a file this rotates
         takes the same ``file_lock`` — :meth:`record_task`
@@ -4119,21 +3840,6 @@ class Memory:
                     open_pr_plan_ids,
                 ):
                     held_task_ids.add(source)
-        # So do task rows an unfinished publication proposal still cites:
-        # ``Publisher._publish`` resolves artifacts through the hot-only
-        # ``get_task``, and approval carries no expiry.
-        if self._tasks_path.exists():
-            held_task_ids.update(
-                proposal.task_id
-                for proposal in self._load_all_proposals()
-                if isinstance(proposal.task_id, str)
-                and proposal.task_id
-                # A malformed (non-str) status fails safe: it holds.
-                and not (
-                    isinstance(proposal.status, str)
-                    and proposal.status in FINISHED_PUBLICATION_STATUSES
-                )
-            )
         for path in (
             self._tasks_path,
             self._plans_path,
@@ -4167,9 +3873,8 @@ class Memory:
                         )
                     else:
                         ts = self._record_timestamp(data)
-                        # A task cited as a hot plan's ``source_task_id``,
-                        # or by an unfinished publication, stays hot
-                        # regardless of age.
+                        # A task cited as a hot plan's ``source_task_id``
+                        # stays hot regardless of age.
                         keep = ts is None or ts >= cutoff or (
                             path == self._tasks_path
                             and data.get("task_id") in held_task_ids
@@ -4190,6 +3895,21 @@ class Memory:
                     rotated_plans = True
         if rotated_plans:
             self._invalidate_plan_index()
+            # ``plan_status_history.jsonl`` has its own rule: a history row
+            # rotates only with its plan row. The hot-id read and the history
+            # pass run under the plans lock, so a plan saved and status-written
+            # in between cannot have its fresh history row rotated to cold;
+            # holding plans while taking history is the writers' own order.
+            with file_lock(self._plans_path):
+                hot_ids: set[str] = set()
+                for raw in self._plans_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        row = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict) and isinstance(row.get("plan_id"), str):
+                        hot_ids.add(row["plan_id"])
+                archive_history(self._plan_status_history_path, hot_ids)
 
     # --- Version archive ---
 
@@ -4275,60 +3995,24 @@ class Memory:
 
         Delegates to the injected :class:`AuditHistoryBackend` (JSONL by
         default, SQLite behind ``[paths] sqlite_state_enabled``). Zero-finding
-        cycles are still persisted — the next contemplation pulling
+        cycles are still persisted — the next reader pulling
         ``get_most_recent_audit()`` should see the empty result and know the
         rules didn't fire, rather than treating an absent file as "audit never
         ran".
         """
         self._audit_history.record(result)
 
-    def _parse_audit_line(self, line: str) -> AuditResult | None:
-        """Parse a single JSONL line into an :class:`AuditResult`.
-
-        A thin wrapper over the module-level :func:`_parse_audit_dict` core
-        (which carries the finding-field filtering, ``AuditKind``-membership
-        validation, ``cites`` / ``rules_fired`` sanitisation, and the
-        "declared-findings-but-all-dropped ⇒ corrupt" rule): it decodes the
-        line and delegates. Returns the parsed :class:`AuditResult` on success,
-        ``None`` on any parse failure (a malformed line, a non-dict payload, or
-        a structurally-corrupt row).
-        """
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            logger.warning(
-                "Skipping corrupted audit record in %s",
-                self._audit_history_path,
-            )
-            return None
-        return _parse_audit_dict(data, source=self._audit_history_path)
-
     def get_most_recent_audit(self) -> AuditResult | None:
         """Return the latest :class:`AuditResult`, or ``None``.
 
         Loads the whole ledger via the injected backend and returns only the
-        most recent entry so contemplations between audits re-see the same
+        most recent entry so readers between audits re-see the same
         finding set until the next audit fires. ``load_all()`` is oldest-first
         and drops corrupt rows, so the last element is the newest well-formed
         cycle; an empty ledger (missing file, all rows corrupt) yields ``None``.
         """
         results = self._audit_history.load_all()
         return results[-1] if results else None
-
-    def get_recent_audit_results(self, limit: int) -> list[AuditResult]:
-        """Return the last *limit* :class:`AuditResult` rows in file order.
-
-        Generalises :meth:`get_most_recent_audit` to a tail-window read. The
-        returned list is *newest-last* — the same order callers see when
-        scanning the ledger top-to-bottom — so a ``reversed()`` walk visits
-        cycles newest→oldest. ``load_all()`` is oldest-first and drops corrupt
-        rows, so ``load_all()[-limit:]`` reproduces today's window; ``limit <=
-        0`` short-circuits to an empty list before any read (``[-0:]`` would
-        otherwise be the whole list).
-        """
-        if limit <= 0:
-            return []
-        return self._audit_history.load_all()[-limit:]
 
     # --- Question resolutions ---
 
@@ -4367,28 +4051,7 @@ class Memory:
             record = QuestionResolution(**{**asdict(record), **overrides})
         self._question_resolutions.record(record)
 
-    def _load_all_question_resolutions(self) -> list[QuestionResolution]:
-        """Load every resolution row oldest-first; corrupt rows are skipped.
-
-        Delegates to the injected backend's ``load_all`` — the JSONL adapter
-        walks ``question_resolutions.jsonl`` via
-        :func:`load_all_question_resolutions` and the SQLite adapter reads the
-        ``question_resolutions`` table; both are oldest-first and drop corrupt
-        rows, so the tail slice in :meth:`get_recent_question_resolutions`
-        reproduces today's window.
-        """
-        return self._question_resolutions.load_all()
-
-    def get_recent_question_resolutions(
-        self, limit: int,
-    ) -> list[QuestionResolution]:
-        """Return the last *limit* resolutions in file order."""
-        if limit <= 0:
-            return []
-        entries = self._load_all_question_resolutions()
-        return entries[-limit:]
-
-    # --- Artifact reviews ---
+    # --- Defensive coercion ---
 
     @staticmethod
     def _coerce_str_list(value: object) -> list[str]:
@@ -4404,266 +4067,6 @@ class Memory:
         if isinstance(value, str):
             return [s.strip() for s in value.splitlines() if s.strip()]
         return []
-
-    def write_artifact_review(self, review: ArtifactReview) -> None:
-        if not review.review_id:
-            raise ValueError("review_id must not be empty")
-        with (
-            file_lock(self._reviews_path),
-            open(self._reviews_path, "a", encoding="utf-8") as f,
-        ):
-            f.write(json.dumps(asdict(review)) + "\n")
-
-    def _save_all_reviews(self, reviews: list[ArtifactReview]) -> None:
-        atomic_write(
-            self._reviews_path,
-            "".join(json.dumps(asdict(r)) + "\n" for r in reviews),
-        )
-
-    def update_artifact_review_verdict(
-        self,
-        review_id: str,
-        verdict: Verdict,
-        reasoning: str,
-    ) -> bool:
-        """Rewrite a persisted review's verdict + reasoning.
-
-        Used by the 032 emission path to demote a ``publish`` row whose
-        drafted README carries a hard-block credential or whose proposed
-        name already exists on the host. The publish-only fields
-        (``proposed_name``, ``proposed_description``, ``proposed_readme``)
-        are cleared so the demoted row cannot be re-interpreted as
-        publishable later. Returns ``True`` when a matching row was found.
-        """
-        if not isinstance(reasoning, str):
-            raise TypeError(
-                f"reasoning must be a string, got {type(reasoning).__name__}"
-            )
-        with file_lock(self._reviews_path):
-            reviews = self._load_all_reviews()
-            found = False
-            for r in reviews:
-                if r.review_id == review_id:
-                    found = True
-                    r.verdict = verdict
-                    r.reasoning = reasoning
-                    r.proposed_name = None
-                    r.proposed_description = None
-                    r.proposed_readme = None
-                    break
-            if found:
-                self._save_all_reviews(reviews)
-            return found
-
-    def _load_all_reviews(self) -> list[ArtifactReview]:
-        """Load every artifact review from disk without a count limit."""
-        if not self._reviews_path.exists():
-            return []
-        lines = self._reviews_path.read_text(encoding="utf-8").strip().splitlines()
-        entries: list[ArtifactReview] = []
-        known = {f.name for f in fields(ArtifactReview)}
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                raw = json.loads(line)
-                filtered = {k: v for k, v in raw.items() if k in known}
-                if "bundle_file_names" in filtered:
-                    filtered["bundle_file_names"] = self._coerce_str_list(
-                        filtered["bundle_file_names"],
-                    )
-                review = ArtifactReview(**filtered)
-                if not review.review_id:
-                    logger.warning(
-                        "Skipping review with empty review_id in %s",
-                        self._reviews_path,
-                    )
-                    continue
-                entries.append(review)
-            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-                logger.warning("Skipping corrupted artifact review in %s", self._reviews_path)
-                continue
-        return entries
-
-    def get_artifact_reviews(self, n: int = 30) -> list[ArtifactReview]:
-        """Return the last ``n`` artifact reviews in file order.
-
-        Pass ``n <= 0`` to get an empty list.  For full-scan access use
-        :meth:`_load_all_reviews` (used by :meth:`get_reviewed_task_ids`).
-        """
-        if n <= 0:
-            return []
-        all_reviews = self._load_all_reviews()
-        return all_reviews[-n:]
-
-    def get_reviewed_task_ids(self) -> set[str]:
-        """Return the set of ``task_id`` values that have been reviewed.
-
-        Full-scan — review volume is bounded by ``review_every`` pacing so
-        this is acceptable. Used at task-selection time to avoid re-reviewing
-        the same task.
-        """
-        return {r.task_id for r in self._load_all_reviews()}
-
-    # --- Publication proposals ---
-
-    def write_publication_proposal(self, proposal: PublicationProposal) -> None:
-        if not proposal.proposal_id:
-            raise ValueError("proposal_id must not be empty")
-        with file_lock(self._proposals_path):
-            duplicate = False
-            if self._proposals_path.exists():
-                with open(self._proposals_path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            data = json.loads(line)
-                            # Mirror the reader-side tolerance in
-                            # ``_load_all_proposals``: a valid-JSON but non-dict
-                            # row is skipped, not crashed on.
-                            if not isinstance(data, dict):
-                                continue
-                            if data.get("proposal_id") == proposal.proposal_id:
-                                duplicate = True
-                                break
-                        except json.JSONDecodeError:
-                            continue
-            if duplicate:
-                raise DuplicateProposalError(
-                    f"duplicate proposal_id: proposal with id {proposal.proposal_id!r} already exists"
-                )
-            with open(self._proposals_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(asdict(proposal)) + "\n")
-
-    def _load_all_proposals(self) -> list[PublicationProposal]:
-        if not self._proposals_path.exists():
-            return []
-        entries: list[PublicationProposal] = []
-        known = {f.name for f in fields(PublicationProposal)}
-        for line in self._proposals_path.read_text(encoding="utf-8").strip().splitlines():
-            if not line.strip():
-                continue
-            try:
-                raw = json.loads(line)
-                filtered = {k: v for k, v in raw.items() if k in known}
-                for list_field in ("publishable_files", "scrub_findings"):
-                    if list_field in filtered:
-                        filtered[list_field] = self._coerce_str_list(filtered[list_field])
-                proposal = PublicationProposal(**filtered)
-                if not proposal.proposal_id:
-                    logger.warning(
-                        "Skipping proposal with empty proposal_id in %s",
-                        self._proposals_path,
-                    )
-                    continue
-                entries.append(proposal)
-            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-                logger.warning(
-                    "Skipping corrupted proposal record in %s",
-                    self._proposals_path,
-                )
-                continue
-        return entries
-
-    def _save_all_proposals(self, proposals: list[PublicationProposal]) -> None:
-        atomic_write(
-            self._proposals_path,
-            "".join(json.dumps(asdict(p)) + "\n" for p in proposals),
-        )
-
-    def get_publication_proposals(
-        self,
-        n: int | None = None,
-        status_filter: ProposalStatus | None = None,
-    ) -> list[PublicationProposal]:
-        """Return publication proposals in file order, optionally filtered.
-
-        ``status_filter`` selects only proposals matching a specific status.
-        ``n`` tails to the most recent N after filtering; ``None`` returns
-        everything matching.
-        """
-        proposals = self._load_all_proposals()
-        if status_filter is not None:
-            proposals = [p for p in proposals if p.status == status_filter]
-        if n is None:
-            return proposals
-        if n <= 0:
-            return []
-        return proposals[-n:]
-
-    def get_proposal(self, proposal_id: str) -> PublicationProposal | None:
-        for p in self._load_all_proposals():
-            if p.proposal_id == proposal_id:
-                return p
-        return None
-
-    def update_proposal_status(
-        self,
-        proposal_id: str,
-        status: ProposalStatus,
-        *,
-        expect_status: ProposalStatus | None = None,
-        reviewed_at: object = _UNSET,
-        rejection_reason: object = _UNSET,
-        executing_started_at: object = _UNSET,
-        published_url: object = _UNSET,
-        scrub_findings: object = _UNSET,
-        error: object = _UNSET,
-    ) -> bool:
-        """Update a proposal's status.
-
-        Returns ``True`` when the row was found *and* — if ``expect_status``
-        is supplied — its current status matched. Returns ``False`` when
-        the row is missing or the lock-checked status does not match.
-        ``expect_status`` closes the cross-surface TOCTOU window: the
-        dashboard and Telegram both read-then-update, and without an
-        under-lock recheck two concurrent surfaces could each pass the
-        read-time check and then stomp each other's write.
-        """
-        if reviewed_at is not _UNSET and reviewed_at is not None and not isinstance(reviewed_at, str):
-            raise TypeError(f"reviewed_at must be a string or None, got {type(reviewed_at).__name__}")
-        if rejection_reason is not _UNSET and rejection_reason is not None and not isinstance(rejection_reason, str):
-            raise TypeError(f"rejection_reason must be a string or None, got {type(rejection_reason).__name__}")
-        if executing_started_at is not _UNSET and executing_started_at is not None and not isinstance(executing_started_at, str):
-            raise TypeError(f"executing_started_at must be a string or None, got {type(executing_started_at).__name__}")
-        if published_url is not _UNSET and published_url is not None and not isinstance(published_url, str):
-            raise TypeError(f"published_url must be a string or None, got {type(published_url).__name__}")
-        if scrub_findings is not _UNSET and not (
-            isinstance(scrub_findings, list)
-            and all(isinstance(item, str) for item in scrub_findings)
-        ):
-            raise TypeError(
-                f"scrub_findings must be a list[str], got {type(scrub_findings).__name__}"
-            )
-        if error is not _UNSET and error is not None and not isinstance(error, str):
-            raise TypeError(f"error must be a string or None, got {type(error).__name__}")
-        with file_lock(self._proposals_path):
-            proposals = self._load_all_proposals()
-            mutated = False
-            for p in proposals:
-                if p.proposal_id == proposal_id:
-                    if expect_status is not None and p.status != expect_status:
-                        return False
-                    mutated = True
-                    p.status = status
-                    if reviewed_at is not _UNSET:
-                        p.reviewed_at = reviewed_at  # type: ignore[assignment]
-                    if rejection_reason is not _UNSET:
-                        p.rejection_reason = rejection_reason  # type: ignore[assignment]
-                    if executing_started_at is not _UNSET:
-                        p.executing_started_at = executing_started_at  # type: ignore[assignment]
-                    if published_url is not _UNSET:
-                        p.published_url = published_url  # type: ignore[assignment]
-                    if scrub_findings is not _UNSET:
-                        p.scrub_findings = scrub_findings  # type: ignore[assignment]
-                    if error is not _UNSET:
-                        p.error = error  # type: ignore[assignment]
-                    break
-            if mutated:
-                self._save_all_proposals(proposals)
-            return mutated
 
     # --- Document records (docs-from-tasks pipeline) ---
 
@@ -4772,8 +4175,9 @@ class Memory:
         :meth:`_save_all_evolution_proposals`, and returns whether a record
         matched (``False`` on no match). The one-slice-open sequencing driver
         (proposal 118) uses this to advance a ``rolling_out`` proposal to
-        ``complete`` once every slice has settled, or to ``abandoned`` once a
-        slice ends without a PR (:func:`slice_ended_without_pr`).
+        ``complete`` once every slice's PR has landed, to ``abandoned`` once a
+        slice ends without a PR (:func:`slice_ended_without_pr`), or to
+        ``paused`` once an eligible slice's PR closes unlanded (proposal 167).
         """
         with file_lock(self._evolution_proposals_path):
             records = self._load_all_evolution_proposals()

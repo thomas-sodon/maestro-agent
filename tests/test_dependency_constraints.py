@@ -143,7 +143,7 @@ def _is_maestro_root_install(run: str) -> bool:
     Matches ``pip install -e ".[<extras>]"`` for every extras form — a single
     extra (``".[dev]"`` / ``".[email]"`` / ``".[browser]"``) as well as the
     comma-separated forms — while excluding the sibling-package installs
-    (``maestro_sdk/[dev]`` / ``maestro_review/[dev]``), whose ``[`` is preceded
+    (``maestro_sdk/[dev]``), whose ``[`` is preceded
     by ``/`` not ``.`` and which do not depend on ``mcp``. The earlier
     ``.[dev,`` discriminator matched only comma-separated extras, so a future
     single-extra maestro install would slip past the guard unconstrained.
@@ -213,7 +213,7 @@ def test_root_install_discriminator_matches_any_extra() -> None:
         )
     for run in (
         'pip install -e "maestro_sdk/[dev]"',
-        'pip install -e "maestro_review/[dev]"',
+        'pip install "answerable @ git+https://github.com/thomas-sodon/answerable-ai-review@0"',
         'pip install -e "maestro_sdk/"',
     ):
         assert not _is_maestro_root_install(run), (

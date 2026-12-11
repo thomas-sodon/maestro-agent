@@ -31,7 +31,7 @@ def test_index_js_routes_page_sizes_through_helper() -> None:
     source = INDEX_JS.read_text(encoding="utf-8")
     assert "function clampPageSize(" in source
     assert "withPageSize('/api/logs', 200, 'log_buffer_size')" in source
-    assert "withPageSize('/api/artifact-reviews', 50, 'max_page_size')" in source
+    assert "withPageSize('/api/messages', 50, 'max_page_size')" in source
 
 
 def test_guard_detects_seeded_violation() -> None:

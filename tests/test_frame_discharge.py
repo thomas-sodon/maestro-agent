@@ -19,9 +19,6 @@ from maestro.frame_discharge import (
     assess_frame_discharge,
     classify_discharge,
     classify_frame,
-    format_measurement_costume_summary,
-    is_investigation_frame,
-    measure_frame_discharge_costumes,
 )
 from maestro.memory import TaskRecord
 from maestro.outcome_grounding import (
@@ -76,19 +73,6 @@ def test_classify_frame_delegates_to_task_shape() -> None:
     assert classify_frame(_INVESTIGATION_GOAL) == "investigation"
     assert classify_frame(_CONSTRUCTION_GOAL) == "construction"
     assert classify_frame(_NON_SHAPE_GOAL) == "other"
-
-
-# ── is_investigation_frame is the single frame-membership seam ──────────────────
-
-
-def test_is_investigation_frame_true_only_for_investigation_shape() -> None:
-    """The predicate is True iff the frame is in ``_INVESTIGATION_FRAMES``."""
-    # Investigation frame → True (the one member of the frozenset today).
-    assert is_investigation_frame(_INVESTIGATION_GOAL) is True
-    # A construction frame is not an investigation frame → False.
-    assert is_investigation_frame(_CONSTRUCTION_GOAL) is False
-    # A non-shape goal (``classify_task_shape`` → ``other``) → False.
-    assert is_investigation_frame(_NON_SHAPE_GOAL) is False
 
 
 # ── classify_discharge keys purely on the branch watermark ─────────────────────
@@ -263,71 +247,3 @@ async def test_run_preserves_honest_construction_under_flag(
 
     assert record.branch is not None
     assert record.outcome == "success"
-
-
-# ── measure/format helpers feeding the MEASUREMENT-COSTUME sensor (Step 4) ──────
-
-
-def test_measure_costumes_surfaces_costume_ids_in_window_order() -> None:
-    """The measure returns the ids of COSTUME records only, in window order.
-
-    An honest construction and an ``artifacts/``-only investigation are MATCH, so
-    only the two investigation-framed kept-branch records surface, ordered as they
-    appear in the window.
-    """
-    records = [
-        _record(_CONSTRUCTION_GOAL, "maestro/task/a", task_id="honest"),
-        _record(_INVESTIGATION_GOAL, "maestro/task/b", task_id="costume-1"),
-        _record(_INVESTIGATION_GOAL, None, task_id="clean-inv"),
-        _record(_INVESTIGATION_GOAL, "maestro/task/c", task_id="costume-2"),
-    ]
-    assert measure_frame_discharge_costumes(records) == ["costume-1", "costume-2"]
-
-
-def test_measure_costumes_dedupes_repeated_task_id_keeping_first() -> None:
-    """A ``task_id`` appearing twice among costumes keeps only its first position."""
-    records = [
-        _record(_INVESTIGATION_GOAL, "maestro/task/x", task_id="dup"),
-        _record(_INVESTIGATION_GOAL, "maestro/task/y", task_id="dup"),
-    ]
-    assert measure_frame_discharge_costumes(records) == ["dup"]
-
-
-def test_measure_costumes_empty_for_all_match_window() -> None:
-    """A window with no COSTUME record (honest build + clean investigation) → []."""
-    records = [
-        _record(_CONSTRUCTION_GOAL, "maestro/task/a", task_id="honest"),
-        _record(_INVESTIGATION_GOAL, None, task_id="clean-inv"),
-    ]
-    assert measure_frame_discharge_costumes(records) == []
-
-
-def test_measure_costumes_empty_for_empty_window() -> None:
-    """An empty window yields no costume ids."""
-    assert measure_frame_discharge_costumes([]) == []
-
-
-def test_format_costume_summary_names_ids_with_tag() -> None:
-    """The line carries the MEASUREMENT-COSTUME tag and names each costume id."""
-    line = format_measurement_costume_summary(["costume-1", "costume-2"])
-    assert line.startswith("MEASUREMENT-COSTUME:")
-    assert "costume-1" in line
-    assert "costume-2" in line
-
-
-def test_format_costume_summary_empty_on_empty_list() -> None:
-    """An empty id list self-extinguishes to the empty string (like its siblings)."""
-    assert format_measurement_costume_summary([]) == ""
-
-
-def test_format_costume_summary_empty_when_max_ids_below_one() -> None:
-    """``max_ids`` < 1 suppresses the line even when costume ids are present."""
-    assert format_measurement_costume_summary(["costume-1"], max_ids=0) == ""
-
-
-def test_format_costume_summary_caps_at_max_ids() -> None:
-    """Only the first ``max_ids`` ids are named; the overflow id is omitted."""
-    line = format_measurement_costume_summary(["zzz1", "zzz2", "zzz3"], max_ids=2)
-    assert "zzz1" in line
-    assert "zzz2" in line
-    assert "zzz3" not in line

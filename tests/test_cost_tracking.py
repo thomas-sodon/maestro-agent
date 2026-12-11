@@ -568,7 +568,7 @@ class TestBuildBudgetBreakdown:
         for required in (
             "introspect", "evolution_introspect", "reflect", "propose_plan",
             "implement_plan",
-            "dream", "generate_task", "startup_probe",
+            "dream", "startup_probe",
         ):
             assert required in CALLER_GROUPS
 

@@ -21,13 +21,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import sqlite3
 import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from maestro import diagnostics, host_capacity
 from maestro.config import Config
+from maestro.loop import operational_review_trigger
 from maestro.loop.lifecycle import DEDUPED_CADENCE_PHASES
 from maestro.messaging import build_telegram_inbound_message
 from maestro.plan_decision import telegram_plan_handlers
@@ -36,10 +35,11 @@ from maestro.sdk import (
     ErrorCategory,
     IterationUsage,
     SDKError,
+    clear_heartbeat_sink,
     clear_usage_sink,
     disconnect_session,
     is_warning_hold_active,
-    latest_context_window,
+    set_heartbeat_sink,
     set_usage_sink,
 )
 
@@ -58,21 +58,25 @@ _LOOP_PHASES: tuple[str, ...] = (
     "check_contributions",
     "process_messages",
     "tend_evolution_prs",
-    "attend",
-    "contemplate",
     "respond_to_messages",
     "implement_approved_plans",
     "check_merged_plans",
-    "review_artifacts",
-    "execute_approved_publications",
     "process_rejected_plans",
-    "generate_task",
     "run_task",
     "evolve",
     "audit_self_model",
     "curate_pending_plans",
     "dream",
 )
+
+# A phase an older build persisted as ``next_phase`` and this build retired,
+# mapped to the surviving phase that followed it. Resuming at the successor
+# (rather than restarting the iteration) keeps the restored reply context,
+# so a message read before the deploy still gets answered.
+_RETIRED_PHASE_SUCCESSORS: dict[str, str] = {
+    "contemplate": "respond_to_messages",
+    "generate_task": "run_task",
+}
 
 
 # Hard ceiling on consecutive in-process CLI-crash retries on the same
@@ -143,7 +147,6 @@ async def run_loop(
     task_every: int = 3,
     dream_every: int = 10,
     audit_self_every: int = 10,
-    contemplate_every: int = 1,
     curate_every: int = 0,
     curate_enabled: bool = False,
     smoke: bool = False,
@@ -156,13 +159,14 @@ async def run_loop(
     re-raises after the ``finally`` block) unless resume-in-place
     absorbs them as transient SDK failures.
 
-    When ``smoke`` is ``True``, the loop runs in deploy-smoke mode:
-    ``contemplate`` runs with the same settings as production (so the
-    smoke iteration validates the real configuration end-to-end), but
-    every phase that does external work or downstream evolution is
-    skipped. Concretely, ``respond_to_messages`` (Telegram side effect),
-    ``implement_approved_plans`` (writes throwaway code into the snapshot),
-    ``check_merged_plans``, ``process_rejected_plans``, ``generate_task``,
+    When ``smoke`` is ``True``, the loop runs in deploy-smoke mode: each
+    iteration makes one tool-free, session-attached ``smoke_probe`` call
+    (``MaestroAgent._run_smoke_probe``) whatever the resume cursor, so the
+    deploy validates the real SDK configuration end-to-end, and every
+    phase that spends tokens, does external work or downstream evolution is
+    skipped. Concretely, ``respond_to_messages`` (Telegram
+    side effect), ``implement_approved_plans`` (writes throwaway code into
+    the snapshot), ``check_merged_plans``, ``process_rejected_plans``,
     ``evolve``, and ``dream`` are all skipped. The remaining phases still
     run so the smoke iteration exercises startup, wiring, phase
     orchestration, real SDK integration, and the shutdown path.
@@ -176,7 +180,6 @@ async def run_loop(
         ("evolve_every", evolve_every),
         ("dream_every", dream_every),
         ("audit_self_every", audit_self_every),
-        ("contemplate_every", contemplate_every),
         ("curate_every", curate_every),
     ):
         if val < 0:
@@ -191,9 +194,43 @@ async def run_loop(
 
     # Write the heartbeat immediately so the Docker healthcheck can pass
     # before crash reporting, the startup Telegram call, or the first
-    # iteration's LLM phases have a chance to delay it.
+    # iteration's LLM phases have a chance to delay it, then register it
+    # as the SDK heartbeat sink so a long rate-limit sleep inside the
+    # startup or idle probes keeps ticking it. One ``finally`` owns the
+    # sink's lifetime across every exit from the loop.
     agent._write_heartbeat()
+    set_heartbeat_sink(agent._write_heartbeat)
+    try:
+        return await _run_loop_body(
+            agent,
+            interval=interval,
+            max_iters=max_iters,
+            evolve_every=evolve_every,
+            task_every=task_every,
+            dream_every=dream_every,
+            audit_self_every=audit_self_every,
+            curate_every=curate_every,
+            curate_enabled=curate_enabled,
+            smoke=smoke,
+        )
+    finally:
+        clear_heartbeat_sink()
 
+
+async def _run_loop_body(
+    agent: MaestroAgent,
+    *,
+    interval: int,
+    max_iters: int,
+    evolve_every: int,
+    task_every: int,
+    dream_every: int,
+    audit_self_every: int,
+    curate_every: int,
+    curate_enabled: bool,
+    smoke: bool,
+) -> bool:
+    """Startup and main loop of :func:`run_loop`, run with the sink set."""
     # Immediate feedback that the loop (and Telegram) is working
     await agent._notify_best_effort(
         f"Maestro loop started (interval={interval}s, "
@@ -213,10 +250,7 @@ async def run_loop(
         resume_phase,
         resume_exit_code,
         crashed,
-        restored_message_context,
-        restored_reflection,
         restored_iteration_usage,
-        restored_session_a_id,
         restored_session_b_id,
         persisted_throttle_entered_at,
         persisted_peak_throttle_active,
@@ -227,6 +261,7 @@ async def run_loop(
         restored_consecutive_stale_sessions,
         persisted_maintenance_milestone,
     ) = agent._read_lifecycle_progress()
+    restored_reply_to_id = agent._lifecycle.read_reply_to_id()
     restored_reply_context = agent._lifecycle.read_reply_context()
     agent._budget_throttle_entered_at = persisted_throttle_entered_at
     agent._peak_throttle_active_persisted = persisted_peak_throttle_active
@@ -268,15 +303,6 @@ async def run_loop(
     # ``resume_iteration - 1`` on the unknown-phase fallback so the loop body's
     # first ``iteration += 1`` lands on ``resume_iteration``.
     agent._resume_iteration = resume_iteration
-    # Conscious-access workspace continuity (proposal 130). Restore the last
-    # recorded moment id so the next ``attend`` pass can prove ``linked``, and
-    # arm the one-shot crash-gap marker from the same startup ``crashed`` flag
-    # that drives crash detection, so a moment recorded after a hard kill is
-    # classified ``crash_gap`` rather than ``linked``.
-    agent._active_conscious_moment_id = (
-        agent._lifecycle.read_active_conscious_moment_id()
-    )
-    agent._pending_crash_gap = crashed
     # Hoisted out of the ``if crashed:`` block so the startup-cooldown
     # gate below can read the prior crash's SDK category.
     crash_sdk_error: SDKError | None = agent._read_crash_sdk_context()
@@ -384,7 +410,7 @@ async def run_loop(
         # loop's first ``shutdown.is_set()`` check breaks before any
         # iteration runs and the ``finally`` block cleans up.
     else:
-        await agent._probe_rate_limit()
+        await agent._probe_rate_limit(smoke=smoke)
 
     # Start Telegram polling for approvals, rejections, and messages
     telegram_polling_started = False
@@ -400,6 +426,8 @@ async def run_loop(
         ) -> None:
             if await agent._handle_maintenance_command(text):
                 return
+            if await operational_review_trigger.handle_review_command(agent, text):
+                return
             if agent.message_store is None:
                 return
             agent.message_store.save_message(build_telegram_inbound_message(
@@ -414,8 +442,6 @@ async def run_loop(
             await agent.notifier.start_approval_polling(
                 _on_approve, _on_reject,
                 on_message=on_message,
-                on_publication_approve=agent._on_publication_approve,
-                on_publication_reject=agent._on_publication_reject,
             )
             telegram_polling_started = True
             logger.info("Telegram approval polling started")
@@ -430,7 +456,9 @@ async def run_loop(
     # iteration at the saved phase instead of from the beginning.
     if resume_phase is not None and resume_iteration > 0:
         try:
-            start_phase_index = _LOOP_PHASES.index(resume_phase)
+            start_phase_index = _LOOP_PHASES.index(
+                _RETIRED_PHASE_SUCCESSORS.get(resume_phase, resume_phase),
+            )
         except ValueError:
             logger.warning(
                 "Unknown resume phase %r in lifecycle file; restarting iteration",
@@ -448,11 +476,9 @@ async def run_loop(
             # resumed phase sees the same context the failed pass had.
             iteration = resume_iteration
             agent._resumed_mid_iteration = True
-            agent._iter_message_context = restored_message_context
             agent._iter_reply_context = restored_reply_context
-            agent._iter_reflection = restored_reflection
+            agent._iter_reply_to_id = restored_reply_to_id
             agent._iteration_usage = restored_iteration_usage
-            agent._iter_session_a_id = restored_session_a_id
             agent._iter_session_b_id = restored_session_b_id
             logger.info(
                 "Resuming loop at iteration %d phase %s",
@@ -599,40 +625,6 @@ async def run_loop(
                     started_at=datetime.now(UTC).isoformat(),
                 )
 
-            if agent._last_status_iteration != iteration:
-                _cached_diag: diagnostics.DiagnosticSnapshot | None = None
-                try:
-                    # Thread ``context_window`` and the host-capacity reading
-                    # so the hoisted snapshot carries the same enrichment
-                    # ``contemplate`` builds today (proposal 062 step 4,
-                    # proposal 125); it then reuses this one via
-                    # ``self._iter_diag_snapshot`` (#1211). Threading the
-                    # reading here (not only at contemplate's fallback build)
-                    # is what makes the sensor reach the loop path when the
-                    # flag is on, mirroring how ``context_window`` is wired.
-                    _cached_diag = diagnostics.build_diagnostic_snapshot(
-                        agent.config.app_log_path,
-                        memory_dir=agent.config.memory_dir,
-                        context_window=latest_context_window(),
-                        host_capacity=(
-                            host_capacity.read_host_capacity()
-                            if agent.config.host_capacity_sensor_enabled
-                            else None
-                        ),
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to build diagnostic snapshot for status",
-                        exc_info=True,
-                    )
-
-                agent._iter_diag_snapshot = _cached_diag
-                await agent._send_status_update(
-                    iteration=iteration,
-                    diag_snapshot=_cached_diag,
-                )
-                agent._last_status_iteration = iteration
-
             # Per-iteration ephemeral state lives on ``self`` so
             # ``_persist_progress`` and ``_write_lifecycle_shutdown`` can
             # mirror it to ``lifecycle.json``. Resets are gated on
@@ -640,9 +632,8 @@ async def run_loop(
             # resuming mid-iteration — on a rate-limit retry or crash
             # restart we restore from disk instead of wiping.
             if start_phase_index == 0 and not is_resuming:
-                agent._iter_message_context = ""
                 agent._iter_reply_context = ""
-                agent._iter_reflection = ""
+                agent._iter_reply_to_id = None
                 # Drop the per-iteration merge-truth memo so the first
                 # PR-servicing face this iteration re-observes (proposal 087
                 # step 3). Only on a genuinely fresh iteration — a
@@ -651,6 +642,7 @@ async def run_loop(
                 # Drop the per-iteration PR-readiness memo too (089 step 2),
                 # so the first readiness consult this iteration re-observes.
                 agent._pr_readiness_memo.clear()
+                agent._thread_scan_failed_memo.clear()
                 # Drop the per-iteration CI-failure-oracle surfaced-line cache
                 # (102) so a stale surfaced fact can't author this lap's verdict.
                 agent._ci_oracle_surfaced.clear()
@@ -674,17 +666,20 @@ async def run_loop(
             # promoted to instance attributes (proposal 106) so the
             # migrated ``_phase_*`` runners — bound methods that cannot
             # touch a caller's locals — can share them. Reset at the top of
-            # each iteration body; created lazily by
-            # ``_get_or_create_session`` (which gates on
-            # ``config.enable_session_reuse`` internally). Smoke mode keeps
-            # session reuse on so the deploy iteration exercises the same
-            # SDK code path production runs.
-            agent._session_a = None  # contemplation
+            # each iteration body. A smoke iteration opens none: its one SDK
+            # round-trip is the smoke probe.
             agent._session_b = None  # evolution
 
             stop_for_shutdown = False
             retry_phase_index: int | None = None
             try:
+                if smoke:
+                    # The deploy probe carries smoke's one SDK round trip,
+                    # whatever the restored cursor. ``phase_index`` is bound
+                    # first so a classified probe failure resumes in place
+                    # at the cursor (the handlers read it).
+                    phase_index = start_phase_index
+                    await agent._run_smoke_probe()
                 for phase_index in range(start_phase_index, len(_LOOP_PHASES)):
                     phase = _LOOP_PHASES[phase_index]
                     agent._current_phase = phase
@@ -706,7 +701,6 @@ async def run_loop(
                         evolve_every=evolve_every,
                         dream_every=dream_every,
                         audit_self_every=audit_self_every,
-                        contemplate_every=contemplate_every,
                         curate_every=curate_every,
                         curate_enabled=curate_enabled,
                         body_frozen=freeze,
@@ -737,7 +731,6 @@ async def run_loop(
                     # Bookkeeping always runs, whether or not the body
                     # ran, so the next phase always sees a consistent
                     # cursor.
-                    agent._capture_session_id("a", agent._session_a)
                     agent._capture_session_id("b", agent._session_b)
 
                     # Persist the cursor pointing at the next phase, then
@@ -776,7 +769,6 @@ async def run_loop(
                             _MAX_CONSECUTIVE_STALE_SESSIONS,
                         )
                         raise
-                    agent._iter_session_a_id = None
                     agent._iter_session_b_id = None
                     agent._persist_progress(
                         iteration, _LOOP_PHASES[retry_phase_index],
@@ -814,7 +806,6 @@ async def run_loop(
                             _MAX_CONSECUTIVE_STREAM_STALLS,
                         )
                         raise
-                    agent._iter_session_a_id = None
                     agent._iter_session_b_id = None
                     agent._persist_progress(
                         iteration,
@@ -865,7 +856,6 @@ async def run_loop(
                             _MAX_CONSECUTIVE_CLI_CRASHES,
                         )
                         raise
-                    agent._capture_session_id("a", agent._session_a)
                     agent._capture_session_id("b", agent._session_b)
                     agent._persist_progress(
                         iteration,
@@ -897,6 +887,14 @@ async def run_loop(
                         )
                 elif exc.category != ErrorCategory.RATE_LIMIT:
                     raise
+                elif smoke:
+                    # A rate-limited smoke probe says nothing about the new
+                    # build: end the run inconclusive (no cooldown, no idle)
+                    # so the deploy can restore and retry after the reset.
+                    agent._stop_smoke_rate_limited(
+                        exc.resets_at, where=_LOOP_PHASES[phase_index],
+                    )
+                    stop_for_shutdown = True
                 else:
                     # The for-loop variable ``phase_index`` is still in
                     # scope here — it holds the index of the phase
@@ -909,10 +907,9 @@ async def run_loop(
                     # phase so a hard kill during cooldown still
                     # resumes at the right spot. ``_persist_progress``
                     # mirrors the ephemeral per-iteration state
-                    # (message_context, reflection, iteration_usage,
-                    # session_a_id, session_b_id) so the retry
+                    # (reply_context, iteration_usage, session_b_id) so the
+                    # retry
                     # re-enters the failed phase with the same context.
-                    agent._capture_session_id("a", agent._session_a)
                     agent._capture_session_id("b", agent._session_b)
 
                     if (
@@ -973,11 +970,10 @@ async def run_loop(
                 # rate-limit, or error path). The session ids were
                 # already captured into ``self._iter_session_*_id``
                 # before this finally runs, so disconnect is safe.
-                for _sess in (agent._session_a, agent._session_b):
-                    if _sess is not None:
-                        with contextlib.suppress(Exception):
-                            await disconnect_session(_sess)
-                agent._session_a = agent._session_b = None
+                if agent._session_b is not None:
+                    with contextlib.suppress(Exception):
+                        await disconnect_session(agent._session_b)
+                agent._session_b = None
 
             if retry_phase_index is not None:
                 # Rate-limit retry — the cooldown has elapsed (or was
@@ -1016,10 +1012,8 @@ async def run_loop(
                 agent._consecutive_stream_stalls = 0
                 agent._consecutive_stale_sessions = 0
                 agent._rate_limit_idle_entered_at = None
-                agent._iter_message_context = ""
                 agent._iter_reply_context = ""
-                agent._iter_reflection = ""
-                agent._iter_session_a_id = None
+                agent._iter_reply_to_id = None
                 agent._iter_session_b_id = None
                 agent._resume_iteration = iteration
                 agent._resume_phase = None
@@ -1037,24 +1031,10 @@ async def run_loop(
                     agent._flush_iteration_usage()
                 break
 
-            # Persist this iteration's conscious-workspace broadcast receipts
-            # (proposal 130). Runs only on a normally completing iteration —
-            # the ``stop_for_shutdown`` break above skips it, so on a shutdown
-            # break or crash the ``attend``-time bootstrap row survives without
-            # receipts, the honest degraded state. Best-effort so a ledger
-            # write error never crashes the loop: it catches ``OSError`` (the
-            # JSONL backend) *and* ``sqlite3.Error`` (the
-            # ``SqliteConsciousEpisodeLedger`` under ``[paths]
-            # sqlite_state_enabled``, whose ``append`` raises the sqlite3
-            # family, not ``OSError``). No-op unless the broadcast flag is on
-            # and receipts were collected.
-            try:
-                agent._finalize_conscious_episode()
-            except (OSError, sqlite3.Error):
-                logger.debug(
-                    "Failed to finalize conscious episode", exc_info=True,
-                )
-
+            if not smoke:
+                # A Telegram ``/review`` only banked the request; it runs
+                # here, at the iteration boundary, off the poll task.
+                await operational_review_trigger.service_banked_review(agent)
             agent._flush_iteration_usage()
 
             # Burn-rate throttle — end-of-iteration so the rate is based

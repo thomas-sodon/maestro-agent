@@ -8,13 +8,12 @@ coverage, and the browser suite without a murmur; the only thing between a
 committed token and ``origin/main`` was a human noticing it in a diff.
 
 These tests turn the *hard-block credential* slice of that rule into a gate at
-zero cost, reusing the in-tree scanner :mod:`maestro.secret_scan` already
-backing the publication-approval path. They fence exactly what
+zero cost, reusing the in-tree scanner :mod:`maestro.secret_scan`. They fence exactly what
 ``HARD_BLOCK_PATTERNS`` covers — Anthropic/OpenAI keys, GitHub tokens, AWS
 access keys, private-key blocks, keyword-proximate base64. Credential shapes
 outside that tuple (notably a Telegram bot token) and PII are *not* covered
-and stay human-enforced; widening the pattern set touches the publication
-path's own blast radius and belongs in its own change.
+and stay human-enforced; widening the pattern set touches every scanner
+consumer's blast radius and belongs in its own change.
 
 They read committed repo artifacts rather than exercising runtime file I/O,
 so — like the repo-tree guard in ``tests/test_no_line_citations_in_docs`` —
@@ -45,6 +44,7 @@ _KNOWN_OVERLAYS = frozenset(
     {
         "maestro.toml",
         "maestro.development.toml",
+        "maestro.docker.toml",
         "maestro.production.toml",
     }
 )
@@ -77,9 +77,8 @@ def _hard_block_report(sources: Iterable[tuple[str, str]]) -> str:
 
     Pure over ``(name, text)`` pairs rather than reading files itself, so the
     offender branch — dead for as long as the tree stays clean — is exercised
-    by the seeded negative control below. Coverage measures only ``maestro/``
-    and ``maestro_review/``, so an unreachable branch here is flagged by
-    nothing else.
+    by the seeded negative control below. Coverage measures only ``maestro/``,
+    so an unreachable branch here is flagged by nothing else.
     """
     offenders: list[tuple[str, list[str]]] = []
     for name, text in sources:

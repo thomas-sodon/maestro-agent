@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger("maestro")
 
@@ -28,7 +27,7 @@ class NotifierTransportError(Exception):
     """A notifier's transport/timeout failure — the channel was briefly
     unreachable, not a programming error.
 
-    Notifier-agnostic so callers (e.g. the best-effort status ping) can
+    Notifier-agnostic so callers (e.g. a best-effort notification) can
     absorb a transient network blip without coupling to any concrete
     transport library. Concrete notifiers translate their transport-layer
     transients into this type; everything else propagates unchanged.
@@ -79,45 +78,9 @@ class Notifier(ABC):
         """
         return  # no-op by default
 
-    async def notify_publication_for_review(
-        self, proposal_id: str, message: str,
-    ) -> None:
-        """Send a publication-proposal review notification.
-
-        Subclasses may override to add interactive Approve/Reject buttons
-        specific to publication proposals. Default falls back to a plain
-        text notification.
-        """
-        await self.notify(message)
-
-    async def resolve_publication(
-        self, proposal_id: str, label: str,
-    ) -> None:
-        """Notify that a publication proposal has been resolved externally.
-
-        Mirrors :meth:`resolve_plan` for the publication approval surface.
-        Default implementation is a no-op; subclasses with interactive
-        message support should override this.
-        """
-        return  # no-op by default
-
     async def ask_thomas(self, question: str, message_id: str) -> None:
         """Send a question to Thomas. Default falls back to notify()."""
         await self.notify(f"Question: {question}")
-
-    async def start_message_polling(
-        self, on_message: Callable[[str, str | None], Awaitable[None]],
-    ) -> None:
-        """Start listening for inbound text messages. Default no-op.
-
-        ``on_message`` receives ``(text, reply_to)``: ``reply_to`` is the
-        question ``message_id`` the inbound text answers, or ``None``.
-        """
-        return  # no-op by default
-
-    async def stop_message_polling(self) -> None:
-        """Stop listening for inbound text messages. Default no-op."""
-        return  # no-op by default
 
 
 class NullNotifier(Notifier):

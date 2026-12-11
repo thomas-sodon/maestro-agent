@@ -25,10 +25,11 @@ one label and the openers admitted to open it:
 |---|---|---|
 | `gate` | `gap:maestro` | detector |
 | `source_budget` | `gap:maestro` | detector |
-| `toolchain` | `gap:maestro` | refusal caller |
-| `capability` | `gap:capability` | refusal caller |
 
-`GAP_LABELS` is exactly `gap:maestro` and `gap:capability`.
+`GAP_LABELS` is exactly `gap:maestro` and `gap:capability`; `gap:capability`
+survives as an operator-labelled trust path even though no owner-id prefix
+mints one (the retired `toolchain`/`capability` refusal-caller prefixes were
+never opened by any shipped caller).
 
 ## The opener door
 
@@ -69,8 +70,8 @@ block, and the plan is pinned to its gap. A gap fuels at most
 
 When a gap reaches `max_plans_per_gap`, it is labelled `needs-decision` and
 skipped. `deliver_gap_decision_asks` sends Thomas a plain `ask_thomas`
-`[gap-decision #N]` message; the first threaded reply naming build or buy is
-applied by `apply_gap_decision` (build clears the label, buy keeps it). Only an
+`[gap-decision #N]` message; the first threaded reply naming build or park is
+applied by `apply_gap_decision` (build clears the label, park keeps it; a legacy 'buy' reads as park via `_LEGACY_DECISION_WORDS`). Only an
 operator close drops a gap.
 
 ## The gap ledger

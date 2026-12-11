@@ -3,7 +3,8 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | HIGH |
-| **Status** | burn-in:observing |
+| **Status** | superseded |
+| **Superseded by** | [169](169-retirements-w-r.md) — r2 #4739 deleted the priced reflection, `reflection_retrieval`, `grounded_reflection_enabled` and `REFLECTION_READ_ONLY` |
 | **Affects** | new `maestro/reflection_retrieval.py`, `maestro/consciousness.py` (`introspect`, `_introspect_complete`, `_introspect_complete_after_verdict`, `_introspect_complete_impl`), `maestro/agent.py` (`_phase_contemplate`, `contemplate`, `_get_or_create_session`), `maestro/prompts/reflection.py` (`PREDICTION_REQUIREMENT`, `format_prediction_requirement`, `has_prediction_markers`), `maestro/cli.py` (`_build_agent_tools`), `maestro/tools.py`, `maestro/sdk.py` (`QueryOptions`, `query_on_session`), `maestro/config.py`, `maestro/config_settings.py`, `maestro/toml_config.py`, `maestro.toml`, `maestro/flag_lifecycle.py`, `tests/test_structural_guards.py`, tests |
 | **What landed** | Steps 1–6. **Step 1:** `maestro/reflection_retrieval.py` is the single owner of the read-only reflection retrieval surface's policy — the `READ_ONLY_REFLECTION_TOOLS` allowlist (the eleven read-only members of the five `_build_agent_tools` introspection servers), the `MUTATING_INTROSPECTION_TOOLS` exclusion set, the hard `MAX_REFLECTION_TOOL_CALLS` budget, the `REFLECTION_TOOL_RESULT_CHAR_CAP` per-result cap, the pure `build_reflection_tool_set()` inclusion-by-allowlist filter, and the bounded `build_bounded_reflection_tool_set()` constructor that wraps each tool with an in-process shared call counter and the per-result cap; covered by `tests/test_reflection_retrieval.py` and the sole-owner guard in `tests/test_structural_guards.py`. **Step 2:** the default-off `[loop] grounded_reflection_enabled` flag is registered end-to-end (`config.py`, `config_settings.py`, `maestro.toml`, `flag_lifecycle.py`'s `EXPERIMENTAL_FLAGS`). **Step 3:** `MaestroAgent._build_contemplation_session_options` builds the slot-A session with the bounded read-only surface (materialised through `AnthropicToolAdapter().materialize`) and `max_turns=REFLECTION_SESSION_MAX_TURNS` when active; flag-off keeps `tools=[]` byte-identical. **Step 4:** the completion contract is tool-loop-safe — `sdk.message_has_tool_use` keeps the early-exit predicates (`_introspect_complete`, `_introspect_complete_after_verdict`, `_introspect_complete_unpriced`) from firing while a tool-use turn is pending, the `_MAX_REFLECTION_CHARS` ceiling counts assistant text only, and the in-process budget returns a graceful `is_error` once `MAX_REFLECTION_TOOL_CALLS` is exhausted. **Step 5:** `format_prediction_requirement` gains a `grounded_reflection_active` kwarg (threaded through `Consciousness.introspect`, fed by `MaestroAgent._grounded_reflection_active()` in `contemplate` so the prompt steering and the attached tools share one predicate per cycle) that prepends `_grounded_reflection_steering()` — a preamble enumerating the allowlisted `READ_ONLY_REFLECTION_TOOLS` and stating plainly there is no `Bash`/shell this turn — **before** the trailing prediction markers, leaving the streaming early-exit contract untouched; flag-off/inactive the rendered prompt is byte-identical (`tests/test_prompts.py`, `tests/test_reflection_prediction.py`). **Step 6:** `MaestroAgent._grounded_reflection_active` degrades the session to `tools=[]` under `budget_throttle_active`, so the most expensive phase is never widened while the loop is slowing. |
 | **What is missing** | Step 7. The redundant verify-steering prose is not yet folded into the pull capability (Phase C, sequenced behind the flag's production observation window). |
@@ -12,7 +13,7 @@
 
 ## Description
 
-> **Burn-in.** Partially completed — all behaviour-code has landed and runs behind its flag; what remains is the burn-in observation window, then graduating the flag and decommissioning the retired logic. See [README.md](../README.md#status-key).
+> **Superseded by [169](169-retirements-w-r.md).** r2 #4739 deleted the priced reflection, `reflection_retrieval`, `grounded_reflection_enabled` and `REFLECTION_READ_ONLY`. The file is retained for history; do not implement its remaining steps.
 
 The priced reflection (`Consciousness.introspect`, driven each cycle by `agent.contemplate`) is the one place Maestro forms and grades beliefs about itself and its own code. It runs on a **deliberately tool-free** session and is grounded only by whatever the loop **pushes** into its prompt — the diagnostic snapshot, the health summary, the measurement blind spots, the falsification hint, the measured-behavioral-data block, and (behind 130) the conscious-moment broadcast. It can never **pull** the one specific fact its current thought hinges on. When a reflection confronts its prior bet and needs to check whether `_wip_owns_slot` does X, or whether PR #N actually landed, it has no way to look — so it either narrates around an unverified premise or, acting on an emergent "verify before you judge" instinct, reaches for a tool the tool-free session cannot serve.
 
@@ -24,13 +25,13 @@ End state: a reflection that judges a premise reads it first, on a surface that 
 
 ## Production Evidence
 
-All figures read strictly read-only from the live data dir resolved via the `maestro-loop` bind-mount at `/opt/maestro/data` (`$DATA_DIR`).
+All figures read strictly read-only from the live data dir resolved via the `maestro-loop` bind-mount at `/home/maestro/maestro/data` (`$DATA_DIR`).
 
 **The acute failure — one loop-killing crash (RCA #3842).** `journal.jsonl` carries the crash milestone; `logs/maestro.log` carries the traceback; the SDK transcript is authoritative.
 
 ```
 -- $DATA_DIR/logs/maestro.log (2026-09-12 05:58:46 UTC) --
-[engine] turn 1 end (turns=2 usage in=4805 out=1039 cost=$— api=16850ms stop=stop_sequence resultLen=0)
+[engine] turn 1 end (turns=2 usage in=4805 out=1039 cost=$0.4920 api=16850ms stop=stop_sequence resultLen=0)
 SDK text: The model's tool call could not be parsed (retry also failed).
 [WARNING] SDK returned empty completion (terminal error result is_error status=None, caller=introspect, ...) — raising UNKNOWN
 [ERROR] run_loop crashing on unhandled SDKError: SDK returned terminal error result (is_error status=None, ...)
@@ -56,7 +57,7 @@ SDK text: The model's tool call could not be parsed (retry also failed).
 
 **The classification asymmetry that makes the reach fatal.** Over the log window (2026-09-08 19:19 → 2026-09-12 11:00) there were 31 empty completions: 30 from `auto_fix` / `implement_plan` shaped `"(no result message)"` → `ErrorCategory.STREAM_STALL` (transient, resumed in place); the **1** from `introspect` shaped `"(terminal error result is_error)"` → `ErrorCategory.UNKNOWN` (hard crash). The executor callers recover from an empty turn; the tool-free reflection caller does not.
 
-**Cost profile.** Over the trailing 200 iterations of `usage.jsonl`, `introspect` ran in 37 and completed in ≤2 turns each; the crash turn alone billed a full priced turn for a *truncated* reflection. `agent.contemplate` is annotated in code as "the loop's most expensive phase." Any retrieval loop must therefore be hard-capped, not open-ended.
+**Cost profile.** Over the trailing 200 iterations of `usage.jsonl`, `introspect` ran in 37 and completed in ≤2 turns each; the crash turn alone billed $0.4920 for a *truncated* reflection. `agent.contemplate` is annotated in code as "the loop's most expensive phase." Any retrieval loop must therefore be hard-capped, not open-ended.
 
 ## Prior Point Fixes (whack-a-mole ledger)
 
@@ -141,7 +142,7 @@ Rows 1–5 keep patching a text-only completion contract; rows 6–8 keep pushin
 - **Trust boundary.** The surface is read-only by construction and structurally pinned (Step 1 guard); it exposes no mutating tool and no `Bash`, so it cannot push, merge, or write, and it needs no action-gating. Read-only code reading exposes source the agent already reads in task phases; no new secret surface.
 - **Interaction with 130's broadcast.** 130 pushes the conscious moment into `introspect` via `workspace_moment`; this proposal adds pull alongside it. They compose — push selects what to attend to, pull verifies it — and neither's flag depends on the other's being on.
 
-**Falsifiability.** If the design is right: the `introspect` terminal-error crash recurrence goes to 0 with the flag on, and the premise-accuracy of reflection-cited claims improves (tracked against the `measure-premise-accuracy` reading and the reality-refutation sensor, which should see fewer git-refuted reflection premises). If crashes persist, or refuted premises hold steady, the design has not closed the class and the flag does not graduate.
+**Falsifiability.** If the design is right: the `introspect` terminal-error crash recurrence goes to 0 with the flag on, and the premise-accuracy of reflection-cited claims improves (tracked against the premise-accuracy reading in `maestro plan-validity` and the reality-refutation sensor, which should see fewer git-refuted reflection premises). If crashes persist, or refuted premises hold steady, the design has not closed the class and the flag does not graduate.
 
 ## Out of scope
 

@@ -20,7 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.escalation_bridge import JsonEscalationLedger, has_standdown
 from maestro.evolution_tend import CI_FAILURE_ON_HEAD_SUMMARY, TendPRsResult
 from maestro.loop.pr_remediation import (
@@ -37,6 +36,7 @@ from maestro.loop.pr_remediation import (
     _tend_clearable_blockers,
     read_thread_reply_manifest,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import EvolutionPlan
 from maestro.pr_facts import MergeTruth
 from maestro.pr_remediation_state import PrRemediationState
@@ -56,11 +56,11 @@ class _StubConfig(SimpleNamespace):
     """Stub config carrying ``Config``'s *derived* refuted-release budget.
 
     The tests flip ``refutable_standdown_enabled`` on the built stub, and
-    ``deliver_handoff_cfg`` reads the derived
-    ``Config.active_refutation_release_cap`` — which is the union of that flag
-    and the raw cap. A plain ``SimpleNamespace`` attribute would freeze the
-    derivation at build time and read stale after the flip, so the stub mirrors
-    the real property rather than pinning a value.
+    ``prune_refuted_standdowns`` bounds its ``count_refutation_releases`` probe
+    by the derived ``Config.active_refutation_release_cap`` — which is the union
+    of that flag and the raw cap. A plain ``SimpleNamespace`` attribute would
+    freeze the derivation at build time and read stale after the flip, so the
+    stub mirrors the real property rather than pinning a value.
     """
 
     @property
@@ -70,15 +70,15 @@ class _StubConfig(SimpleNamespace):
         return int(self.standdown_refutation_release_cap)
 
 
-def _consciousness_mock() -> MagicMock:
-    """Consciousness stub whose ``mutate_self_model`` runs its callback.
+def _loop_state_mock() -> MagicMock:
+    """``LoopStateStore`` stub whose ``mutate`` runs its callback.
 
-    The real owner hands the callback the *re-read live* model; the stub hands
-    it ``load_self_model.return_value``, which is the model the test seeded —
-    the same object its assertions read back.
+    The real owner hands the callback the *re-read live* state; the stub hands
+    it ``load.return_value``, which is the state the test seeded — the same
+    object its assertions read back.
     """
     mock = MagicMock()
-    mock.mutate_self_model.side_effect = lambda fn: fn(mock.load_self_model())
+    mock.mutate.side_effect = lambda fn: fn(mock.load())
     return mock
 
 
@@ -133,11 +133,12 @@ def _stub_agent(**overrides: Any) -> SimpleNamespace:
             standdown_refutation_release_cap=2,
         ),
         memory=MagicMock(),
-        # ``mutate_self_model`` (#3716) is the transactional write door the
-        # tend route now takes. Apply the callback to whatever model the test
-        # seeded on ``load_self_model`` so the existing assertions — which
-        # inspect that same ``model`` object — still observe the append.
-        consciousness=_consciousness_mock(),
+        # ``LoopStateStore.mutate`` (#3716, proposal 170) is the transactional
+        # write door the tend route takes. Apply the callback to whatever state
+        # the test seeded on ``load`` so the existing assertions — which
+        # inspect that same object — still observe the append.
+        consciousness=MagicMock(),
+        loop_state=_loop_state_mock(),
         remediation_tracker=remediation_tracker_mock,
         pr_ledger=pr_ledger_mock,
         # PR-admission provenance backend (proposal 106): the tend-route writer
@@ -1184,8 +1185,8 @@ def test_route_feedback_empty_tend_result_is_noop() -> None:
     """No routed categories → the self-model is never loaded or saved."""
     stub = _stub_agent()
     _controller(stub).route_feedback(TendPRsResult())
-    stub.consciousness.load_self_model.assert_not_called()
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.load.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
 
 
 def test_route_feedback_ledger_exhausted_skips_routing() -> None:
@@ -1201,7 +1202,7 @@ def test_route_feedback_ledger_exhausted_skips_routing() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
 
@@ -1213,7 +1214,7 @@ def test_route_feedback_ledger_exhausted_skips_routing() -> None:
     _controller(stub).route_feedback(result)
     # Budget exhausted — PR must not appear in pending_pr_requests.
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
     pr_ledger_mock.grant_fresh_attempts.assert_not_called()
 
 
@@ -1231,7 +1232,7 @@ def test_route_feedback_conflict_grants_fresh_ledger_budget() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     # Block at the (later) repetition gate so the dispatch-seam assertion
     # needs no real plan/memory plumbing behind the append path.
     stub.remediation_tracker.should_reroute.return_value = False
@@ -1272,7 +1273,7 @@ def test_route_feedback_conflict_admits_remediation() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -1302,7 +1303,7 @@ def test_route_feedback_conflict_dedups_already_pending_entry() -> None:
     )
     model.pending_pr_requests = [existing]
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -1312,7 +1313,7 @@ def test_route_feedback_conflict_dedups_already_pending_entry() -> None:
     # No duplicate enqueued; nothing fresh to persist.
     assert len(model.pending_pr_requests) == 1
     assert model.pending_pr_requests[0] is existing
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
 
 
 # --- lap-budget standdown gate (proposal 080 Phase 3) -----------------------
@@ -1334,7 +1335,7 @@ def test_route_feedback_active_standdown_suppresses_minting() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
 
@@ -1353,7 +1354,7 @@ def test_route_feedback_active_standdown_suppresses_minting() -> None:
         _controller(stub).route_feedback(_changes_requested_result())
 
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
     # An active standdown short-circuits before any (re-)delivery.
     deliver.assert_not_called()
 
@@ -1365,7 +1366,7 @@ def test_route_feedback_budget_reached_delivers_and_suppresses() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
 
@@ -1385,7 +1386,7 @@ def test_route_feedback_budget_reached_delivers_and_suppresses() -> None:
         _controller(stub).route_feedback(_changes_requested_result())
 
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
     deliver.assert_called_once()
     handoff = deliver.call_args.args[1]
     assert handoff.pr_number == 10
@@ -1403,7 +1404,7 @@ def test_route_feedback_progress_aware_converging_pr_not_handed_off() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
     stub.memory.get_plan.return_value = None
@@ -1444,7 +1445,7 @@ def test_route_feedback_progress_aware_stuck_pr_handed_off_once() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
 
@@ -1485,7 +1486,7 @@ def test_route_feedback_progress_aware_off_uses_gross_count() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
 
@@ -1520,7 +1521,7 @@ def test_route_feedback_below_budget_admits_normally() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -1542,20 +1543,20 @@ def test_route_feedback_below_budget_admits_normally() -> None:
     deliver.assert_not_called()
     assert len(model.pending_pr_requests) == 1
     assert "Remediate PR #10" in model.pending_pr_requests[0].directive
-    stub.consciousness.mutate_self_model.assert_called_once()
+    stub.loop_state.mutate.assert_called_once()
 
 
 def test_route_feedback_budget_disabled_bypasses_standdown_gate() -> None:
     """Budget 0 bypasses the lap-budget gate — no resolved-prune, sensor, or
     standdown read — but the age-based expiry prune still runs (proposal 090):
-    its writer is gated on ``phantom_escalation_delivery_enabled``, not the lap
-    budget, so decoupling the expiry prune is the only path that clears an
-    issue-keyed claimed-escalation standdown when ``lap_budget == 0``."""
+    legacy issue-keyed claimed-escalation standdowns (no live writer since
+    proposal 169 step 7) must still age out, so decoupling the expiry prune from
+    the lap budget is the only path that clears one when ``lap_budget == 0``."""
     stub = _stub_agent()  # pr_remediation_lap_budget defaults to 0
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -1587,12 +1588,11 @@ def test_route_feedback_budget_disabled_clears_expired_claimed_escalation(
     mem_fs: dict[str, str],
 ) -> None:
     """Regression (PR #2908): with ``lap_budget == 0`` the age-based expiry
-    prune still clears an expired issue-keyed claimed-escalation standdown.
+    prune still clears an expired legacy issue-keyed claimed-escalation standdown.
 
-    ``deliver_claimed_escalation`` (proposal 090) is gated on
-    ``phantom_escalation_delivery_enabled``, not the lap budget, so an
-    ``expires_at`` prune nested under ``lap_budget > 0`` would never fire for a
-    delivery-enabled + budget-0 deployment — the plain-issue standdown could
+    Such rows have no live writer (proposal 169 step 7) but may remain on disk,
+    so an ``expires_at`` prune nested under ``lap_budget > 0`` would never fire
+    for a budget-0 deployment — the plain-issue standdown could
     never be released and would suppress minting forever while the ledger grew
     unbounded. Drive an empty tend pass over a real in-memory ledger and confirm
     the expired issue-keyed record is gone while an ``expires_at``-less PR record
@@ -1638,7 +1638,7 @@ def _admission_stub(**overrides: Any) -> tuple[SimpleNamespace, MagicMock]:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -1745,7 +1745,7 @@ def test_route_feedback_repetition_skips_accrue_to_lap_budget_handoff(
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub._vcs.rev_parse.return_value = "headX"
 
     # Zero success/partial stamps: the only laps that land nothing are the
@@ -1782,7 +1782,7 @@ def test_route_feedback_budget_disabled_records_no_skip() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = False
     stub._vcs.rev_parse.return_value = ""
 
@@ -1801,7 +1801,7 @@ def test_route_feedback_repetition_skip_records_when_budget_enabled() -> None:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = False
     # Below budget so no handoff fires this pass — isolate the skip recording.
     stub.remediation_tracker.skip_count.return_value = 0
@@ -1885,7 +1885,7 @@ async def test_merge_block_skip_does_not_exile_overflow_reroute(
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
 
@@ -1921,7 +1921,7 @@ def test_attempted_fruitless_comment_lap_still_blocks_reroute(
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
 
@@ -1963,7 +1963,7 @@ def _stub_for_standdown_carveout() -> tuple[Any, Any]:
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
     return stub, model
@@ -1989,7 +1989,7 @@ def test_route_feedback_standdown_routes_unserviced_review_thread(
 
     assert len(model.pending_pr_requests) == 1
     assert "Remediate PR #10" in model.pending_pr_requests[0].directive
-    stub.consciousness.mutate_self_model.assert_called_once()
+    stub.loop_state.mutate.assert_called_once()
     # The standdown persists; admission no longer stamps the routed thread
     # serviced (proposal 091), so comment-id 1 stays un-serviced until its
     # terminal reply is confirmed delivered.
@@ -2104,7 +2104,7 @@ def test_route_feedback_standdown_no_comment_problem_stays_suppressed(
         _controller(stub).route_feedback(_changes_requested_result(10))
 
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
 
 
 def test_route_feedback_standdown_routes_thread_predating_record(
@@ -2324,7 +2324,7 @@ def test_reply_completion_routes_outdated_thread_under_standdown(
     directive = model.pending_pr_requests[0].directive
     assert "Remediate PR #10" in directive
     assert "outdated review thread(s) needing a terminal reply marker" in directive
-    stub.consciousness.mutate_self_model.assert_called_once()
+    stub.loop_state.mutate.assert_called_once()
     # The standdown persists; admission no longer stamps (proposal 091), so the
     # reply-completion thread stays un-serviced until its terminal reply lands.
     assert escalation_bridge.has_standdown(JsonEscalationLedger(mem), 10) is True
@@ -2346,7 +2346,7 @@ def test_reply_completion_skipped_without_standdown(
         _controller(stub).route_feedback(_reply_completion_result(10))
 
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
 
 
 def test_reply_completion_skipped_when_budget_disabled(
@@ -2359,7 +2359,7 @@ def test_reply_completion_skipped_when_budget_disabled(
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
 
     with patch(
         "maestro.loop.pr_remediation.measure_unlanded_remediations",
@@ -2368,7 +2368,7 @@ def test_reply_completion_skipped_when_budget_disabled(
         _controller(stub).route_feedback(_reply_completion_result(10))
 
     assert model.pending_pr_requests == []
-    stub.consciousness.mutate_self_model.assert_not_called()
+    stub.loop_state.mutate.assert_not_called()
 
 
 # --- route_user_pr_message: human-demand routing (proposal 091) -------------
@@ -2792,7 +2792,7 @@ def test_route_feedback_lap_budget_standdown_is_not_refuted_by_code_owed(
     model = MagicMock()
     model.pending_pr_requests = []
     model.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = "head1"
     controller = _controller(stub)
@@ -2856,7 +2856,7 @@ def test_route_feedback_dedups_against_live_queue_not_snapshot() -> None:
     snapshot = MagicMock()
     snapshot.pending_pr_requests = []
     snapshot.pending_user_requests = []
-    stub.consciousness.load_self_model.return_value = snapshot
+    stub.loop_state.load.return_value = snapshot
     stub.remediation_tracker.should_reroute.return_value = True
     stub._vcs.rev_parse.return_value = ""
     stub.memory.get_plan.return_value = None
@@ -2865,7 +2865,7 @@ def test_route_feedback_dedups_against_live_queue_not_snapshot() -> None:
     rival = PendingPRRequest(directive="Remediate PR #10: rival", pr_branch="b")
     live = MagicMock()
     live.pending_pr_requests = [rival]
-    stub.consciousness.mutate_self_model.side_effect = lambda fn: fn(live)
+    stub.loop_state.mutate.side_effect = lambda fn: fn(live)
 
     with patch(
         "maestro.loop.pr_remediation.measure_unlanded_remediations",

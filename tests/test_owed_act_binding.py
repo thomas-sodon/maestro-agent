@@ -8,11 +8,11 @@ already observed, so every case here is offline: no agent, no host, no SDK.
 
 from __future__ import annotations
 
+import dataclasses
+
 from maestro.audit_checks import GateActivation
-from maestro.ci_diagnosis import CheckRun
 from maestro.config import Config
 from maestro.loop.owed_act_binding import (
-    failing_checks_for,
     gather_task_focus,
     make_disposal_offer_recorder,
     make_owed_act_seam,
@@ -202,25 +202,6 @@ def test_gather_task_focus_reproduces_todays_verdict_while_off() -> None:
     assert focus == Discretionary()
 
 
-def test_failing_checks_for_dedupes_and_preserves_order() -> None:
-    """The names come back through the CI-truth owner: deduped, in order."""
-    runs = (
-        CheckRun(name="quality", conclusion="failure"),
-        CheckRun(name="browser", conclusion="failure"),
-        CheckRun(name="quality", conclusion="failure"),
-        CheckRun(name="lint", conclusion="success"),
-    )
-    assert failing_checks_for(7, lambda _pr: runs) == ("quality", "browser")
-
-
-def test_failing_checks_for_degrades_to_empty_on_a_nameless_read() -> None:
-    """A name-less or empty rollup yields ``()`` — the caller keeps its text."""
-    assert failing_checks_for(7, lambda _pr: ()) == ()
-    assert failing_checks_for(
-        7, lambda _pr: (CheckRun(name="", conclusion="failure"),),
-    ) == ()
-
-
 class _RecordingBackend:
     """In-memory gate-activation backend capturing appended rows."""
 
@@ -235,10 +216,6 @@ class _RecordingBackend:
 
     def read_tail(self, limit: int) -> list[GateActivation]:
         return list(self.rows)[-limit:] if limit > 0 else []
-
-    def read_gate_tail(self, gate: str, limit: int) -> list[GateActivation]:
-        rows = [r for r in self.rows if r.gate == gate]
-        return rows[-limit:] if limit > 0 else []
 
 
 def test_disposal_recorder_stamps_diverged_on_code_owed() -> None:
@@ -290,3 +267,85 @@ def test_disposal_recorder_host_failure_records_dash() -> None:
     record(7)
     assert backend.rows[0].action == "aligned"
     assert backend.rows[0].detail == "pr=#7 owed=-"
+
+
+def test_gather_task_focus_forwards_the_stood_down_set() -> None:
+    """The gatherer passes the stood-down set through to the pure owner."""
+    states = {"maestro/evolve/abc": _state(7, "maestro/evolve/abc", "2026-01-01")}
+
+    def _observe(pr_num: int, _branch: str | None) -> PRReadiness:
+        return _readiness(pr_number=pr_num, branch_conflicting=True)
+
+    binding = owed_act_binding(Config())
+    stood = gather_task_focus(states, _observe, binding, stood_down=frozenset({7}))
+    assert stood == Discretionary()
+    owned = gather_task_focus(states, _observe, binding)
+    assert owned == TendOwnedPR(pr_number=7, owned_blocker="CONFLICTING")
+
+
+def test_gather_task_focus_releases_stood_down_changes_requested_pr() -> None:
+    """A CHANGES_REQUESTED review decision feeds the stood-down skip."""
+    state = dataclasses.replace(
+        _state(7, "maestro/evolve/abc", "2026-01-01"),
+        review_decision="changes_requested",
+    )
+    states = {"maestro/evolve/abc": state}
+
+    def _observe(pr_num: int, _branch: str | None) -> PRReadiness:
+        return dataclasses.replace(
+            _readiness(pr_number=pr_num), unresolved_threads=1,
+        )
+
+    binding = owed_act_binding(Config())
+    stood = gather_task_focus(states, _observe, binding, stood_down=frozenset({7}))
+    assert stood == Discretionary()
+    owned = gather_task_focus(states, _observe, binding)
+    assert owned == TendOwnedPR(pr_number=7, owned_blocker="THREADS_UNRESOLVED")
+
+
+def test_gather_task_focus_forwards_thread_carveout_live() -> None:
+    """A dead carve-out (bug comments off) releases a stood-down thread PR."""
+    states = {"maestro/evolve/abc": _state(7, "maestro/evolve/abc", "2026-01-01")}
+
+    def _observe(pr_num: int, _branch: str | None) -> PRReadiness:
+        return dataclasses.replace(
+            _readiness(pr_number=pr_num), unresolved_threads=1,
+        )
+
+    binding = owed_act_binding(Config())
+    dead = gather_task_focus(
+        states, _observe, binding,
+        stood_down=frozenset({7}), thread_carveout_live=False,
+    )
+    assert dead == Discretionary()
+    live = gather_task_focus(states, _observe, binding, stood_down=frozenset({7}))
+    assert live == TendOwnedPR(pr_number=7, owned_blocker="THREADS_UNRESOLVED")
+
+
+def test_gather_task_focus_releases_stood_down_pr_on_failed_thread_scan() -> None:
+    """A fail-safe thread count from a failed scan does not hold the slot."""
+    states = {"maestro/evolve/abc": _state(7, "maestro/evolve/abc", "2026-01-01")}
+
+    def _observe(pr_num: int, _branch: str | None) -> PRReadiness:
+        return dataclasses.replace(
+            _readiness(pr_number=pr_num), unresolved_threads=1,
+        )
+
+    probed: list[int] = []
+
+    def _failed(pr_num: int) -> bool:
+        probed.append(pr_num)
+        return True
+
+    binding = owed_act_binding(Config())
+    failed = gather_task_focus(
+        states, _observe, binding,
+        stood_down=frozenset({7}), thread_scan_failed=_failed,
+    )
+    assert failed == Discretionary()
+    assert probed == [7]
+    not_stood = gather_task_focus(
+        states, _observe, binding, thread_scan_failed=_failed,
+    )
+    assert not_stood == TendOwnedPR(pr_number=7, owned_blocker="THREADS_UNRESOLVED")
+    assert probed == [7]

@@ -17,8 +17,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from maestro.dashboard.public_schemas import PublicIdentityResponse
+from maestro.evolution_fuel import MAX_DECISION_NOTE_CHARS
+from maestro.gap_decision_inbox import OpenGapDecision, open_gap_decisions
 from maestro.loop.lifecycle import read_maintenance_state
-from maestro.memory import compute_plan_content_hash
+from maestro.memory import EvolutionPlan, compute_plan_content_hash
 from maestro.messaging import Message, build_dashboard_feedback_message
 from maestro.plan_feedback import (
     FEEDBACK_TEXT_MAX_CHARS,
@@ -31,7 +33,6 @@ from maestro.types import (
     DashboardMessageType,
     JournalEntryType,
     PlanStatus,
-    ProposalStatus,
 )
 
 if TYPE_CHECKING:
@@ -51,7 +52,6 @@ _LOOP_HEARTBEAT_STALE_SECONDS = 600
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
 VALID_PLAN_STATUSES: frozenset[str] = frozenset(get_args(PlanStatus))
-VALID_PROPOSAL_STATUSES: frozenset[str] = frozenset(get_args(ProposalStatus))
 
 # Single-view render cap for the pending-plan approval surface. The approval
 # endpoint pages the pending list at this width; every ``get_pending_plans()``
@@ -60,18 +60,8 @@ VALID_PROPOSAL_STATUSES: frozenset[str] = frozenset(get_args(ProposalStatus))
 # so no approvable plan is silently hidden below the cut.
 PENDING_PLANS_PAGE_SIZE = 25
 
-
-class RejectRequest(BaseModel):
-    """Strict body schema for the publication reject endpoint (022).
-
-    ``extra="forbid"`` turns unknown fields and wrong types into 400s
-    instead of silently ignoring them. A missing/blank reason falls back
-    to a placeholder in the route, preserving the pre-022 contract.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    reason: str | None = None
+# Render cap for the Decisions tab; ``total`` makes any overflow visible.
+GAP_DECISIONS_PAGE_SIZE = 25
 
 
 class MessageRequest(BaseModel):
@@ -150,14 +140,6 @@ class PlanFeedbackBody(BaseModel):
     text: str
 
 
-class PublicationNotFoundError(Exception):
-    """Raised when a publication proposal is not found."""
-
-
-class PublicationNotPendingError(Exception):
-    """Raised when a proposal is not in pending_approval status."""
-
-
 def _raise_decision_loss(
     agent: MaestroAgent, plan_id: str, content_hash: str,
 ) -> NoReturn:
@@ -220,63 +202,6 @@ def approve_plan_action(agent: MaestroAgent, plan_id: str, content_hash: str) ->
     ):
         _raise_decision_loss(agent, plan_id, content_hash)
     return "approved"
-
-
-def approve_publication_action(
-    agent: MaestroAgent, proposal_id: str,
-) -> str:
-    """Mark a publication proposal as approved.
-
-    Returns ``"approved"`` on success. Raises
-    :class:`PublicationNotFoundError` when the proposal id is unknown and
-    :class:`PublicationNotPendingError` when another surface already
-    resolved it. The ``expect_status`` argument to
-    :meth:`Memory.update_proposal_status` enforces the status check inside
-    the file lock, so a concurrent surface that wins the race causes this
-    call to bail without overwriting; we re-read after a False return to
-    map that case to the right exception.
-    """
-    proposal = agent.memory.get_proposal(proposal_id)
-    if not proposal:
-        raise PublicationNotFoundError(proposal_id)
-    if proposal.status != "pending_approval":
-        raise PublicationNotPendingError(proposal_id)
-
-    now = datetime.now(UTC).isoformat()
-    if not agent.memory.update_proposal_status(
-        proposal_id, "approved",
-        expect_status="pending_approval",
-        reviewed_at=now,
-    ):
-        after = agent.memory.get_proposal(proposal_id)
-        if after is None:
-            raise PublicationNotFoundError(proposal_id)
-        raise PublicationNotPendingError(proposal_id)
-    return "approved"
-
-
-def reject_publication_action(
-    agent: MaestroAgent, proposal_id: str, reason: str,
-) -> str:
-    """Mark a publication proposal as rejected with the given reason."""
-    proposal = agent.memory.get_proposal(proposal_id)
-    if not proposal:
-        raise PublicationNotFoundError(proposal_id)
-    if proposal.status != "pending_approval":
-        raise PublicationNotPendingError(proposal_id)
-
-    now = datetime.now(UTC).isoformat()
-    if not agent.memory.update_proposal_status(
-        proposal_id, "rejected",
-        expect_status="pending_approval",
-        rejection_reason=reason,
-        reviewed_at=now,
-    ):
-        after = agent.memory.get_proposal(proposal_id)
-        if after is None:
-            raise PublicationNotFoundError(proposal_id)
-        raise PublicationNotPendingError(proposal_id)
-    return "rejected"
 
 
 @dataclass(frozen=True)
@@ -401,8 +326,8 @@ async def _diagnostics_response(agent: MaestroAgent) -> dict[str, Any]:
     Diagnostics is best-effort observability polled on every dashboard refresh,
     so an unexpected raise while reading operational state (a permission error on
     the app-log path, a corrupt log line, an agent accessor raising) must degrade
-    gracefully rather than 500 the panel. Mirrors ``agent.py::contemplate``'s
-    blessed diagnostic-failure pattern: keep the failure loud in the app log
+    gracefully rather than 500 the panel. It follows the blessed
+    diagnostic-failure pattern: keep the failure loud in the app log
     (``warning`` + ``exc_info``) for RCA, but return a fallback carrying the full
     response schema so the browser keeps a stable shape. Both paths seed their
     key set from ``_DIAGNOSTICS_FALLBACK`` so the two responses cannot drift
@@ -518,21 +443,17 @@ def create_router(
 
     @router.get("/api/public/identity")
     async def public_identity() -> PublicIdentityResponse:
-        model = agent.consciousness.load_self_model()
+        model = agent.loop_state.load()
         return PublicIdentityResponse(
             framing=PUBLIC_FRAMING,
             awakened_at=model.awakened_at,
             evolution_count=model.evolution_count,
-            identity_statements=model.identity_statements[:5],
-            values=model.values[:5],
-            capabilities_known=model.capabilities_known[:5],
-            limitations_known=model.limitations_known[:5],
             current_phase=read_current_phase(agent.config),
         )
 
     @router.get("/api/status")
     async def status() -> dict[str, Any]:
-        model = agent.consciousness.load_self_model()
+        model = agent.loop_state.load()
         # Cross-container: the loop's liveness and phase live on shared disk.
         runtime = await asyncio.to_thread(read_loop_runtime, agent.config)
         return {
@@ -631,8 +552,13 @@ def create_router(
         approvable plans is discoverable — no approvable plan can be silently
         hidden below the ``n``-wide cut. Ordering matches ``/api/plans``
         (newest-first). Each plan dict is a verbatim ``asdict`` of the
-        persisted plan, so ``plan_content_hash`` is carried through unchanged
-        and approval still binds to the verified hash.
+        persisted plan, except ``plan_content_hash``, which is overwritten
+        with ``compute_plan_content_hash(p)`` — the live canonicalisation the
+        approve/reject endpoints verify against. Serving the recomputed hash
+        rather than the stored field keeps a row whose stored hash predates a
+        field retirement (#4794) approvable, instead of stranding it at a 409;
+        a hash matching neither the stored nor the computed value is still
+        refused. The stored field on disk is left untouched.
 
         ``n``'s default is clamped to ``min(PENDING_PLANS_PAGE_SIZE,
         max_page_size)`` rather than the bare page size: FastAPI validates the
@@ -648,8 +574,14 @@ def create_router(
         )
         total = len(pending)
         page = pending[offset:offset + n]
+
+        def _serve(p: EvolutionPlan) -> dict[str, Any]:
+            row = asdict(p)
+            row["plan_content_hash"] = compute_plan_content_hash(p)
+            return row
+
         return {
-            "plans": [asdict(p) for p in page],
+            "plans": [_serve(p) for p in page],
             "total": total,
             "offset": offset,
             "count": len(page),
@@ -778,8 +710,17 @@ def create_router(
                 },
                 status_code=409,
             )
-        if len(unaddressed_feedback(plan)) >= MAX_UNADDRESSED_FEEDBACK:
-            # The fold would refuse a full ledger, naming it only on Telegram.
+        ledger_ids = {f.feedback_id for f in plan.reviewer_feedback}
+        queued_feedback = sum(
+            1
+            for m in agent.message_store.get_unread()
+            if m.message_type == "plan_feedback"
+            and (m.reply_to or "").startswith(f"{plan_id}@")
+            and m.message_id not in ledger_ids
+        )
+        if len(unaddressed_feedback(plan)) + queued_feedback >= MAX_UNADDRESSED_FEEDBACK:
+            # The fold would refuse a full ledger (persisted entries plus
+            # undrained queued rows), naming it only on Telegram.
             return JSONResponse(
                 {
                     "error": (
@@ -804,118 +745,9 @@ def create_router(
         records = agent.memory.get_recent_versions(n)
         return [asdict(r) for r in records]
 
-    # --- Publication proposals (proposal 032) ---
-
-    @router.get("/api/publications", response_model=None)
-    async def publications(
-        status: str | None = None,
-        n: int | None = Query(default=None, ge=1, le=max_page_size),
-    ) -> list[dict[str, Any]] | JSONResponse:
-        """List publication proposals in file append order (newest last),
-        optionally filtered by status and tailed to the last ``n``."""
-        if status is not None and status not in VALID_PROPOSAL_STATUSES:
-            return JSONResponse(
-                {
-                    "error": (
-                        "Invalid status. Must be one of: "
-                        f"{sorted(VALID_PROPOSAL_STATUSES)}"
-                    ),
-                },
-                status_code=400,
-            )
-        status_filter: ProposalStatus | None = (
-            status  # type: ignore[assignment]
-            if status in VALID_PROPOSAL_STATUSES else None
-        )
-        proposals = agent.memory.get_publication_proposals(
-            n=n,
-            status_filter=status_filter,
-        )
-        return [asdict(p) for p in proposals]
-
-    @router.get("/api/publications/{proposal_id}", response_model=None)
-    async def publication_detail(
-        proposal_id: str,
-    ) -> dict[str, Any] | JSONResponse:
-        proposal = agent.memory.get_proposal(proposal_id)
-        if not proposal:
-            return JSONResponse({"error": "Not found"}, status_code=404)
-        return asdict(proposal)
-
-    @router.post(
-        "/api/publications/{proposal_id}/approve",
-        response_model=None,
-    )
-    async def approve_publication(
-        proposal_id: str,
-    ) -> dict[str, str] | JSONResponse:
-        try:
-            status = approve_publication_action(agent, proposal_id)
-        except PublicationNotFoundError:
-            return JSONResponse({"error": "Not found"}, status_code=404)
-        except PublicationNotPendingError:
-            return JSONResponse(
-                {"error": "Proposal is not pending approval"},
-                status_code=400,
-            )
-        return {"status": status, "proposal_id": proposal_id}
-
-    @router.post(
-        "/api/publications/{proposal_id}/reject",
-        response_model=None,
-    )
-    async def reject_publication(
-        proposal_id: str,
-        request: Request,
-    ) -> dict[str, str] | JSONResponse:
-        try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse(
-                {"error": "Invalid JSON body"}, status_code=400,
-            )
-        if not isinstance(body, dict):
-            return JSONResponse(
-                {"error": "Invalid JSON body"}, status_code=400,
-            )
-        try:
-            parsed = RejectRequest.model_validate(body)
-        except ValidationError as exc:
-            return JSONResponse(
-                {"error": _validation_error_detail(exc)}, status_code=400,
-            )
-
-        if parsed.reason and parsed.reason.strip():
-            reason = parsed.reason.strip()[:max_reason_length]
-        else:
-            reason = "No reason provided"
-
-        try:
-            status = reject_publication_action(agent, proposal_id, reason)
-        except PublicationNotFoundError:
-            return JSONResponse({"error": "Not found"}, status_code=404)
-        except PublicationNotPendingError:
-            return JSONResponse(
-                {"error": "Proposal is not pending approval"},
-                status_code=400,
-            )
-        return {"status": status, "proposal_id": proposal_id}
-
-    @router.get("/api/artifact-reviews")
-    async def artifact_reviews(
-        n: int = Query(default=min(30, max_page_size), ge=1, le=max_page_size),
-    ) -> list[dict[str, Any]]:
-        """Return the tail of ``artifact_reviews.jsonl`` for the dashboard.
-
-        Used by the Publications tab to render the reasoning chain from
-        verdict → proposal. Newest last (append order on disk).
-        """
-        records = agent.memory.get_artifact_reviews(n)
-        return [asdict(r) for r in records]
-
     @router.get("/api/metrics")
     async def metrics() -> dict[str, Any]:
-        model = agent.consciousness.load_self_model()
+        model = agent.loop_state.load()
         return {
             "success_rate": agent.memory.get_success_rate(),
             "total_tasks": agent.memory.task_count(),
@@ -1021,6 +853,40 @@ def create_router(
         )
         agent.message_store.save_message(msg)
         return {"status": "sent", "message_id": msg.message_id}
+
+    @router.get("/api/gap-decisions")
+    async def gap_decisions(
+        n: int = Query(
+            default=min(GAP_DECISIONS_PAGE_SIZE, max_page_size), ge=1, le=max_page_size
+        ),
+    ) -> dict[str, Any]:
+        """The open ``[gap-decision #N]`` asks, newest-asked first. Read-only.
+
+        Answering goes through the threaded ``POST /api/messages`` the loop's
+        ``apply_gap_decision_reply`` consumes, so this endpoint writes nothing.
+        ``awaiting`` counts every open ask, not only this page's, with no
+        reply queued yet.
+        """
+        decisions: list[OpenGapDecision] = []
+        if agent.message_store:
+            decisions = open_gap_decisions(
+                agent.message_store.get_all(),
+                lambda: [
+                    e.content
+                    for e in agent.journal.read_split_events_by_type("audit_observation")
+                ],
+                repo=agent.config.work_target().github_repo,
+            )
+        page = decisions[:n]
+        return {
+            "decisions": [asdict(d) for d in page],
+            "total": len(decisions),
+            "count": len(page),
+            "awaiting": sum(1 for d in decisions if not d.pending),
+            "page_size": n,
+            "max_page_size": max_page_size,
+            "note_max_chars": MAX_DECISION_NOTE_CHARS,
+        }
 
     @router.get("/api/messages/{message_id}/thread")
     async def message_thread(message_id: str) -> list[dict[str, Any]]:

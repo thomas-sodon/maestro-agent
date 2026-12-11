@@ -146,7 +146,7 @@ def extract_sensor_tags(markdown_text: str) -> list[str]:
       yields one token per span;
     * a space-containing tag (``PENDING-PLAN BACKLOG``) is preserved verbatim
       as a single token;
-    * a Tag cell with no backtick span — the ``(task shape / origin)``
+    * a Tag cell with no backtick span — the ``(task shape)``
       placeholder — contributes nothing.
 
     Reuses the row-splitting shape of :func:`_parse_row` (leading/trailing pipe
@@ -186,14 +186,13 @@ def extract_sensor_tags(markdown_text: str) -> list[str]:
 _SENSOR_TAG_MINTED = "behavioral-sensor tag map"
 
 #: The one tag-map row that names no tag and therefore has no lexicon entry: the
-#: leading ``(task shape / origin)`` row whose sensors feed the task-shape and
-#: task-origin classifiers. Held verbatim — byte-for-byte as it appears in the
-#: committed ``docs/self-evolution.md`` table — so the render can reproduce the
+#: leading ``(task shape)`` row whose sensor is the task-shape classifier.
+#: Held verbatim — byte-for-byte as it appears in the committed
+#: ``docs/self-evolution.md`` table — so the render can reproduce the
 #: placeholder the lexicon cannot supply. Emitted once, right after the
 #: header/separator, ahead of the per-group rows.
 _SENSOR_TAG_PLACEHOLDER_ROW = (
-    "| (task shape / origin) | `classify_task_shape`, "
-    "`classify_task_origin`, `measure_success_by_origin` |"
+    "| (task shape) | `classify_task_shape` |"
 )
 
 
@@ -207,7 +206,7 @@ def render_sensor_tag_map(entries: tuple[LexiconEntry, ...]) -> str:
     carrying the same three-symbol anchor, collapses to a single slash-composite
     row. Emits the full table block: the ``| Tag | Sensor |`` header, the
     ``|---|---|`` separator, the one leading placeholder row
-    (:data:`_SENSOR_TAG_PLACEHOLDER_ROW`, the ``(task shape / origin)`` row that
+    (:data:`_SENSOR_TAG_PLACEHOLDER_ROW`, the ``(task shape)`` row that
     names no tag and so has no lexicon entry), then one row per sensor group.
 
     Each group's Tag cell is its members' backtick-wrapped variants joined by
@@ -283,7 +282,7 @@ _COINAGE_RE = re.compile(r"[a-z]+(?:-[a-z]+)+")
 
 #: Ordinary English (and workaday technical) hyphenations that read as a coinage
 #: to the regex above but are *not* opaque Maestro-minted vocabulary. Subtracting
-#: them keeps plain prose from surfacing as an undefined coinage. It holds only
+#: them keeps plain prose from surfacing as a coinage to define. It holds only
 #: compounds a reader reconstructs from their parts — ordinary English
 #: (``read-only``), generic technical (``content-hash``), and Maestro-domain but
 #: still-compositional (``evolution-pr``, ``tend-eligible``). It deliberately
@@ -629,9 +628,9 @@ def extract_coinages(text: str) -> list[str]:
     count frequency; order follows first appearance in the text. A non-string or
     empty *text* yields ``[]``.
 
-    This is the shared normaliser the undefined-coinage contemplation sensor and
-    any later CLI/coverage tooling both consume — a single definition of "what
-    counts as a coinage token" so scans never drift apart. Pure, stdlib-only.
+    This is the shared normaliser the lexicon coverage and lint tooling consume
+    — a single definition of "what counts as a coinage token" so scans never
+    drift apart. Pure, stdlib-only.
     """
     if not isinstance(text, str) or not text:
         return []
@@ -695,48 +694,3 @@ def extract_prose_coinages(markdown_text: str) -> list[str]:
     return extract_coinages("\n".join(prose_lines))
 
 
-#: Inflectional suffixes the concept-key fold peels, longest-first so a word
-#: ending in ``ings`` sheds the whole tail before the shorter ``ing``/``s`` rules
-#: can see it. Kept deliberately small — this is a light morphological fold for
-#: restatement matching, not a full stemmer.
-_CONCEPT_SUFFIXES: tuple[str, ...] = ("ings", "ing", "es", "ed", "s")
-
-#: A suffix is peeled only when at least this many characters would remain, so a
-#: short word (``gas`` -> ``gas``, never ``ga``) is not mangled. Mirrors the
-#: minimum-stem intuition behind ``maestro.agent._MIN_STEM_PREFIX``.
-_MIN_CONCEPT_STEM = 4
-
-
-def concept_key(term: str) -> str:
-    """Fold *term* to a canonical concept key for restatement matching.
-
-    Lowercases *term*, strips every hyphen, then repeatedly peels a light
-    inflectional suffix (:data:`_CONCEPT_SUFFIXES`) while at least
-    :data:`_MIN_CONCEPT_STEM` characters would remain. Hyphenation and morphology
-    thus collapse together: ``self-extinguishing``, ``self-extinguish`` and
-    ``self-extinguishes`` all fold to one key, as do ``stand-down`` and
-    ``stand-downs``.
-
-    Peeling iterates to a fixed point — the loop exits only when no suffix passes
-    both the ``endswith`` and minimum-stem tests, so the result never itself ends
-    in a peelable suffix and the function is idempotent
-    (``concept_key(concept_key(x)) == concept_key(x)``). The minimum-stem guard
-    keeps short words from being over-stripped. A non-string or empty *term*
-    yields ``""``. Pure, stdlib-only, no I/O — a leaf function like
-    :func:`extract_coinages` beside it.
-    """
-    if not isinstance(term, str) or not term:
-        return ""
-    key = term.lower().replace("-", "")
-    changed = True
-    while changed:
-        changed = False
-        for suffix in _CONCEPT_SUFFIXES:
-            if (
-                key.endswith(suffix)
-                and len(key) - len(suffix) >= _MIN_CONCEPT_STEM
-            ):
-                key = key[: -len(suffix)]
-                changed = True
-                break
-    return key

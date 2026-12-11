@@ -205,3 +205,63 @@ def test_ci_log_fetch_routes_through_with_env_wrapper() -> None:
             "`scripts/with-env.sh ` so it loads GITHUB_TOKEN from .env; found a bare "
             f"one ending: ...{fragment[-40:]!r}"
         )
+
+
+def test_trailers_come_from_args_or_session() -> None:
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "--trailers-file=<path>" in doc
+    assert "else the session's attribution" in doc
+    assert "Co-Authored-By: Claude" not in doc
+
+
+def test_gates_run_through_the_wrapper() -> None:
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh" in doc
+    assert "run_in_background: true" in doc
+    assert "Exit 75" in doc
+    assert "never bypass the wrapper" in doc
+    assert "600000" not in doc
+
+
+def test_report_only_tokens_are_refused_under_ci() -> None:
+    """Proposal 159 a7: `plan-eval` and `live:<tier>` read host-local state only."""
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "- `plan-eval` —" in doc
+    assert "- `live:<tier>` —" in doc
+    assert "error=refused_under_ci" in _line_containing(doc, "**Parse $ARGUMENTS.**")
+    assert "`CI` or `GITHUB_ACTIONS`" in _line_containing(doc, "are **refused under CI**")
+
+
+def test_report_only_tokens_never_change_the_verdict() -> None:
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "never affects `OVERALL`" in _line_containing(doc, "Report-only tokens")
+    assert "never change it" in _line_containing(doc, "End with a one-line overall verdict")
+
+
+def test_plan_eval_never_records() -> None:
+    """The token reads through the allowlisted runner, which refuses `--record`."""
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "python3.14 scripts/ledger_read.py plan-eval --split baseline --json" in doc
+    # The baseline split and the reference read cover the same September-on window.
+    assert "python3.14 scripts/ledger_read.py plan-validity --since 2026-09-01 --json" in doc
+    assert "--record" not in doc.split("5b.", 1)[1].split("5c.", 1)[0].replace(
+        "refuses `--record`", "")
+
+
+def test_live_token_compares_and_never_runs_the_suite() -> None:
+    """Agents never run `scripts/live-check.sh`; the token only reads its report."""
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    assert "scripts/live_compare.py artifacts/live/<stamp>/report.json --tier <tier>" in doc
+    assert "**never runs the live suite**" in doc
+    assert "MAESTRO_LIVE_LLM=1" not in doc
+    for line in doc.splitlines():
+        if "live-check.sh" in line:
+            assert "human" in line, line
+
+
+def test_live_token_picks_the_newest_finished_report() -> None:
+    """An interrupted run leaves a stamp directory with no report.json; skip it."""
+    doc = _QUALITY_GATES_DOC.read_text(encoding="utf-8")
+    step = doc.split("5c.", 1)[1].split("6. **Fix failures", 1)[0]
+    assert "`ls -1 artifacts/live/*/report.json | tail -1`" in step
+    assert "ls -1d artifacts/live/*/" not in step

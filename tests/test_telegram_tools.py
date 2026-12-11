@@ -35,7 +35,7 @@ def _make_mock_store() -> MagicMock:
     store = MagicMock()
     store.get_unread = MagicMock(return_value=[])
     store.get_recent = MagicMock(return_value=[])
-    store.mark_read = MagicMock()
+    store.mark_read_many = MagicMock()
     return store
 
 
@@ -136,6 +136,30 @@ async def test_handle_send_notify_failure_returns_is_error() -> None:
     assert result.get("is_error") is True
     assert "telegram down" in result["text"]
     notifier.notify.assert_called_once_with("hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("costume", [
+    pytest.param(
+        "\U0001f4cb Evolution proposal for approval — X\n"
+        "WHY: noisy journal\nACCEPTANCE CRITERIA: quieter journal",
+        id="approval-request-costume",
+    ),
+    pytest.param(
+        "I drafted a change.\n\nReview on dashboard or use the buttons below.",
+        id="composer-closing-line",
+    ),
+])
+async def test_telegram_send_refuses_plan_review_costume(costume: str) -> None:
+    """``telegram_send`` refuses plan-review framing as ``is_error`` before
+    delivery: only ``notify_plan_for_review`` produces it (#4759)."""
+    notifier = _make_mock_notifier()
+
+    result = await _handle_send(notifier, {"message": costume})
+
+    assert result.get("is_error") is True
+    assert "plan notifier" in result["text"].lower()
+    notifier.notify.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

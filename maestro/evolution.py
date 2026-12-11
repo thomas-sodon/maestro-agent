@@ -12,7 +12,9 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -28,6 +30,7 @@ from maestro.audit_checks import (
     GateActivationBackend,
     JsonlGateActivationLedger,
     _check_criteria_verifiability,
+    log_gate_activation,
     select_curation_target,
 )
 from maestro.call_policy import evolution_slot_system, single_use_call
@@ -36,12 +39,9 @@ from maestro.cost_tracking import (
     JsonlCostSampleStore,
 )
 from maestro.evolution_fuel import (
-    GATE_OWNER_ID,
     EvolutionFuel,
     GapContextInputs,
-    classify_gap_trust,
-    effective_operator_logins,
-    owner_id_of_title,
+    current_episode_build_notes,
     render_gap_block,
 )
 from maestro.evolution_quality import (
@@ -54,7 +54,7 @@ from maestro.evolution_quality import (
 from maestro.evolution_quality import (
     _symbol_has_call_site as _symbol_has_call_site,
 )
-from maestro.evolution_tend import TendPRsResult, count_eligible_threads_fail_safe
+from maestro.evolution_tend import TendPRsResult
 from maestro.gap_store import build_gap_store
 from maestro.gate_convergence import (
     ConvergenceDecision,
@@ -67,7 +67,7 @@ from maestro.gate_observation import (
     GateRunObservation,
     GateTool,
 )
-from maestro.issues import Issue, IssueTracker
+from maestro.issues import IssueTracker
 from maestro.memory import (
     _OBSOLETE_REASON_MAX_CHARS,
     _PLAN_CHANGE_ITEM_MAX_CHARS,
@@ -76,15 +76,61 @@ from maestro.memory import (
     EvolutionPlan,
     EvolutionProposal,
     Memory,
+    PlanStep,
     RejectionRecord,
+    compute_plan_content_hash,
     refine_cap_violation,
 )
+from maestro.notifications.base import NotifierTransportError
 from maestro.plan_feedback import render_feedback_section, unaddressed_feedback
 from maestro.plan_feedback_curation import (
     curate_with_feedback,
     notify_feedback_response,
 )
-from maestro.plan_review_message import compose_review_message
+from maestro.plan_review_message import (
+    NEW_PLAN_HEADING,
+    REFINED_PLAN_HEADING,
+    compose_review_message,
+)
+from maestro.planner import check_plan_scope
+from maestro.planning.evidence_tools import (
+    EVIDENCE_SESSION_MAX_TURNS,
+    EvidenceSources,
+    build_bounded_evidence_tool_set,
+)
+from maestro.planning.framing import planner_system
+from maestro.planning.lenses import B1Abstention
+from maestro.planning.plan_critics import run_plan_critics, shadow_detail
+from maestro.planning.plan_edits import (
+    coerce_edits,
+    coerce_forced_callsites,
+    coerce_unaffected_sites,
+    format_edit,
+    format_forced_callsite,
+    format_unaffected_site,
+)
+from maestro.planning.plan_ledger_search import make_plan_ledger_loader
+from maestro.planning.plan_lineage import PlanLineage
+from maestro.planning.plan_validity import (
+    PLAN_VALIDITY_GATE,
+    Criterion,
+    ValidityDraft,
+    ValidityVerdict,
+    VirtualTree,
+    check_criteria,
+    record_invalid,
+    validate,
+)
+from maestro.planning.plan_workflow import (
+    MintEvidence,
+    MintOutcome,
+    MintParseError,
+    MintValidator,
+    MintVerdict,
+    OptionsSeam,
+    operator_admitted_flags,
+    run_mint,
+)
 from maestro.pr_facts import (
     MergeTruth,
     PrStaleness,
@@ -92,8 +138,12 @@ from maestro.pr_facts import (
 )
 from maestro.pr_ledger import PRLedger, PRLedgerBackend
 from maestro.prompts.acceptance import format_acceptance_criteria_block
-from maestro.prompts.curate_plan import render_curate_prompt
-from maestro.prompts.defaults import claude_md_guidance
+from maestro.prompts.curate_plan import (
+    SliceChainContext,
+    build_slice_chain_context,
+    render_curate_prompt,
+)
+from maestro.prompts.defaults import PLAN_SCOPE_REQUIREMENT, claude_md_guidance
 from maestro.prompts.grounded_planning import (
     _GROUNDED_CURATE_PROMPT,
     _GROUNDED_PLANNING_CHAIN_PROMPT,
@@ -103,18 +153,9 @@ from maestro.prompts.grounded_planning import (
 from maestro.prompts.plan_fields import (
     _GROUNDING_SCHEMA_PROPERTY,
     _PLAN_GROUNDING_PROMPT,
-    _REALITY_NAMES_FIELDS_PROMPT,
-    _REALITY_NAMES_SCHEMA_PROPERTIES,
-    _WORKSPACE_CITATION_PROMPT,
-    _WORKSPACE_ITEM_IDS_SCHEMA_PROPERTY,
 )
 from maestro.providers.anthropic_tool_adapter import AnthropicToolAdapter
-from maestro.reality_inventory import (
-    MAX_CLEARANCE_NAMES,
-    RealityInventory,
-    load_reality_inventory,
-    make_inventory_reader,
-)
+from maestro.reality_inventory import make_inventory_reader
 from maestro.remediation_tracker import (
     planning_base_branch,
     recent_planning_tasks,
@@ -135,11 +176,12 @@ from maestro.types import (
     ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
     ACCEPTANCE_CRITERIA_MAX_ITEMS,
     LEGACY_PRIORITY_REMAP,
+    PROPOSAL_GOAL_MAX_CHARS,
+    PROPOSAL_MAX_SLICES,
     REPLY_CATEGORIES,
     VALID_PRIORITIES,
     VALID_REJECTION_CATEGORIES,
     Category,
-    PlanStatus,
     Priority,
     RejectionCategory,
 )
@@ -151,6 +193,7 @@ from maestro.vcs import (
     VCSError,
     evolution_branch,
 )
+from maestro.workflows.citations import CitationContext
 
 if TYPE_CHECKING:
     from maestro.config import Config
@@ -352,16 +395,12 @@ _LINT_PROBE_TIMEOUT_SECONDS = 30.0
 #: rather than issuing a ruff read for a nonsense ``--select`` token.
 _RUFF_RULE_RE = re.compile(r"^[A-Z]{1,5}[0-9]{1,5}$")
 
-#: Per-item char cap on the reality-grounding declarations parsed by
-#: :meth:`EvolutionEngine._plan_from_spec` (proposal 136).
-_REALITY_DECLARATION_MAX_CHARS = 120
-
 #: Hard cap on the number of slices in one multi-PR ``EvolutionProposal`` chain
 #: (proposal 118).  ``propose_plan_chain`` asks the LLM for an ordered
 #: 2..``_MAX_PROPOSAL_SLICES`` slice array; a wider reply is truncated so a
 #: single over-eager decomposition cannot mint an unbounded chain, and a reply
 #: with fewer than two valid slices collapses to the single-plan path.
-_MAX_PROPOSAL_SLICES = 5
+_MAX_PROPOSAL_SLICES = PROPOSAL_MAX_SLICES
 
 # ---------------------------------------------------------------------------
 # Vacuous-criteria validator — three deterministic heuristics that reject
@@ -488,16 +527,49 @@ def _blocked_answer_preamble(answer: str) -> str:
     )
 
 
+def _mint_scope_check(
+    proposed_changes: Sequence[str], paths: Sequence[str],
+) -> tuple[bool, str]:
+    """The V6 scope gate over a minted draft, shaped as ``implement_plan`` builds it."""
+    steps = [PlanStep(step_id=f"pc_{i}", description=c) for i, c in enumerate(proposed_changes)]
+    return check_plan_scope(steps, files_affected=list(paths))
+
+
+def _ref_plan_criteria_refine_violation(
+    target: EvolutionPlan, changed: dict[str, Any], *, reviewer_requested: bool,
+) -> str | None:
+    """Why a criteria refine on a plan carrying ``verify_refs`` must not land.
+
+    ``Memory.refine_plan`` clears ``verify_refs`` on any criteria change, and
+    the curator cannot pair fresh refs, so an autonomous rewrite could only
+    drop the V6 verify-ref clause the mint required: it is refused. A
+    reviewer-requested rewrite must pass tree-free V6 instead, so the human
+    never approves criteria no validator saw. ``None`` when nothing applies.
+    """
+    new = changed.get("acceptance_criteria")
+    if target.verify_refs is None or not isinstance(new, list):
+        return None
+    if not all(isinstance(t, str) for t in new) or new == list(target.acceptance_criteria):
+        return None
+    if not reviewer_requested:
+        return "criteria rewrite would drop the plan's verify_refs"
+    draft = ValidityDraft(
+        title=target.title, edits=(), existing_owner=None,
+        criteria=tuple(Criterion(t) for t in new),
+    )
+    defects = check_criteria(draft, None, require_verify_ref=False)
+    return defects[0].reason if defects else None
+
+
 def pin_gap_plan(plan: EvolutionPlan, gap: EvolutionFuel) -> EvolutionPlan:
     """Pin *plan* to the gap issue it closes (proposal 155 step 4).
 
     ``issue_number`` makes the PR body's ``Closes #N`` close the issue on
-    merge; the category is ``maintenance``; ``problem_ref`` is ``None``
-    because the problem is the issue. Applied to a lone plan and every slice.
+    merge; the category is ``maintenance``. Applied to a lone plan and every
+    slice.
     """
     plan.issue_number = gap.issue.number
     plan.category = "maintenance"
-    plan.problem_ref = None
     return plan
 
 
@@ -596,10 +668,6 @@ class EvolutionEngine:
     def mcp_servers(self) -> dict[str, dict[str, Any]] | None:
         """Public read-only handle to the configured MCP-server dict."""
         return self._mcp_servers
-
-    def count_eligible_threads_fail_safe(self, pr_number: int) -> int:
-        """Delegate to the module-level :func:`count_eligible_threads_fail_safe`."""
-        return count_eligible_threads_fail_safe(self._host, pr_number)
 
     def _run_gate_command(
         self,
@@ -876,7 +944,7 @@ class EvolutionEngine:
 
         # Telemetry: a total filter-out (LLM-quality regression or an
         # over-aggressive heuristic) is otherwise invisible to both call
-        # sites (propose_plan, generate_task). Compare against non-empty
+        # sites (propose_plan, propose_plan_chain). Compare against non-empty
         # inputs so whitespace-only entries don't inflate the dropped count.
         considered = [c for c in criteria if c.strip()]
         dropped = len(considered) - len(kept)
@@ -905,9 +973,6 @@ class EvolutionEngine:
         *,
         gap: EvolutionFuel,
         session: Session | None = None,
-        workspace_moment: str = "",
-        workspace_moment_id: str | None = None,
-        admitted_item_ids: frozenset[str] = frozenset(),
         tree_reads: bool = False,
     ) -> EvolutionPlan:
         """Generate an evolution plan that closes the gap issue *gap*.
@@ -915,27 +980,14 @@ class EvolutionEngine:
         Proposal 155 step 4: the prompt is the deterministic, capped
         :func:`~maestro.evolution_fuel.render_gap_block` of *gap* and the loop
         state that bears on it, and the returned plan is pinned to the gap
-        (:func:`pin_gap_plan`): its issue, its ``maintenance`` category and no ``problem_ref``.
+        (:func:`pin_gap_plan`): its issue and its ``maintenance`` category.
 
-        When *session* is provided, ``effort`` has no effect — the
-        session-level effort configured at creation applies instead.
-
-        Conscious-access citation (proposal 130): when *workspace_moment* is a
-        non-empty rendered broadcast block, it is prepended to the prompt (once,
-        before the session / bare-``query()`` branch, mirroring
-        :meth:`Planner.decompose` and :meth:`Consciousness.introspect`), the
-        prompt and bare-``query()`` schema gain an optional ``workspace_item_ids``
-        array, and *workspace_moment_id* + the declared-then-resolved item ids are
-        stamped onto the returned plan via :meth:`_plan_from_spec`. The
-        *admitted_item_ids* set is the in-producer resolve filter: only ids in it
-        survive, so a hallucinated id is never persisted. All three default to
-        the no-citation values, so the flag-off path and ``propose_plan_chain``'s
-        slices build byte-identical plans. Advisory only — no hash, gate, or
-        capability change.
+        *session* is accepted and ignored: the call always runs on its own
+        :func:`~maestro.call_policy.single_use_call` session (proposal 139).
 
         Grounded planning (proposal 143): when *tree_reads* is true (the agent
-        passes ``grounded_planning_enabled`` and not budget-throttled) and the
-        single-use arm is on, the call carries the bounded read-only ``tree``
+        passes ``grounded_planning_enabled`` and not budget-throttled), the
+        call carries the bounded read-only ``tree``
         surface (:meth:`_build_tree_read_options`), appends
         ``_GROUNDED_PLANNING_PROMPT``, streams to the result message (no
         text early-exit, so a JSON-bearing preamble cannot end the tool loop
@@ -944,26 +996,19 @@ class EvolutionEngine:
         schema and options are byte-identical and ``grounded_reads`` stays
         ``None``.
         """
-        # Proposal 139: under the single-use flag this call ignores any passed
-        # session and runs its stateless request through ``single_use_call``.
-        if self._config.sdk_single_use_evolution_calls_enabled:
-            session = None
-        _note_session_effort_override("propose_plan", "high", session)
+        # Proposal 139: every call runs on its own ``single_use_call`` session;
+        # *session* stays only until ``loop/self_health.py`` stops passing it.
+        del session
 
         prompt = f"""Close this capability gap:
 {render_gap_block(gap, self._gap_context_inputs(gap))}
 
-Propose a concrete evolution plan — the smallest change to your own code
+Propose a concrete evolution plan — the smallest change to this repository
 that closes this gap.
 
 {claude_md_guidance(self._config.require_claude_md_update)}
 
-PLAN-SCOPE REQUIREMENT: Each proposed_changes entry MUST include a
-verification verb (test, verify, check, validate, or confirm) for the
-file it describes — the plan-scope gate rejects multi-file plans that
-lack per-file verification language. For documentation entries, end with
-"Verify the updated section accurately reflects the implementation."
-For code entries, include how the change is tested or verified.
+{PLAN_SCOPE_REQUIREMENT}
 
 MINIMALISM: Prefer the smallest change that works. Before adding new
 code, check whether the existing codebase, the standard library, or an
@@ -982,9 +1027,9 @@ the new evolution branch on it instead of starting fresh from main.
 
 `acceptance_criteria` are 1-{ACCEPTANCE_CRITERIA_MAX_ITEMS} binding, testable invariants the implementation
 MUST satisfy. Each must be checkable against either a specific code feature or
-a specific test assertion. Bad: "improves performance." Good: "task_cost_gate
-rule 3 counts both `failure` and `partial` outcomes in the failure-cost
-numerator." If the rationale is purely structural and has no behavioral
+a specific test assertion. Bad: "improves performance." Good: "classify_task_outcome
+forces `failure` when a successful step output starts with an API error
+prefix." If the rationale is purely structural and has no behavioral
 invariants, list one criterion stating that.
 
 Reply with JSON:
@@ -1003,107 +1048,67 @@ Reply with JSON:
         # when the flag is on, so the flag-off prompt is byte-identical to today.
         if self._config.plan_grounding_enabled:
             prompt += _PLAN_GROUNDING_PROMPT
-        # Generator reality grounding (proposal 136): names only — a gap
-        # plan's problem is its issue.
-        if self._config.generator_reality_grounding_enabled:
-            prompt += _REALITY_NAMES_FIELDS_PROMPT
 
         tree_read = self._tree_read_if("propose_plan", tree_reads)
         if tree_read is not None:
             prompt += _GROUNDED_PLANNING_PROMPT
 
-        # Conscious-access citation (proposal 130): only when a broadcast moment is
-        # delivered — append the citation instruction, then prepend the rendered
-        # moment block once (so it sits above the "block above" the instruction
-        # references). With no moment the prompt is byte-identical to today.
-        if workspace_moment:
-            prompt += _WORKSPACE_CITATION_PROMPT
-            prompt = f"{workspace_moment}\n\n{prompt}"
-
-        if session is not None:
-            result = await query_on_session(
-                session, prompt, caller="propose_plan",
-                complete_on=json_complete,
+        # Build the schema properties/required as locals so the grounding
+        # property is added only on the flag-on branch (proposal 114); the
+        # flag-off ``output_format`` stays byte-identical to today.
+        schema_properties: dict[str, Any] = {
+            "title": {"type": "string"},
+            "priority": {"type": "string"},
+            "rationale": {"type": "string"},
+            "proposed_changes": {"type": "array", "items": {"type": "string"}},
+            "acceptance_criteria": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": ACCEPTANCE_CRITERIA_MAX_ITEMS,
+            },
+            "files_affected": {"type": "array", "items": {"type": "string"}},
+            "expected_impact": {"type": "string"},
+            "source_task_id": {"type": ["string", "null"]},
+        }
+        schema_required = ["title", "priority", "rationale",
+                           "proposed_changes", "acceptance_criteria",
+                           "files_affected", "expected_impact"]
+        if self._config.plan_grounding_enabled:
+            schema_properties["grounding"] = _GROUNDING_SCHEMA_PROPERTY
+        output_format: dict[str, Any] = {
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": schema_properties,
+                "required": schema_required,
+            },
+        }
+        try:
+            result = await single_use_call(
+                "propose_plan", prompt,
+                system=planner_system("propose_plan"),
+                output_format=output_format,
+                # The tool-bearing call streams to the ResultMessage that
+                # carries ``structured_output``: a text predicate could fire
+                # on a JSON-bearing preamble block before the tool turn.
+                complete_on=json_complete if tree_read is None else None,
+                options=None if tree_read is None else tree_read[0],
             )
-        else:
-            identity = self._consciousness.get_identity_prompt()
-            # Build the schema properties/required as locals so the grounding
-            # property is added only on the flag-on branch (proposal 114); the
-            # flag-off ``output_format`` stays byte-identical to today.
-            schema_properties: dict[str, Any] = {
-                "title": {"type": "string"},
-                "priority": {"type": "string"},
-                "rationale": {"type": "string"},
-                "proposed_changes": {"type": "array", "items": {"type": "string"}},
-                "acceptance_criteria": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                    "maxItems": ACCEPTANCE_CRITERIA_MAX_ITEMS,
-                },
-                "files_affected": {"type": "array", "items": {"type": "string"}},
-                "expected_impact": {"type": "string"},
-                "source_task_id": {"type": ["string", "null"]},
-            }
-            schema_required = ["title", "priority", "rationale",
-                               "proposed_changes", "acceptance_criteria",
-                               "files_affected", "expected_impact"]
-            if self._config.plan_grounding_enabled:
-                schema_properties["grounding"] = _GROUNDING_SCHEMA_PROPERTY
-            if self._config.generator_reality_grounding_enabled:
-                schema_properties.update(_REALITY_NAMES_SCHEMA_PROPERTIES)
-            # Optional citation array added only when a moment is broadcast
-            # (proposal 130); never required, so the flag-off schema is unchanged.
-            if workspace_moment:
-                schema_properties["workspace_item_ids"] = (
-                    _WORKSPACE_ITEM_IDS_SCHEMA_PROPERTY
-                )
-            output_format: dict[str, Any] = {
-                "type": "json_schema",
-                "schema": {
-                    "type": "object",
-                    "properties": schema_properties,
-                    "required": schema_required,
-                },
-            }
-            try:
-                if self._config.sdk_single_use_evolution_calls_enabled:
-                    result = await single_use_call(
-                        "propose_plan", prompt,
-                        system=evolution_slot_system(identity),
-                        output_format=output_format,
-                        # The tool-bearing call streams to the ResultMessage that
-                        # carries ``structured_output``: a text predicate could fire
-                        # on a JSON-bearing preamble block before the tool turn.
-                        complete_on=json_complete if tree_read is None else None,
-                        options=None if tree_read is None else tree_read[0],
-                    )
-                else:
-                    result = await query(
-                        prompt=prompt,
-                        system=identity,
-                        options=QueryOptions(
-                            effort="high",
-                            caller="propose_plan",
-                            output_format=output_format,
-                        ),
-                        complete_on=json_complete,
-                    )
-            except SDKError as e:
-                parse_error = _structured_output_as_parse_error(e, "propose_plan")
-                if parse_error is None:
-                    raise
-                raise parse_error from e
+        except SDKError as e:
+            parse_error = _structured_output_as_parse_error(e, "propose_plan")
+            if parse_error is None:
+                raise
+            raise parse_error from e
         # Grounded re-read re-prompt (proposal 150): on the grounded single-use
         # arm only, when the draft cites an existing ``.py`` in ``files_affected``
         # the planner never read and the per-call tree budget still has room,
         # re-send the full prompt plus the draft naming those unread paths and
         # re-parse exactly once — raising ``read_coverage`` so fewer drafts
         # restate shipped code. Skipped when ``tree_read`` is None (flag-off or
-        # throttled) and on the ``session is not None`` branch, so those call
-        # shapes stay byte-identical. ``grounded_reads`` is stamped below from
+        # throttled), so that call shape stays byte-identical. ``grounded_reads`` is stamped below from
         # the final receipt, so a re-prompt's reads are reflected.
-        if session is None and tree_read is not None:
+        if tree_read is not None:
             try:
                 draft = result.parse_json()
             except json.JSONDecodeError:
@@ -1121,7 +1126,7 @@ Reply with JSON:
                     result = await single_use_call(
                         "propose_plan",
                         prompt + reread_affected_prompt(unread, result.response),
-                        system=evolution_slot_system(identity),
+                        system=planner_system("propose_plan"),
                         output_format=output_format,
                         complete_on=None,
                         options=tree_read[0],
@@ -1172,13 +1177,300 @@ Reply with JSON:
         plan = self._plan_from_spec(
             data,
             default_rationale=f"Close gap issue #{gap.issue.number}",
-            workspace_moment_id=workspace_moment_id,
-            admitted_item_ids=admitted_item_ids,
             gap=gap,
         )
         if tree_read is not None:
             plan.grounded_reads = tree_read[1].read_paths()
         return plan
+
+    def _mint_plan_from_draft(
+        self, draft: dict[str, Any], fuel: EvolutionFuel,
+    ) -> EvolutionPlan:
+        """Normalise one ``plan_author`` draft into a gap-pinned plan (proposal 163)."""
+        edits = coerce_edits(draft.get("edits")) or []
+        raw_criteria = draft.get("acceptance_criteria")
+        pairs: list[tuple[str, str | None]] = []
+        for item in raw_criteria if isinstance(raw_criteria, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                ref = item.get("verify_ref")
+                pairs.append((item["text"], ref if isinstance(ref, str) else None))
+        evidence = draft.get("evidence")
+        evidence_lines = [e for e in evidence if isinstance(e, str)] if isinstance(evidence, list) else []
+        default_rationale = f"Close gap issue #{fuel.issue.number}"
+        spec: dict[str, Any] = {
+            "title": draft.get("title") if isinstance(draft.get("title"), str) else None,
+            "files_affected": list(dict.fromkeys(e.path for e in edits)),
+            "proposed_changes": [format_edit(e) for e in edits],
+            "acceptance_criteria": [text for text, _ in pairs],
+            "rationale": "\n".join(evidence_lines) or default_rationale,
+            "expected_impact": f"Closes gap issue #{fuel.issue.number}",
+        }
+        # V6 judges the criteria as authored, so the vacuity filter is skipped.
+        plan = self._plan_from_spec(
+            spec, default_rationale=default_rationale, gap=fuel, vet_criteria=False,
+        )
+        plan.edits = coerce_edits(draft.get("edits"))
+        # Positional, not text-keyed: ``_plan_from_spec`` only drops blank
+        # criteria and caps in order, so an in-order walk keeps each criterion's own
+        # ref even when two criteria share (truncated) text.
+        remaining = iter(pairs)
+        verify_refs: list[str | None] = []
+        for criterion in plan.acceptance_criteria:
+            verify_refs.append(next(
+                (ref for text, ref in remaining
+                 if text[:ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS] == criterion),
+                None,
+            ))
+        plan.verify_refs = verify_refs
+        owner = draft.get("existing_owner")
+        plan.existing_owner = owner if isinstance(owner, str) else None
+        if self._config.plan_unaffected_sites_enabled:
+            plan.unaffected_sites = coerce_unaffected_sites(draft.get("unaffected_sites"))
+        if self._config.plan_forced_callsites_enabled:
+            plan.forced_callsites = coerce_forced_callsites(draft.get("forced_callsites"))
+        return plan
+
+    def _mint_validator(
+        self, fuel: EvolutionFuel, tree: VirtualTree,
+    ) -> MintValidator:
+        """The M4 callback: ``plan_validity.validate`` over one minted plan.
+
+        A chain slice is judged against *predecessors* (the earlier slices):
+        their creates join the virtual tree and their edits count as listed.
+        """
+        admitted = operator_admitted_flags(fuel)
+
+        def _check(
+            plan: EvolutionPlan, /, *, predecessors: tuple[EvolutionPlan, ...] = (),
+        ) -> ValidityVerdict | None:
+            draft = ValidityDraft(
+                title=plan.title,
+                edits=tuple(plan.edits or ()),
+                existing_owner=plan.existing_owner,
+                criteria=tuple(
+                    Criterion(text, ref)
+                    for text, ref in zip_longest(plan.acceptance_criteria, plan.verify_refs or ())
+                    if text is not None
+                ),
+                proposed_changes=tuple(plan.proposed_changes),
+                unaffected=tuple(plan.unaffected_sites or ()),
+                forced=tuple(plan.forced_callsites or ()),
+            )
+            prior = tuple(e for p in predecessors for e in p.edits or ())
+            view = tree if not prior else dc_replace(
+                tree,
+                predecessor_creates=(
+                    *tree.predecessor_creates, *(e for e in prior if e.mode == "create"),
+                ),
+                predecessor_edits=(*tree.predecessor_edits, *prior),
+            )
+            verdict = validate(
+                draft, view, admitted_flags=admitted, required_paths=frozenset(),
+                require_verify_ref=True, scope_check=_mint_scope_check,
+            )
+            return None if verdict.ok else verdict
+
+        return _check
+
+    async def mint_gap_plan(
+        self, gap: EvolutionFuel, *, tree_reads: bool, throttled: Callable[[], bool],
+        invited: Callable[[], bool] | None = None,
+    ) -> MintOutcome | B1Abstention:
+        """Mint a plan for *gap* through the mint workflow (proposal 163).
+
+        Under ``[loop] plan_workflow_enabled``. ``plan_workflow.run_mint``
+        frames, authors and validates read-only; this method does the writes.
+        An abstention (``needs_human`` / ``no_plan``) writes one
+        ``plan_workflow`` gate row and one ``evolution_note`` event and no
+        plan row. An ``INVALID`` outcome persists the plan already retired
+        ``obsolete``, in one write, through ``plan_validity.record_invalid``,
+        spending a gap attempt.
+        ``PLAN`` writes nothing here but, under ``[loop] plan_critic_enabled``, one
+        ``plan_critic`` ``shadow:<decision>`` gate row; a ``HALTED`` outcome re-raises a
+        transient node failure as ``SDKError`` and otherwise logs and writes
+        one ``plan_workflow`` gate row. A ``PROPOSAL`` outcome links its slice
+        chain through ``_link_proposal_chain``, stamps ``grounded_reads`` on
+        every slice, and under ``plan_critic_enabled`` writes the shadow
+        critic row for its head slice only. An empty tracked set halts before any
+        call, with a WARNING and a ``halt:no_tracked_paths`` row. An
+        unparseable draft, or a schema-exhausted ``SDKError``, raises
+        :class:`ProposalParseError`. A B1 abstention (M2 lenses,
+        ``maestro.planning.lenses``) returns before any call and writes
+        nothing here; the loop parks it. *invited* (lazy) reports a gap
+        Thomas asked to build after a park.
+
+        Under ``[loop] plan_lineage_enabled`` one ``PlanLineage`` is the V3
+        gate: it appends the gap's fenced priors to the author prompt, and an
+        ``INVALID`` with a V3 first defect is logged under ``plan_lineage``.
+        """
+        tracked = self._vcs.tracked_paths()
+        if not tracked:
+            number = gap.issue.number
+            logger.warning("Mint workflow: no tracked paths — issue #%d halts", number)
+            log_gate_activation(
+                self._gate_activations, gate="plan_workflow", action="halted",
+                detail=f"issue:{number} halt:no_tracked_paths",
+            )
+            return MintOutcome(MintVerdict.HALTED)
+        view = tree_retrieval.TreeView(
+            root=Path(self._config.work_target().repo_workspace), tracked=tracked,
+        )
+        tree = VirtualTree(view)
+        lineage = (
+            PlanLineage(self._memory.get_all_plans)
+            if self._config.plan_lineage_enabled else None
+        )
+        evidence = MintEvidence(
+            sources=EvidenceSources(
+                tree=view, log=self._vcs, commits=self._vcs, plans=self._memory,
+                versions=self._memory, config=self._config,
+            ),
+            ctx=CitationContext(tree=view, plans=self._memory, commits=self._vcs),
+            invited=invited or (lambda: False),
+            lineage_gate=lineage,
+        )
+        grants: dict[str, tuple[QueryOptions, tree_retrieval.TreeReadReceipt] | None] = {}
+
+        def _options_for(node_id: str) -> QueryOptions | None:
+            # One fresh grant per node: the fix turn never inherits a spent budget.
+            if not tree_reads:
+                return None
+            if node_id not in grants:
+                grants[node_id] = self._build_tree_read_options("plan_author")
+            grant = grants[node_id]
+            return None if grant is None else grant[0]
+
+        seam = OptionsSeam(_options_for)
+        try:
+            outcome = await run_mint(
+                gap, self._gap_context_inputs(gap), seam=seam, throttled=throttled,
+                to_plan=lambda draft: self._mint_plan_from_draft(draft, gap),
+                validate=self._mint_validator(gap, tree), evidence=evidence,
+                allow_proposal=self._config.multi_pr_proposals_enabled,
+                allow_disclaim=self._config.plan_unaffected_sites_enabled,
+                allow_forced_callsites=self._config.plan_forced_callsites_enabled,
+                allow_gap_survey=self._config.plan_gap_survey_enabled,
+            )
+        except MintParseError as e:
+            raise ProposalParseError(f"plan_author: {e}") from e
+        except SDKError as e:
+            parse_error = _structured_output_as_parse_error(e, "plan_author")
+            if parse_error is None:
+                raise
+            raise parse_error from e
+        if isinstance(outcome, B1Abstention):
+            return outcome
+        grounding = outcome.grounding_nodes
+        receipts = [
+            grant[1] for node_id, grant in grants.items()
+            if grant is not None and (grounding is None or node_id in grounding)
+        ]
+        minted = outcome.slices or ((outcome.plan,) if outcome.plan is not None else ())
+        if receipts:
+            reads = list(dict.fromkeys(
+                path for receipt in receipts for path in receipt.read_paths()
+            ))
+            for minted_plan in minted:
+                minted_plan.grounded_reads = list(reads)
+        if outcome.verdict is MintVerdict.PROPOSAL:
+            proposal = self._link_proposal_chain(
+                outcome.proposal_title, outcome.proposal_goal, list(outcome.slices),
+                default_goal=f"Close gap issue #{gap.issue.number}",
+            )
+            outcome = dc_replace(outcome, proposal=proposal)
+        number = gap.issue.number
+        if outcome.verdict is MintVerdict.HALTED:
+            self._record_mint_halt(outcome, number)
+        elif outcome.verdict is MintVerdict.NO_PLAN:
+            action = outcome.abstention or "no_plan"
+            log_gate_activation(
+                self._gate_activations, gate="plan_workflow", action=action,
+                detail=f"issue:{number} {outcome.no_plan_reason}".strip(),
+            )
+            self._journal.record_event(
+                content=(
+                    f"Mint workflow abstained ({action}) on gap issue #{number}: "
+                    f"{outcome.no_plan_reason or 'no plan written'}"
+                ),
+                entry_type="evolution_note",
+                triggered_by=f"plan_workflow:{action}:{number}",
+            )
+        elif (
+            outcome.verdict is MintVerdict.INVALID
+            and outcome.plan is not None and outcome.refusal is not None
+        ):
+            if outcome.refusal.defects[0].criterion == "V3":
+                # A literal gate= keyword: audit-flags' orphan-gate scan reads it.
+                record_invalid(
+                    self._memory, self._gate_activations, outcome.plan, outcome.refusal,
+                    gate="plan_lineage",
+                )
+            else:
+                record_invalid(
+                    self._memory, self._gate_activations, outcome.plan, outcome.refusal,
+                    gate=PLAN_VALIDITY_GATE,
+                )
+        if (
+            outcome.verdict in (MintVerdict.PLAN, MintVerdict.PROPOSAL)
+            and outcome.plan is not None and self._config.plan_critic_enabled
+        ):
+            # A chain is critiqued on its head slice only.
+            await self._shadow_plan_critics(
+                outcome.plan, evidence, tree_reads=tree_reads, throttled=throttled,
+            )
+        return outcome
+
+    async def _shadow_plan_critics(
+        self, plan: EvolutionPlan, evidence: MintEvidence, *,
+        tree_reads: bool, throttled: Callable[[], bool],
+    ) -> None:
+        """Run the K1-K3 critics over *plan* in shadow (proposal 166); the plan is only read.
+
+        The one write is a ``plan_critic`` ``shadow:<decision>`` gate row; a halted,
+        transient or schema-invalid node is one ``INCOMPLETE`` lens (``run_plan_critics``),
+        so the shadow pass never changes the mint; any other ``SDKError`` and a
+        ``CitationVerifierError`` propagate.
+        """
+
+        def _options_for(node_id: str) -> QueryOptions | None:
+            if not tree_reads:
+                return None
+            grant = self._build_tree_read_options(node_id, evidence=evidence.sources)
+            return None if grant is None else grant[0]
+
+        content_hash = compute_plan_content_hash(plan)
+        critic = await run_plan_critics(
+            plan, ctx=evidence.ctx, seam=OptionsSeam(_options_for), throttled=throttled,
+        )
+        action = f"shadow:{critic.decision}"
+        detail = shadow_detail(plan.plan_id, content_hash, critic)
+        log_gate_activation(
+            self._gate_activations, gate="plan_critic", action=action, detail=detail,
+        )
+
+    def _record_mint_halt(self, outcome: MintOutcome, number: int) -> None:
+        """Make a halted mint visible, and hand a transient SDK failure back.
+
+        A transient node failure (rate limit, stream stall) re-raises as
+        :class:`SDKError` so the loop's resume-in-place and rate-limit
+        ceiling see it exactly as on the legacy ``propose_plan`` path; any
+        other halt (budget, call cap, throttle) logs and writes one
+        ``plan_workflow`` gate row so a stalling mint leaves a trace.
+        """
+        category = outcome.error_category
+        if category is not None and category in TRANSIENT_SDK_CATEGORIES:
+            raise SDKError(
+                f"mint workflow halted on issue #{number}: transient {category}",
+                category=category,
+            )
+        halt = outcome.halt
+        logger.warning(
+            "Mint workflow halted on issue #%d: halt=%s category=%s", number, halt, category,
+        )
+        log_gate_activation(
+            self._gate_activations, gate="plan_workflow", action="halted",
+            detail=f"issue:{number} halt:{halt}",
+        )
 
     def tree_reads_for(self, caller: str, *, throttled: bool) -> bool:
         """Whether *caller* gets the ``tree`` surface (proposal 143): flag on,
@@ -1215,34 +1507,41 @@ Reply with JSON:
         ]
         versions = [v.plan_title for v in self._memory.get_recent_versions(5)]
         live = [p.plan_id for p in select_live_plans(plans)]
+        store = build_gap_store(self._config)
+        try:
+            build_notes = current_episode_build_notes(store, number)
+        finally:
+            store.close()
         return GapContextInputs(
             citing_reasons=citing,
             recent_rejections=rejections,
             source_task_candidates=candidates,
             version_tail=versions,
             live_targets=[*live, f"issue:{number}"],
+            build_notes=build_notes,
         )
 
     def _tree_read_if(
         self, caller: str, tree_reads: bool,
     ) -> tuple[QueryOptions, tree_retrieval.TreeReadReceipt] | None:
-        """The tree grant for *caller* when granted on the single-use arm."""
-        if tree_reads and self._config.sdk_single_use_evolution_calls_enabled:
+        """The tree grant for *caller* when *tree_reads* is granted."""
+        if tree_reads:
             return self._build_tree_read_options(caller)
         return None
 
     def _build_tree_read_options(
-        self, caller: str,
+        self, caller: str, *, evidence: EvidenceSources | None = None,
     ) -> tuple[QueryOptions, tree_retrieval.TreeReadReceipt] | None:
         """Build a bounded ``tree`` session's options for *caller* (proposal 143).
 
         Returns the per-call options plus the receipt the surface records each
         served read in, materialised through the provider tool adapter (the
-        registry→session shape grounded contemplation uses). ``tools=[]``
+        registry→session shape every in-process server uses). ``tools=[]``
         disables every built-in, so the session sees only the ``tree`` server.
         An empty tracked set (the VCS read failed) returns ``None``, and the
         call runs tool-free. Each call builds its own registry and receipt, so
-        two planner calls never share a budget.
+        two planner calls never share a budget. With *evidence* the session
+        also carries the bounded ``evidence`` server (plan ledger served).
         """
         tracked = self._vcs.tracked_paths()
         if not tracked:
@@ -1256,13 +1555,20 @@ Reply with JSON:
             inventory=make_inventory_reader(self._config, self._memory),
             rejections=self._rejection_corpus(),
         )
+        max_turns = tree_retrieval.TREE_SESSION_MAX_TURNS
+        if evidence is not None:
+            extra, _evidence_receipt = build_bounded_evidence_tool_set(
+                evidence, plan_ledger=make_plan_ledger_loader(self._memory),
+            )
+            registry = {**registry, **extra}
+            max_turns += EVIDENCE_SESSION_MAX_TURNS
         allowed_tools, mcp_servers = AnthropicToolAdapter().materialize(registry)
         # ``single_use_call`` stamps the caller and its registry effort.
         options = QueryOptions(
             tools=[],
             allowed_tools=allowed_tools,
             mcp_servers=mcp_servers,
-            max_turns=tree_retrieval.TREE_SESSION_MAX_TURNS,
+            max_turns=max_turns,
         )
         return options, receipt
 
@@ -1296,14 +1602,15 @@ Reply with JSON:
         spec: dict[str, Any],
         *,
         default_rationale: str,
-        status: PlanStatus = "pending_review",
-        parent_plan_id: str | None = None,
-        phase_index: int = 0,
-        workspace_moment_id: str | None = None,
-        admitted_item_ids: frozenset[str] = frozenset(),
         gap: EvolutionFuel | None = None,
+        vet_criteria: bool = True,
     ) -> EvolutionPlan:
         """Coerce one reviewable-field spec dict into an :class:`EvolutionPlan`.
+
+        *vet_criteria* ``False`` skips :meth:`validate_success_criteria` (the
+        mint workflow's drafts, which V6 judges as authored); blank and
+        non-string items are still dropped and the per-item and count caps
+        still apply.
 
         A *gap* (proposal 155 step 4) pins the plan to its issue through
         :func:`pin_gap_plan`.
@@ -1315,23 +1622,8 @@ Reply with JSON:
         response and a chain slice spec coerce their fields identically rather
         than duplicating the block. *default_rationale* is the fallback when the spec omits a rationale
         (the gap issue's title for a lone plan, the proposal goal for a slice).
-        *status* / *parent_plan_id* / *phase_index* carry the slice-linkage a
-        chain sets; the defaults reproduce the lone ``pending_review`` plan
-        ``propose_plan`` has always returned.
-
-        Conscious-access citation (proposal 130): when *workspace_moment_id* is
-        non-``None`` (a broadcast moment reached the decision), the declared
-        ``spec["workspace_item_ids"]`` are resolved against *admitted_item_ids*
-        (keep only ids actually admitted — a cheap in-producer filter that drops
-        a hallucinated id — then order-preserving de-dup, so a repeated admitted
-        id persists one copy and the list is bounded to ``|admitted_item_ids|``)
-        and stamped onto the plan alongside the moment id;
-        ``[]`` (saw the moment, cited nothing) stays distinct from ``None`` (no
-        moment / legacy). With the defaults — every ``propose_plan_chain`` slice
-        and the flag-off ``propose_plan`` path — both fields stay ``None``, so the
-        plan is byte-identical to today. These fields are excluded from
-        :func:`~maestro.memory.compute_plan_content_hash`, so an approved plan's
-        review hash is unchanged.
+        A chain's slice linkage is set afterwards by
+        :meth:`_link_proposal_chain`.
 
         Prompt-bound field caps: every *prose* field this method builds is
         bounded, because the raw spec is interpolated into prompts on every
@@ -1418,9 +1710,11 @@ Reply with JSON:
             acceptance_criteria = []
 
         # filter then cap — see issue #1955
-        acceptance_criteria = self.validate_success_criteria(
-            acceptance_criteria,
-        )[:ACCEPTANCE_CRITERIA_MAX_ITEMS]
+        if vet_criteria:
+            acceptance_criteria = self.validate_success_criteria(
+                acceptance_criteria,
+            )
+        acceptance_criteria = acceptance_criteria[:ACCEPTANCE_CRITERIA_MAX_ITEMS]
 
         # Per-item char cap only — no count cap: the whole list is the input
         # ``_extract_added_cli_surface`` scans, so dropping tail clauses would
@@ -1431,36 +1725,6 @@ Reply with JSON:
         ]
 
         source_task_id = self._validate_source_task_id(spec.get("source_task_id"))
-
-        # Conscious-access citation (proposal 130). Only when a moment reached the
-        # decision (``workspace_moment_id`` set) do we stamp the provenance; the
-        # declared ids are resolve-filtered against the admitted set so no
-        # hallucinated id is persisted. ``None`` (no moment) stays distinct from
-        # ``[]`` (saw the moment, cited nothing).
-        cited_moment_id: str | None = None
-        cited_item_ids: list[str] | None = None
-        if workspace_moment_id is not None:
-            cited_moment_id = workspace_moment_id
-            declared = spec.get("workspace_item_ids")
-            if isinstance(declared, list):
-                # Order-preserving de-dup (mirroring the finalized episode's
-                # ``cited_plan_ids``), so a reply repeating an admitted id N times
-                # persists one copy — never N. Because only admitted ids survive,
-                # the de-dup also bounds the list to ``|admitted_item_ids|``.
-                # ``dict.fromkeys`` runs over the already-filtered generator of
-                # strings, so an unhashable declared member can never raise.
-                cited_item_ids = list(
-                    dict.fromkeys(
-                        c for c in declared
-                        if isinstance(c, str) and c in admitted_item_ids
-                    ),
-                )
-            else:
-                cited_item_ids = []
-
-        problem_ref, new_capability_names = self._reality_declarations_from_spec(
-            spec,
-        )
 
         plan = EvolutionPlan(
             plan_id=uuid.uuid4().hex[:12],
@@ -1481,47 +1745,9 @@ Reply with JSON:
             issue_number=issue_number,
             source_task_id=source_task_id,
             grounding=self._grounding_from_spec(spec),
-            status=status,
-            parent_plan_id=parent_plan_id,
-            phase_index=phase_index,
             created_at=datetime.now(UTC).isoformat(),
-            workspace_moment_id=cited_moment_id,
-            workspace_item_ids=cited_item_ids,
-            problem_ref=problem_ref,
-            new_capability_names=new_capability_names,
         )
         return plan if gap is None else pin_gap_plan(plan, gap)
-
-    def _reality_declarations_from_spec(
-        self, spec: dict[str, Any],
-    ) -> tuple[str | None, list[str] | None]:
-        """Parse ``problem_ref`` / ``new_capability_names`` from *spec*.
-
-        Only when ``[loop] generator_reality_grounding_enabled`` is on
-        (proposal 136); flag-off both stay ``None``. A non-string ref and a
-        non-list name list collapse to ``None`` (the escape hatch); list members
-        are filtered to strings and capped at ``MAX_CLEARANCE_NAMES`` (so the
-        stored list is exactly the list :func:`clear_mint` tests), and every
-        value is capped at ``_REALITY_DECLARATION_MAX_CHARS``.
-        """
-        if not self._config.generator_reality_grounding_enabled:
-            return None, None
-        raw_ref = spec.get("problem_ref")
-        problem_ref = (
-            raw_ref.strip()[:_REALITY_DECLARATION_MAX_CHARS]
-            if isinstance(raw_ref, str) and raw_ref.strip()
-            else None
-        )
-        raw_names = spec.get("new_capability_names")
-        names = (
-            [
-                n[:_REALITY_DECLARATION_MAX_CHARS]
-                for n in raw_names if isinstance(n, str)
-            ][:MAX_CLEARANCE_NAMES]
-            if isinstance(raw_names, list)
-            else None
-        )
-        return problem_ref, names
 
     def _grounding_from_spec(
         self, spec: dict[str, Any],
@@ -1691,23 +1917,6 @@ Reply with JSON:
             return self._run_lint_probe(probe.expectation, probe.locator)
         return tree_retrieval.read_door_corpus(root)
 
-    def _load_generation_inventory(self) -> tuple[RealityInventory, str] | None:
-        """Return the reality inventory and door corpus — the injectable FS seam.
-
-        Proposal 136's guards clear declarations against both; the corpus is
-        rooted at the work-target ``repo_workspace``. An ``OSError`` returns
-        ``None`` so a guard fails open rather than refusing on an unrun check.
-        """
-        try:
-            inventory = load_reality_inventory(self._config, self._memory)
-            corpus = tree_retrieval.read_door_corpus(
-                Path(self._config.work_target().repo_workspace),
-            )
-        except OSError as exc:
-            logger.info("Reality inventory read failed (%s) — failing open", exc)
-            return None
-        return inventory, corpus
-
     def _validate_source_task_id(self, raw: object) -> str | None:
         """Accept ``source_task_id`` only when it points at a kept task branch.
 
@@ -1751,18 +1960,16 @@ Reply with JSON:
         return None
 
     def _compose_review_message(
-        self, plan: EvolutionPlan, heading: str = "New Evolution Plan",
+        self, plan: EvolutionPlan, heading: str = NEW_PLAN_HEADING,
     ) -> str:
         return compose_review_message(plan, heading)
 
     async def submit_for_review(
         self, plan: EvolutionPlan, *, self_initiated: bool = False,
-        exempt_saturation: bool = False,
     ) -> None:
         """Save plan and notify Thomas — see :func:`evolution_submission.submit_for_review`."""
         return await evolution_submission.submit_for_review(
             self, plan, self_initiated=self_initiated,
-            exempt_saturation=exempt_saturation,
         )
 
     async def promote_slice(self, slice_plan: EvolutionPlan) -> None:
@@ -1788,9 +1995,13 @@ Reply with JSON:
             )
             return
         # Stamp-before-send (proposal 021), only while still sliced (#4473).
+        # Bind to the recomputed canonical hash, not the stored field, so a
+        # stale stored hash (e.g. one predating a field retirement) cannot
+        # strand the Telegram button or the approval recheck at a 409 (#4794).
+        current_content_hash = compute_plan_content_hash(current)
         if not self._memory.update_plan_status(
             current.plan_id, "pending_review",
-            notified_content_hash=current.plan_content_hash,
+            notified_content_hash=current_content_hash,
             expect_status="sliced",
         ):
             logger.info("Slice %r left 'sliced' mid-promotion", current.plan_id)
@@ -1809,7 +2020,7 @@ Reply with JSON:
         try:
             msg = self._compose_review_message(current)
             await self._notifier.notify_plan_for_review(
-                current.plan_id, msg, current.plan_content_hash,
+                current.plan_id, msg, current_content_hash,
             )
         except Exception:
             logger.warning("Notification failed", exc_info=True)
@@ -1822,11 +2033,10 @@ Reply with JSON:
         tree_reads: bool = False,
         gap_pinned: bool = False,
     ) -> EvolutionPlan | tuple[EvolutionProposal, list[EvolutionPlan]]:
-        """Propose a self-improvement as one plan or a multi-PR slice chain.
+        """Propose a change as one plan or a multi-PR slice chain.
 
         The chain-emission arm of proposal 118. Mirrors :meth:`propose_plan`'s
-        dual call path (``query_on_session`` when a *session* is provided, else
-        ``query`` with a JSON schema, both ``complete_on=json_complete``) and its
+        single-use call path (a JSON schema, ``complete_on=json_complete``) and its
         :class:`ProposalParseError` contract. The schema lets the model either
         return a single plan (``multi_pr`` false — the same reviewable fields
         ``propose_plan`` emits) when the intent fits one focused PR, or set
@@ -1844,24 +2054,21 @@ Reply with JSON:
         Field normalisation is reused from :meth:`_plan_from_spec` rather than
         duplicated.
 
-        When *session* is provided, ``effort`` has no effect — the session-level
-        effort configured at creation applies instead.
+        *session* is accepted and ignored: the call always runs on its own
+        :func:`~maestro.call_policy.single_use_call` session (proposal 139).
 
-        Grounded planning (proposal 143): when *tree_reads* is true and the
-        single-use arm is on, the call carries the bounded ``tree`` surface
+        Grounded planning (proposal 143): when *tree_reads* is true, the call
+        carries the bounded ``tree`` surface
         as :meth:`propose_plan` does, stamping ``grounded_reads`` on the lone
         plan or every slice. Otherwise byte-identical.
 
-        *intent* is the caller's framing of what to plan (a gap block, or a
-        scope-rejected plan to decompose). *gap_pinned* means the caller
-        overwrites every slice's category and issue number (``pin_gap_plan``),
-        so neither is asked for.
+        *intent* is the caller's framing of the gap block to plan.
+        *gap_pinned* means the caller overwrites every slice's category and
+        issue number (``pin_gap_plan``), so neither is asked for.
         """
-        # Proposal 139: under the single-use flag this call ignores any passed
-        # session and runs its stateless request through ``single_use_call``.
-        if self._config.sdk_single_use_evolution_calls_enabled:
-            session = None
-        _note_session_effort_override("propose_plan_chain", "high", session)
+        # Proposal 139: every call runs on its own ``single_use_call`` session;
+        # *session* stays only until ``loop/self_health.py`` stops passing it.
+        del session
 
         plan_field_props: dict[str, Any] = {
             "title": {"type": "string"},
@@ -1884,7 +2091,7 @@ Reply with JSON:
         prompt = f"""Plan from this intent:
 {intent}
 
-Propose your next self-improvement. Most improvements fit one focused PR —
+Propose the change this intent calls for. Most changes fit one focused PR —
 strongly prefer that. Only when the intent genuinely cannot land in a single
 reviewable PR — it spans several independent changes that must land in sequence —
 decompose it into an ordered chain of thin slices, each a standalone reviewable
@@ -1893,12 +2100,7 @@ if you cannot justify at least two, it is one plan, not a chain.
 
 {claude_md_guidance(self._config.require_claude_md_update)}
 
-PLAN-SCOPE REQUIREMENT: Each proposed_changes entry MUST include a
-verification verb (test, verify, check, validate, or confirm) for the
-file it describes — the plan-scope gate rejects multi-file plans that
-lack per-file verification language. For documentation entries, end with
-"Verify the updated section accurately reflects the implementation."
-For code entries, include how the change is tested or verified.
+{PLAN_SCOPE_REQUIREMENT}
 
 MINIMALISM: Prefer the smallest change that works. Before adding new
 code, check whether the existing codebase, the standard library, or an
@@ -1909,9 +2111,9 @@ logic is a first-class evolution.
 
 `acceptance_criteria` are 1-{ACCEPTANCE_CRITERIA_MAX_ITEMS} binding, testable invariants the implementation
 MUST satisfy. Each must be checkable against either a specific code feature or
-a specific test assertion. Bad: "improves performance." Good: "task_cost_gate
-rule 3 counts both `failure` and `partial` outcomes in the failure-cost
-numerator."
+a specific test assertion. Bad: "improves performance." Good: "classify_task_outcome
+forces `failure` when a successful step output starts with an API error
+prefix."
 
 Reply with JSON. For a single-PR change, set "multi_pr" to false and fill the
 top-level plan fields:
@@ -1963,60 +2165,40 @@ above, ordered so each slice builds on its predecessor):
         if tree_read is not None:
             prompt += _GROUNDED_PLANNING_CHAIN_PROMPT
 
-        if session is not None:
-            result = await query_on_session(
-                session, prompt, caller="propose_plan_chain",
-                complete_on=json_complete,
-            )
-        else:
-            identity = self._consciousness.get_identity_prompt()
-            output_format: dict[str, Any] = {
-                "type": "json_schema",
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "multi_pr": {"type": "boolean"},
-                        **plan_field_props,
-                        "proposal_title": {"type": "string"},
-                        "proposal_goal": {"type": "string"},
-                        "slices": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": plan_field_props,
-                            },
+        output_format: dict[str, Any] = {
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "multi_pr": {"type": "boolean"},
+                    **plan_field_props,
+                    "proposal_title": {"type": "string"},
+                    "proposal_goal": {"type": "string"},
+                    "slices": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": plan_field_props,
                         },
                     },
-                    "required": ["multi_pr"],
                 },
-            }
-            try:
-                if self._config.sdk_single_use_evolution_calls_enabled:
-                    result = await single_use_call(
-                        "propose_plan_chain", prompt,
-                        system=evolution_slot_system(identity),
-                        output_format=output_format,
-                        # A tool-bearing call streams to ``structured_output``.
-                        complete_on=json_complete if tree_read is None else None,
-                        options=None if tree_read is None else tree_read[0],
-                    )
-                else:
-                    result = await query(
-                        prompt=prompt,
-                        system=identity,
-                        options=QueryOptions(
-                            effort="high",
-                            caller="propose_plan_chain",
-                            output_format=output_format,
-                        ),
-                        complete_on=json_complete,
-                        phase="evolution",
-                    )
-            except SDKError as e:
-                parse_error = _structured_output_as_parse_error(e, "propose_plan_chain")
-                if parse_error is None:
-                    raise
-                raise parse_error from e
+                "required": ["multi_pr"],
+            },
+        }
+        try:
+            result = await single_use_call(
+                "propose_plan_chain", prompt,
+                system=planner_system("propose_plan_chain"),
+                output_format=output_format,
+                # A tool-bearing call streams to ``structured_output``.
+                complete_on=json_complete if tree_read is None else None,
+                options=None if tree_read is None else tree_read[0],
+            )
+        except SDKError as e:
+            parse_error = _structured_output_as_parse_error(e, "propose_plan_chain")
+            if parse_error is None:
+                raise
+            raise parse_error from e
         try:
             data = result.parse_json()
         except json.JSONDecodeError as e:
@@ -2064,37 +2246,47 @@ above, ordered so each slice builds on its predecessor):
         proposal_goal = str(
             data.get("proposal_goal") or data.get("rationale") or intent[:300],
         )[:_PLAN_RATIONALE_MAX_CHARS]
-        proposal = EvolutionProposal(
-            proposal_id=uuid.uuid4().hex[:12],
-            title=str(
-                data.get("proposal_title")
-                or data.get("title")
-                or "Multi-PR evolution proposal",
-            ),
-            goal=proposal_goal,
-            status="rolling_out",
-            created_at=datetime.now(UTC).isoformat(),
-        )
         slice_plans = [
-            self._plan_from_spec(
-                spec,
-                default_rationale=proposal_goal,
-                status="pending_review" if i == 0 else "sliced",
-                parent_plan_id=proposal.proposal_id,
-                phase_index=i,
-            )
-            for i, spec in enumerate(slice_specs)
+            self._plan_from_spec(spec, default_rationale=proposal_goal)
+            for spec in slice_specs
         ]
+        proposal = self._link_proposal_chain(
+            str(data.get("proposal_title") or data.get("title") or ""),
+            proposal_goal, slice_plans, default_goal=proposal_goal,
+        )
         if tree_read is not None:
             for slice_plan in slice_plans:
                 slice_plan.grounded_reads = tree_read[1].read_paths()
         return proposal, slice_plans
 
+    @staticmethod
+    def _link_proposal_chain(
+        title: str, goal: str, plans: list[EvolutionPlan], *, default_goal: str,
+    ) -> EvolutionProposal:
+        """Mint the owning proposal and link *plans* to it in order, in place.
+
+        A fresh ``proposal_id``, ``status="rolling_out"``; each plan gets
+        ``parent_plan_id`` and ``phase_index``, the head ``pending_review`` and
+        the rest ``"sliced"``. Shared by ``propose_plan_chain`` and the mint
+        workflow's ``proposal`` decision; nothing is persisted here.
+        """
+        proposal = EvolutionProposal(
+            proposal_id=uuid.uuid4().hex[:12],
+            title=title or "Multi-PR evolution proposal",
+            goal=(goal or default_goal)[:PROPOSAL_GOAL_MAX_CHARS],
+            status="rolling_out",
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        for i, plan in enumerate(plans):
+            plan.status = "pending_review" if i == 0 else "sliced"
+            plan.parent_plan_id = proposal.proposal_id
+            plan.phase_index = i
+        return proposal
+
     async def submit_proposal_chain(
         self,
         proposal: EvolutionProposal,
         slices: list[EvolutionPlan],
-        exempt_saturation: bool = False,
     ) -> bool:
         """Persist a minted multi-PR chain and submit its head slice (proposal 118).
 
@@ -2110,8 +2302,8 @@ above, ordered so each slice builds on its predecessor):
         ``submit_for_review`` (which returns ``None`` whether it accepted or
         refused the plan): the head is live iff the owner accessor
         ``get_pending_plans`` still lists it. Any of ``submit_for_review``'s
-        guards — the pending-plan saturation block, the exact-title / restatement
-        dedup, the shipped-CLI guard — can refuse the head, leaving it unsaved or
+        guards — the exact-title / restatement dedup, the cluster stop, the
+        shipped-CLI guard — can refuse the head, leaving it unsaved or
         ``obsolete`` (absent from that set either way). Persisting the proposal
         and dormant slices before that check would strand a permanently headless
         ``"rolling_out"`` chain (its phase-0 slice missing or obsolete) with no
@@ -2122,24 +2314,14 @@ above, ordered so each slice builds on its predecessor):
         ``save_evolution_plan``'s id guards.
 
         Returns ``True`` iff the head was accepted and the chain persisted, and
-        ``False`` on a refused/absent head (nothing persisted). Callers that
-        supersede an originating plan on the strength of the chain (e.g.
-        ``MaestroAgent._slice_scope_rejected_plan``) MUST gate that disposal on a
-        ``True`` return, so a plan is never dropped for a chain that was never
-        minted.
+        ``False`` on a refused/absent head (nothing persisted).
         """
         head = next((p for p in slices if p.phase_index == 0), None)
         if head is not None:
-            # Self-initiated: this chain head was minted by the evolve() tail
-            # already cleared by the pre-mint generation authority, so it skips
-            # the admission gate's saturation arm (proposal 120, step 6); the
-            # other submission guards may still refuse the head, which the
-            # re-read below handles. Set literally here rather than threading
-            # a parameter through ``submit_proposal_chain``'s own signature.
-            await self.submit_for_review(
-                head, self_initiated=True,
-                exempt_saturation=exempt_saturation,
-            )
+            # Self-initiated: this chain head is a self-initiated mint, so the
+            # flag-graduation guard applies; any submission guard may refuse
+            # the head, which the re-read below handles.
+            await self.submit_for_review(head, self_initiated=True)
         # Re-read persisted truth rather than trust submit_for_review's return
         # (it returns None on both accept and refuse): the head is live only if
         # no submission guard refused it. Ask the owner accessor "which plans are
@@ -2219,11 +2401,9 @@ above, ordered so each slice builds on its predecessor):
 
         *tree_reads* grants the bounded ``tree`` surface (proposal 143).
         """
-        # Proposal 139: under the single-use flag this call ignores any passed
-        # session and runs its stateless request through ``single_use_call``.
-        if self._config.sdk_single_use_evolution_calls_enabled:
-            session = None
-        _note_session_effort_override("curate_pending_plans", "high", session)
+        # Proposal 139: every call runs on its own ``single_use_call`` session;
+        # *session* stays only until ``loop/self_health.py`` stops passing it.
+        del session
         target = select_curation_target(
             self._memory.get_all_plans(),
             now=datetime.now(UTC),
@@ -2236,7 +2416,8 @@ above, ordered so each slice builds on its predecessor):
         if target is None:
             return False
 
-        prompt = render_curate_prompt(target)
+        chain = self._slice_chain_context(target)
+        prompt = render_curate_prompt(target, chain)
         rendered = (
             unaddressed_feedback(target)
             if self._config.loop_plan_feedback_enabled else []
@@ -2244,40 +2425,25 @@ above, ordered so each slice builds on its predecessor):
         if rendered:
             prompt += render_feedback_section(target, rendered)
 
-        if session is not None:
-            result = await query_on_session(
-                session, prompt, caller="curate_pending_plans",
-                complete_on=json_complete,
+        identity = self._consciousness.get_identity_prompt()
+        tree_read = self._tree_read_if("curate_pending_plans", tree_reads)
+        if tree_read is not None:
+            result = await single_use_call(
+                "curate_pending_plans", prompt + _GROUNDED_CURATE_PROMPT,
+                system=evolution_slot_system(identity),
+                complete_on=None,
+                options=tree_read[0],
+            )
+            logger.info(
+                "Grounded planning: curate read %d path(s)",
+                len(tree_read[1].read_paths()),
             )
         else:
-            identity = self._consciousness.get_identity_prompt()
-            tree_read = self._tree_read_if("curate_pending_plans", tree_reads)
-            if tree_read is not None:
-                result = await single_use_call(
-                    "curate_pending_plans", prompt + _GROUNDED_CURATE_PROMPT,
-                    system=evolution_slot_system(identity),
-                    complete_on=None,
-                    options=tree_read[0],
-                )
-                logger.info(
-                    "Grounded planning: curate read %d path(s)",
-                    len(tree_read[1].read_paths()),
-                )
-            elif self._config.sdk_single_use_evolution_calls_enabled:
-                result = await single_use_call(
-                    "curate_pending_plans", prompt,
-                    system=evolution_slot_system(identity),
-                    complete_on=json_complete,
-                )
-            else:
-                result = await query(
-                    prompt=prompt,
-                    system=identity,
-                    options=QueryOptions(
-                        effort="high", caller="curate_pending_plans",
-                    ),
-                    complete_on=json_complete,
-                )
+            result = await single_use_call(
+                "curate_pending_plans", prompt,
+                system=evolution_slot_system(identity),
+                complete_on=json_complete,
+            )
 
         if rendered:
             return await curate_with_feedback(self, target, rendered, result)
@@ -2302,7 +2468,7 @@ above, ordered so each slice builds on its predecessor):
 
         action = data.get("action")
         if action == "obsolete":
-            return self._apply_curate_obsolete(target, data)
+            return self._apply_curate_obsolete(target, data, chain)
         if action == "refine":
             return await self._apply_curate_refine(target, data)
         if action == "keep":
@@ -2319,16 +2485,45 @@ above, ordered so each slice builds on its predecessor):
         self._memory.touch_plan_curated(target.plan_id)
         return False
 
+    def _slice_chain_context(
+        self, plan: EvolutionPlan,
+    ) -> SliceChainContext | None:
+        """Chain context for a slice of a live (``rolling_out``) proposal.
+
+        ``None`` — the lone-plan path — when multi-PR proposals are off,
+        *plan* is not a slice, or its proposal is unknown, not live, or has
+        no slices.
+        """
+        if not self._config.multi_pr_proposals_enabled:
+            return None
+        pid = plan.parent_plan_id
+        if pid is None:
+            return None
+        proposal = next(
+            (p for p in self._memory.get_evolution_proposals()
+             if p.proposal_id == pid),
+            None,
+        )
+        if proposal is None or proposal.status != "rolling_out":
+            return None
+        slices = self._memory.get_slices_for_proposal(pid)
+        if not slices:
+            return None
+        return build_slice_chain_context(plan, proposal, slices)
+
     def _apply_curate_obsolete(
         self,
         target: EvolutionPlan,
         data: dict[str, Any],
+        chain: SliceChainContext | None = None,
     ) -> bool:
         """Apply an ``obsolete`` curate verdict — self-prune, no notification.
 
         Returns ``True`` when the plan was transitioned to ``obsolete``;
-        ``False`` when the verdict lacked a usable reason or the plan had
-        already left ``pending_review``.
+        ``False`` when the verdict lacked a usable reason, the plan had
+        already left ``pending_review``, or it is a non-final slice of a live
+        proposal whose verdict did not carry ``"abandon_proposal": true``
+        (pruning it would abandon the chain, so it is treated as ``keep``).
         """
         reason = data.get("reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -2349,6 +2544,26 @@ above, ordered so each slice builds on its predecessor):
             )
             self._memory.touch_plan_curated(target.plan_id)
             return False
+        position = ""
+        if chain is not None:
+            position = f"slice {chain.position} of {chain.slice_count}"
+            if not chain.is_final and data.get("abandon_proposal") is not True:
+                logger.info(
+                    "curate_pending_plans: refusing obsolete of %s (%s of "
+                    "proposal %s) without abandon_proposal — keeping",
+                    target.plan_id, position, chain.proposal_id,
+                )
+                self._journal.record_event(
+                    content=(
+                        f"Refused pruning {position} of proposal "
+                        f"{chain.proposal_id}: {target.title}\n"
+                        f"Refused reason: {reason}"
+                    ),
+                    entry_type="evolution_note",
+                    triggered_by=f"curate_slice_guard:{target.plan_id}",
+                )
+                self._memory.touch_plan_curated(target.plan_id)
+                return False
         if not self._memory.mark_plan_obsolete(target.plan_id, reason):
             logger.warning(
                 "curate_pending_plans: plan %s no longer pending_review — "
@@ -2356,10 +2571,14 @@ above, ordered so each slice builds on its predecessor):
                 target.plan_id,
             )
             return False
+        abandons = (
+            f"\nAbandons proposal {chain.proposal_id} ({position})"
+            if chain is not None and not chain.is_final else ""
+        )
         self._journal.record_event(
             content=(
                 f"Pruning stale pending plan: {target.title}\n"
-                f"Reason: {reason}"
+                f"Reason: {reason}{abandons}"
             ),
             entry_type="evolution_note",
             triggered_by=f"curate:{target.plan_id}",
@@ -2372,6 +2591,8 @@ above, ordered so each slice builds on its predecessor):
         data: dict[str, Any],
         *,
         response_notice: str = "",
+        reviewer_requested: bool = False,
+        on_refused: Callable[[str], None] | None = None,
     ) -> bool:
         """Apply a ``refine`` curate verdict — rewrite changed fields + notify.
 
@@ -2381,7 +2602,8 @@ above, ordered so each slice builds on its predecessor):
         as an omitted field — models commonly emit unchanged fields as
         ``null`` rather than dropping the key, and the prompt's "omit a field
         to leave it as-is" intent maps cleanly onto that. A verdict carrying
-        none of the four writable fields (after dropping ``null`` ones) is
+        none of the four writable fields (after dropping ``null`` ones, or
+        an ``acceptance_criteria`` list equal to the current one) is
         treated as a no-op. An over-cap rewrite field (rationale over
         ``_PLAN_RATIONALE_MAX_CHARS``, a ``proposed_changes`` item over
         ``_PLAN_CHANGE_ITEM_MAX_CHARS``, an ``acceptance_criteria`` item
@@ -2394,8 +2616,14 @@ above, ordered so each slice builds on its predecessor):
         validators; but when such a malformed field co-occurs with an over-cap
         field in the same verdict, the earlier over-cap skip short-circuits
         first and swallows it too — still safe (the plan is left unmutated and
-        a WARNING is logged), just not raised. Returns ``True`` when the plan
+        a WARNING is logged), just not raised. A criteria rewrite on a plan
+        carrying ``verify_refs`` is skipped the same way unless
+        *reviewer_requested* and it passes tree-free V6
+        (:func:`_ref_plan_criteria_refine_violation`). Returns ``True`` when the plan
         was refined, even if a racing decision then suppresses the notify.
+        *on_refused*, when given, receives the reason a no-op or cap/criteria
+        skip refused the rewrite, so the reviewer-feedback path can show it
+        to the next attempt.
         """
         changed: dict[str, Any] = {
             field_name: data[field_name]
@@ -2405,6 +2633,10 @@ above, ordered so each slice builds on its predecessor):
             )
             if field_name in data and data[field_name] is not None
         }
+        # An echoed, unchanged criteria list is no rewrite: forwarding it would
+        # still clear verify_refs inside refine_plan, so drop it here.
+        if changed.get("acceptance_criteria") == list(target.acceptance_criteria):
+            del changed["acceptance_criteria"]
         if not changed:
             logger.warning(
                 "curate_pending_plans: refine verdict carried no writable "
@@ -2414,13 +2646,17 @@ above, ordered so each slice builds on its predecessor):
             # Deterministic skip that leaves the plan pending_review; advance
             # the round-robin cursor so it does not starve the backlog (#2885).
             self._memory.touch_plan_curated(target.plan_id)
+            if on_refused is not None:
+                on_refused("refine changed no writable field")
             return False
         # An over-cap, blank-path or over-count field is model-output
         # jitter, not an invariant violation — skip with a WARNING and advance
         # the round-robin cursor rather than let refine_plan's raise crash the
         # loop (#3339). Wrong-typed or empty fields fall through to
         # refine_plan's own validators unchanged.
-        violation = refine_cap_violation(changed)
+        violation = refine_cap_violation(changed) or _ref_plan_criteria_refine_violation(
+            target, changed, reviewer_requested=reviewer_requested,
+        )
         if violation is not None:
             logger.warning(
                 "curate_pending_plans: refine for plan %s: %s — skipping, "
@@ -2428,6 +2664,8 @@ above, ordered so each slice builds on its predecessor):
                 target.plan_id, violation,
             )
             self._memory.touch_plan_curated(target.plan_id)
+            if on_refused is not None:
+                on_refused(violation)
             return False
         if not self._memory.refine_plan(target.plan_id, **changed):
             logger.warning(
@@ -2465,7 +2703,7 @@ above, ordered so each slice builds on its predecessor):
             # content that was actually shown.
             msg = (
                 f"Refined — updated fields: {', '.join(sorted(changed))}\n\n"
-                f"{self._compose_review_message(refreshed, 'Refined Evolution Plan')}"
+                f"{self._compose_review_message(refreshed, REFINED_PLAN_HEADING)}"
             )
             await self._notifier.notify_plan_refined(
                 target.plan_id, msg, refreshed.plan_content_hash,
@@ -2473,6 +2711,90 @@ above, ordered so each slice builds on its predecessor):
         except Exception:
             logger.warning("Refined-plan notification failed", exc_info=True)
         return True
+
+    def _session_advanced_head(self, base_hash: str, branch: str) -> bool:
+        """True iff the implement session committed its own work on *base_hash*.
+
+        Fails closed: an empty base, a HEAD checked out off the plan's own
+        *branch* (whose ref the push reads), an unreadable HEAD, a HEAD still
+        at the base, or a HEAD that does not descend from the base all read
+        False; a detached HEAD (``get_current_branch`` raising ``VCSError``)
+        is off the plan's branch and also reads False.
+        """
+        if not base_hash:
+            return False
+        try:
+            current = self._vcs.get_current_branch()
+        except VCSError:
+            logger.info("Implement session left HEAD detached; not accepted")
+            return False
+        if current != branch:
+            return False
+        head = self._vcs.get_head_hash()
+        if head is None or head == base_hash:
+            return False
+        if not self._vcs.is_ancestor(base_hash, head):
+            return False
+        logger.info(
+            "Implement session committed its own work: %s..%s", base_hash, head,
+        )
+        return True
+
+    def _fresh_evolve_start_point(self, plan_id: str) -> str | None:
+        """Return the start point a fresh evolve branch is cut from.
+
+        Fetches ``origin`` and returns ``"origin/main"`` when it resolves, so a
+        new branch is born on current main rather than the stale local
+        ``main``. Local ``main`` is never moved: the workspace is the running
+        code and the anchor ``safe-deploy.sh`` rolls back to. A failed fetch
+        still cuts from the last-fetched ``origin/main``; only an unresolvable
+        ``origin/main`` falls back (``None``) to local ``main``.
+        """
+        try:
+            self._vcs.fetch("origin")
+        except VCSError as exc:
+            logger.warning(
+                "Evolution plan %s: fetch of origin failed (%s); cutting from "
+                "the last-fetched origin/main", plan_id, exc,
+            )
+        if self._vcs.rev_parse("origin/main"):
+            return "origin/main"
+        logger.warning(
+            "Evolution plan %s: origin/main does not resolve; cutting the "
+            "evolve branch from local main", plan_id,
+        )
+        return None
+
+    def _log_birth_staleness(self, branch: str, pr_url: str) -> None:
+        """Log how far behind ``origin/main`` a just-opened PR's branch sits.
+
+        Probe only: never merges and never re-runs gates — the merge queue or
+        Tend catch-up updates a clean-behind PR, the Tend conflict route a
+        conflicting one.
+        """
+        try:
+            self._vcs.fetch("origin")
+        except VCSError as exc:
+            logger.warning(
+                "Birth-staleness probe for %s skipped: fetch failed (%s)",
+                branch, exc,
+            )
+            return
+        _, behind = self._vcs.commits_ahead_behind(branch, "origin/main")
+        if behind == 0:
+            return
+        if self._vcs.merge_tree_conflicts("origin/main", branch):
+            logger.warning(
+                "PR %s for %s opens %d commit(s) behind origin/main and "
+                "conflicting; the Tend conflict route will remediate",
+                pr_url, branch, behind,
+            )
+        else:
+            logger.info(
+                "PR %s for %s opens %d commit(s) behind origin/main and merges "
+                "clean; the merge queue or Tend catch-up will update it",
+                pr_url, branch, behind,
+            )
 
     async def implement(
         self,
@@ -2590,8 +2912,8 @@ be precise, test-aware, and thoughtful about side effects.
             # Resolve the base for the new evolution branch. When the plan
             # nominates a kept task branch via source_task_id, base on that
             # branch (after merging origin/main into it so quality gates start
-            # from a clean tree). Demote to fresh-from-orig_branch if the task
-            # branch is missing or the merge conflicts.
+            # from a clean tree). Demote to a fresh branch cut from
+            # origin/main if the task branch is missing or the merge conflicts.
             if self._config.task_branch_reuse_enabled and plan.source_task_id:
                 record = self._memory.get_task_record(plan.source_task_id)
                 task_branch_name = planning_base_branch(record, self._config)
@@ -2637,9 +2959,18 @@ be precise, test-aware, and thoughtful about side effects.
             else:
                 self._vcs.checkout("main")
 
+            # A fresh branch is cut from the just-fetched ``origin/main`` as an
+            # explicit start point, never from local ``main`` (the deploy sha,
+            # which nothing advances while the container runs). A reused task
+            # branch already merged origin/main, so it is cut from HEAD.
+            start_point = (
+                None if base_ref != "main"
+                else self._fresh_evolve_start_point(plan.plan_id)
+            )
+
             # Create branch (delete stale branch from prior failed attempt if needed)
             try:
-                self._vcs.checkout_new_branch(branch)
+                self._vcs.checkout_new_branch(branch, start_point=start_point)
             except VCSError:
                 # Switch away from stale branch before deleting it
                 with contextlib.suppress(VCSError):
@@ -2649,13 +2980,14 @@ be precise, test-aware, and thoughtful about side effects.
                 if base_ref != "main":
                     with contextlib.suppress(VCSError):
                         self._vcs.checkout(base_ref)
-                self._vcs.checkout_new_branch(branch)
+                self._vcs.checkout_new_branch(branch, start_point=start_point)
 
             if fallback_reason:
                 logger.warning(
                     "Evolution plan %s: source_task_id rebase failed (%s); "
                     "using fresh branch from %s",
-                    plan.plan_id, fallback_reason, self._orig_branch,
+                    plan.plan_id, fallback_reason,
+                    start_point or self._orig_branch,
                 )
 
         # Proposal 131 re-admission: a plan re-admitted after Thomas answered its
@@ -2688,10 +3020,12 @@ be precise, test-aware, and thoughtful about side effects.
             #   the just-cut branch carries no commits yet — so ``base_hash`` is
             #   that base and :meth:`_observe_baseline` can bank its gate result
             #   as the attribution baseline while HEAD still matches ``base_hash``
-            #   by construction. A fresh-from-``main`` branch normally finds the
-            #   tend lap's entry already cached; a ``source_task_id`` base is the
-            #   case that actually pays for a run — off the event loop, since
-            #   paying for it means a full gate sweep.
+            #   by construction. Tend banks ``origin/main`` only when local
+            #   ``main`` already equals it, so a fresh-from-``origin/main``
+            #   branch usually misses the cache and pays one full gate sweep per
+            #   new ``origin/main`` sha (later implements on the same sha reuse
+            #   it); a ``source_task_id`` base likewise pays — off the event
+            #   loop, since paying for it means a full gate sweep.
             # * Proposal-131 resume path: HEAD instead stands on the *preserved
             #   branch tip* (the prior attempt's commits, now with origin/main
             #   merged in). The tip is NOT the branch's base, so basing on it
@@ -2768,13 +3102,18 @@ be precise, test-aware, and thoughtful about side effects.
             # Stage and commit. On the source-task path — and the proposal-131
             # resume path — refinement may add nothing, and we accept the
             # existing commits (a kept task branch's, or the prior resume
-            # attempt's) as the change. The no-changes guard only fires on the
-            # fresh-from-main path, where producing zero changes is a real
-            # failure.
+            # attempt's) as the change. On the fresh-from-origin/main path the session
+            # may have committed its own work, leaving a clean tree: accept it
+            # when HEAD advanced on base_hash's lineage. Only zero changes —
+            # no leftover edits and no descendant commit — is a real failure.
             self._vcs.stage_all()
             if self._vcs.has_changes():
                 self._vcs.commit(f"maestro: {plan.title}\n\n{plan.rationale}")
-            elif base_ref == "main" and not resume_active:
+            elif (
+                base_ref == "main"
+                and not resume_active
+                and not self._session_advanced_head(base_hash, branch)
+            ):
                 raise RuntimeError("Query produced no file changes")
 
             return base_hash
@@ -2851,7 +3190,7 @@ be precise, test-aware, and thoughtful about side effects.
             # remnant of a *prior implementation attempt of this same plan*
             # that pushed the branch but never opened a PR (push succeeded,
             # ``create_pr`` did not); the retry recreated the branch fresh from
-            # ``main``, so its history no longer descends from origin's
+            # ``origin/main``, so its history no longer descends from origin's
             # previously-pushed head and every push re-rejects (#2813).
             # Reconcile it once: delete the orphan (reversible disposal, scoped
             # to ``maestro/evolve/*``, analogous to the permitted ``gh pr
@@ -2913,6 +3252,16 @@ be precise, test-aware, and thoughtful about side effects.
             criteria_section = format_acceptance_criteria_block(
                 plan.acceptance_criteria, style="plain",
             )
+            unaffected_section = (
+                "\n\n### Unaffected sites (disclaimed by the plan author)\n"
+                + "\n".join(f"- {format_unaffected_site(u)}" for u in plan.unaffected_sites)
+                if plan.unaffected_sites else ""
+            )
+            forced_section = (
+                "\n\n### Forced call sites (signature change in this PR)\n"
+                + "\n".join(f"- {format_forced_callsite(f)}" for f in plan.forced_callsites)
+                if plan.forced_callsites else ""
+            )
             body = (
                 f"## Evolution Plan: {plan.title}\n\n"
                 f"**Category:** {plan.category}\n"
@@ -2922,6 +3271,8 @@ be precise, test-aware, and thoughtful about side effects.
                 f"### Changes\n" +
                 "\n".join(f"- {c}" for c in plan.proposed_changes) +
                 criteria_section +
+                unaffected_section +
+                forced_section +
                 closes_line +
                 lineage_line
             )
@@ -2937,6 +3288,8 @@ be precise, test-aware, and thoughtful about side effects.
             )
             raise
 
+        self._log_birth_staleness(branch, pr_url)
+
         self._memory.update_plan_status(
             plan.plan_id, "implemented", pr_url=pr_url, rejection_reason=None,
         )
@@ -2945,7 +3298,7 @@ be precise, test-aware, and thoughtful about side effects.
             await self._notifier.notify(
                 f"PR created for: {plan.title}\n{pr_url}"
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, NotifierTransportError):
             logger.warning("Notification failed for PR creation", exc_info=True)
 
         # Switch back to the branch we were on before implementation. Do not
@@ -3073,7 +3426,7 @@ be precise, test-aware, and thoughtful about side effects.
         """Ensure the working tree is on the main branch.
 
         Called at the start of each loop iteration so that normal operations
-        (contemplation, task generation, evolution proposals) never run on a
+        (evolution proposals and implementation) never run on a
         stale evolution branch left over from a crash or suppressed error.
         """
         try:
@@ -3121,52 +3474,6 @@ be precise, test-aware, and thoughtful about side effects.
         )
         return "Closes" if plan.phase_index >= last else "Refs"
 
-    def is_open_gap_issue(self, number: int) -> bool:
-        """Whether issue *number* is an open, trusted, door-shaped gap issue now.
-
-        The door-shaped title (:func:`owner_id_of_title`) tells a gap pin
-        apart from an ``issue_number`` a planner reply chose itself, and
-        :func:`classify_gap_trust` (an operator label or a row the door
-        wrote) keeps a door-titled issue anyone else opened from being
-        pinned; closed, unreadable or untrusted fails closed.
-        """
-        meta = self._issues.meta(number)
-        if (
-            meta is None
-            or meta.state != "open"
-            or owner_id_of_title(meta.title) is None
-        ):
-            return False
-        issue = Issue(
-            number=number, title=meta.title, labels=list(meta.labels),
-            body="", created_at="",
-        )
-        logins = effective_operator_logins(
-            self._config, self.code_host.resolve_owner(),
-        )
-        store = build_gap_store(self._config)
-        try:
-            trust = classify_gap_trust(
-                issue, tracker=self._issues, store=store, operator_logins=logins,
-            )
-        finally:
-            store.close()
-        return trust in ("operator", "rederived")
-
-    def gap_issue_bypasses_gates(self, number: int) -> bool:
-        """Whether open gap issue *number* is the red ``maestro:gate`` gap.
-
-        Mirrors :attr:`EvolutionFuel.bypasses_gates` from the issue's
-        door-shaped title, so a re-sliced red-gate plan keeps its
-        saturation exemption; closed or unreadable fails closed.
-        """
-        meta = self._issues.meta(number)
-        return (
-            meta is not None
-            and meta.state == "open"
-            and owner_id_of_title(meta.title) == GATE_OWNER_ID
-        )
-
     def close_linked_issue(self, plan: EvolutionPlan) -> None:
         """Close the GitHub issue linked to this plan, if any."""
         if plan.issue_number is not None:
@@ -3177,29 +3484,20 @@ be precise, test-aware, and thoughtful about side effects.
         plan: EvolutionPlan,
         reason: str,
         session: Session | None = None,
-        self_model_session: Session | None = None,
     ) -> None:
-        """Record rejection as a journal event and update self-model.
+        """Record a rejection: one classifier call, a realization event and a
+        :class:`RejectionRecord`. No self-model write follows (proposal 169
+        Step 8).
 
         Idempotent: if a realization event for this exact ``plan.plan_id``
-        already exists in the journal events, the call short-circuits.  Without
-        this guard, a transient failure in :meth:`Consciousness.update_self_model`
-        leaves the realization journalled but the ``rejection_learned``
-        flag unset, and the next loop iteration writes a duplicate
-        realization for the same rejection.
+        already exists in the journal events, the call short-circuits, so a
+        retry after the record persisted never writes a duplicate record.
 
         When *session* is provided, the rejection-classifier SDK call is
         dispatched on the session so the identity prompt is cached and a
         single-cycle batch of rejections shares one transcript. The
         ``query()`` fallback is retained for tests and the
         ``enable_session_reuse=False`` configuration path.
-
-        *self_model_session* is deliberately **separate** from *session*:
-        the classifier session is opened at ``effort="low"`` while the
-        self-model update's own one-shot arm requests ``effort="high"``, so
-        reusing the classifier's session here would silently demote the
-        update. When it is ``None`` the updater takes its documented bare
-        ``query()`` arm, unchanged.
 
         The ``rejection_category`` is classified **once**, on this first
         (non-short-circuited) call. If the classifier raises a *transient*
@@ -3293,10 +3591,9 @@ be precise, test-aware, and thoughtful about side effects.
         # idempotency guard for this whole method, so writing it earlier
         # would make a re-raised non-transient classifier error permanent:
         # the retry would short-circuit on the guard and the rejection would
-        # end with no record and no self-model update at all — strictly more
-        # loss than the "other" record the narrowed handler exists to
-        # prevent (#3795).  It still precedes ``update_self_model``, whose
-        # transient failure the guard was introduced to absorb.
+        # end with no record at all — strictly more loss than the "other"
+        # record the narrowed handler exists to prevent (#3795). The guard
+        # now protects the record from being written twice.
         self._journal.record_event(
             content=(
                 f"Evolution plan rejected: {plan.title}\n"
@@ -3317,26 +3614,6 @@ be precise, test-aware, and thoughtful about side effects.
             rejection_category=rejection_category,
             timestamp=datetime.now(UTC).isoformat(),
         ))
-
-        # Update self-model with this limitation
-        reflection = (
-            f"My evolution proposal '{plan.title}' was rejected: {reason}. "
-            f"This tells me something about my limitations or misjudgments."
-        )
-        # ``self_model_session`` — not ``session``. The two carry different
-        # effort policies (high for the self-model update, low for the
-        # classifier), so collapsing them into one argument would silently
-        # demote this call; passing ``None`` keeps the documented bare arm.
-        await self._consciousness.update_self_model(
-            reflection,
-            session=self_model_session,
-            restatement_concept_key_enabled=(
-                self._config.loop_restatement_concept_key_enabled
-            ),
-            self_model_external_anchor_enabled=(
-                self._config.self_model_external_anchor_enabled
-            ),
-        )
 
     # ------------------------------------------------------------------
     # PR helpers

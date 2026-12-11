@@ -10,6 +10,8 @@
 
 ## Description
 
+> **Partly retired by [169](169-retirements-w-r.md).** The Step 4 FLAG-HORIZON contemplation line was retired with the contemplation by r2 #4739.
+
 > Status updated to shipped on 2026-08-26 by /plan-proposal — see [README.md](../README.md#shipped) for the landing record.
 
 Maestro is a **fleet of one**: a single autonomous loop, with no in-production sub-population to canary against and lower environments (dev/CI/local) that cannot exercise the live loop's runtime paths at all. For such a system, environment divergence — turning a feature on in `production` but off in base — buys almost no safety (the behaviour still runs only in the one place it ever could) while it *costs* configuration drift between production and everywhere else. Rollout safety has to come from three other layers instead: the test suite (correctness, proven before merge), the flag as a runtime kill switch (instant, code-free revert), and live observability with tripwires (does the tested behaviour achieve its purpose under real conditions). The proposal-099 rollout took the environment-divergence shortcut, then graduated straight to base default-on; this proposal makes the *disciplined* path the default one and closes the hygiene gaps that shortcut exposed.

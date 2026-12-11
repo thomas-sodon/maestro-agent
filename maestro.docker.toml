@@ -1,0 +1,13 @@
+# Docker overlay — the neutral default `docker compose` loads when MAESTRO_ENV
+# is unset (see docker-compose.yml). It carries no repository, reviewer or
+# operator login, so a fresh checkout never points the loop at someone else's
+# repository or trusts someone else's gap labels: set `[github] repo`,
+# `reviewer` and `[evolution_fuel] operator_github_logins` in your own overlay
+# (for example a gitignored maestro.local.toml selected with MAESTRO_ENV=local)
+# before running the loop against a real repository.
+
+[dashboard]
+# Bind every interface inside the container: Docker's port forwarding reaches
+# the dashboard on the container's own network interface, not its loopback.
+# docker-compose.yml publishes the port on the host's 127.0.0.1 only.
+host = "0.0.0.0"

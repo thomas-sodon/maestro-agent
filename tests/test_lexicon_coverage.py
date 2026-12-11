@@ -21,12 +21,8 @@ so they touch no filesystem.
 
 from __future__ import annotations
 
-import ast
 import difflib
-import re
 from pathlib import Path
-
-import pytest
 
 from maestro.lexicon import (
     LexiconEntry,
@@ -43,10 +39,6 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CLAUDE_MD = _REPO_ROOT / "CLAUDE.md"
 _LEXICON = _REPO_ROOT / "docs" / "lexicon.md"
 _SELF_EVOLUTION = _REPO_ROOT / "docs" / "self-evolution.md"
-_MAESTRO_PKG = _REPO_ROOT / "maestro"
-
-#: Prompt-assembly roots the measured-data sensors must be reachable from.
-_PROMPT_ROOTS = ("contemplate", "format_known_state_summary", "generate_task")
 
 
 def test_claude_md_uses_only_canonical_spellings() -> None:
@@ -230,24 +222,6 @@ def test_self_evolution_tag_map_defines_all_tags() -> None:
     )
 
 
-def test_base_advance_races_row_is_defined() -> None:
-    """The proposal 099 base-advance-races sensor carries a lexicon row.
-
-    A focused guard beside the coverage and render golden tests: it pins the
-    ``base-advance-races`` entry's anchor, tag variant, and behavioral-sensor
-    provenance so the sensor tag can never surface to the LLM without its
-    definitional row, and so :func:`~maestro.lexicon.render_sensor_tag_map`
-    places it as a sensor-tag row rather than dropping it.
-    """
-    entries = load_lexicon(_LEXICON)
-    by_term = {entry.term: entry for entry in entries}
-    assert "base-advance-races" in by_term
-    row = by_term["base-advance-races"]
-    assert row.anchor == "`measure_base_advance_races`"
-    assert row.variants == ("BASE-ADVANCE-RACES",)
-    assert row.minted == "behavioral-sensor tag map"
-
-
 def test_tag_coverage_detector_flags_uncovered_tag() -> None:
     """Negative control: a tag map tag with no lexicon entry is flagged.
 
@@ -327,111 +301,3 @@ def test_self_evolution_tag_map_matches_lexicon_render() -> None:
     )
 
 
-def _name_call_graph(sources: list[str]) -> dict[str, set[str]]:
-    """Map each function name to every bare name / attribute its body references.
-
-    Name-based and deliberately loose (a reference counts, not only a call), so
-    a sensor handed around as a callback still reads as reached. Same-named
-    functions in different modules merge into one node — an over-approximation
-    that can only make the guard more permissive, never flag a live sensor.
-    """
-    graph: dict[str, set[str]] = {}
-    for source in sources:
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                refs = graph.setdefault(node.name, set())
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Name):
-                        refs.add(sub.id)
-                    elif isinstance(sub, ast.Attribute):
-                        refs.add(sub.attr)
-    return graph
-
-
-def _reachable(graph: dict[str, set[str]], roots: tuple[str, ...]) -> set[str]:
-    """Every name transitively referenced from *roots* through *graph*."""
-    seen: set[str] = set()
-    stack = list(roots)
-    while stack:
-        name = stack.pop()
-        if name not in seen:
-            seen.add(name)
-            stack.extend(graph.get(name, ()))
-    return seen
-
-
-def _orphaned_sensor_terms(
-    entries: tuple[LexiconEntry, ...], reached: set[str],
-) -> list[str]:
-    """Tag-map terms none of whose anchored sensor symbols is *reached*.
-
-    Selects the same rows :func:`render_sensor_tag_map` renders (the
-    ``behavioral-sensor tag map`` provenance) and reads the anchor's backtick
-    spans — the row's Sensor cell; a dotted ``module.symbol`` span keys on its
-    last component. A row is live when *any* anchored symbol is reached — an
-    anchor may also list a helper that only an actuator calls.
-    """
-    orphaned: list[str] = []
-    for entry in entries:
-        if entry.minted != "behavioral-sensor tag map":
-            continue
-        symbols = [span.rsplit(".", 1)[-1] for span in re.findall(r"`([^`]+)`", entry.anchor)]
-        if symbols and not any(symbol in reached for symbol in symbols):
-            orphaned.append(entry.term)
-    return orphaned
-
-
-@pytest.mark.timeout(15)
-def test_tag_map_sensors_reachable_from_prompt_assembly() -> None:
-    """Every tag-map sensor must be reachable from prompt assembly (#4316).
-
-    The tag map presents each row as a live sensor feeding ``contemplate()``'s
-    measured-data block, so a sensor with only a CLI surface reads as "no
-    signal" to the loop. ``maestro/cli.py`` is excluded from the call graph on
-    purpose: a CLI-only caller must not count as reachable. The vacuous-pass
-    guard mirrors the sibling golden tests.
-    """
-    entries = load_lexicon(_LEXICON)
-    assert render_sensor_tag_map(entries).count("\n") > 3
-    sources = [
-        path.read_text(encoding="utf-8")
-        for path in sorted(_MAESTRO_PKG.rglob("*.py"))
-        if path != _MAESTRO_PKG / "cli.py"
-    ]
-    reached = _reachable(_name_call_graph(sources), _PROMPT_ROOTS)
-    orphaned = _orphaned_sensor_terms(entries, reached)
-    assert orphaned == [], (
-        "Tag-map sensors unreachable from prompt assembly "
-        f"({', '.join(_PROMPT_ROOTS)}), excluding maestro/cli.py: "
-        + ", ".join(orphaned)
-        + ". Wire each into contemplate()'s measured-data block, or drop its "
-        "tag-map row."
-    )
-
-
-def test_reachability_guard_flags_cli_only_sensor() -> None:
-    """Negative control: a formatter with only a CLI caller is flagged.
-
-    Hands in-memory sources to the pure graph helpers, so a regression (an
-    empty graph, a walk that reaches everything) cannot make the real-tree
-    assertion above pass vacuously. Touches no filesystem.
-    """
-    prompt_module = (
-        "def contemplate():\n"
-        "    return format_live()\n"
-        "def format_live():\n"
-        "    return measure_live()\n"
-    )
-    entries = tuple(
-        LexiconEntry(
-            term=term,
-            definition="",
-            names="",
-            anchor=f"`{symbol}`",
-            variants=(term.upper(),),
-            minted="behavioral-sensor tag map",
-        )
-        for term, symbol in (("live", "measure_live"), ("cli-only", "measure_cli_only"))
-    )
-    reached = _reachable(_name_call_graph([prompt_module]), _PROMPT_ROOTS)
-    assert _orphaned_sensor_terms(entries, reached) == ["cli-only"]

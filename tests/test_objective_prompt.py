@@ -6,8 +6,8 @@ retired purpose / journey / self-evolution wording.
 
 How the "every CALL_POLICIES prompt builder" clause is satisfied: the
 static scan (``test_no_retired_phrase_in_maestro_string_literals``) walks
-every string literal under ``maestro/``, so no builder -- introspect,
-generate_task, execute_step, respond_to_messages or any
+every string literal under ``maestro/``, so no builder -- execute_step,
+respond_to_messages or any
 other caller -- can carry a retired phrase as source text.  Rendered scans
 under the mocked seam additionally cover the evolution lineage
 (``test_single_use_evolution_calls.CASES``) and ``update_self_model``,
@@ -20,22 +20,18 @@ import ast
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from maestro.agent import MaestroAgent
 from maestro.call_policy import evolution_slot_system
 from maestro.config import Config
-from maestro.consciousness import Consciousness
-from maestro.journal import Journal
 from maestro.prompts.defaults import (
     _OBJECTIVE_DISCIPLINE,
     OBJECTIVE_PROMPT,
     resolve_framing_prompt,
     select_objective_prompt,
 )
-from tests.conftest import MockQueryResult
 from tests.test_single_use_evolution_calls import (  # noqa: F401  (fixture import)
     CASES,
     FAKE_DIR,
@@ -57,16 +53,6 @@ RETIRED_PHRASES = (
     '"awareness" |',
     '| "purpose"',
 )
-
-# Exact-site allowlist: (module path relative to maestro/, stripped line text).
-# artifact_review's negative instruction tells the reviewer NOT to say it.
-_ALLOWED_SITES = frozenset({
-    (
-        "prompts/artifact_review.py",
-        '- Do NOT reference "Maestro", "the agent", "self-evolving",',
-    ),
-})
-
 
 # --- (a) objective content ---------------------------------------------------
 
@@ -93,6 +79,15 @@ def test_objective_names_its_role_without_revenue_wording() -> None:
     for phrase in _REVENUE_WORDING:
         assert phrase not in lowered, phrase
     assert OBJECTIVE_PROMPT.endswith(_OBJECTIVE_DISCIPLINE)
+
+
+def test_objective_prefers_diagnosis_and_keeps_safety_surfaces() -> None:
+    """The diagnosis-first rule sits before the safety sentence, which survives."""
+    diagnosis = OBJECTIVE_PROMPT.index("Prefer diagnosis over action")
+    safety = OBJECTIVE_PROMPT.index("The safety surfaces")
+    assert diagnosis < safety
+    assert "a correctly-filed issue or a\ndisproven assumption" in OBJECTIVE_PROMPT
+    assert "the action gate, the human approval path" in OBJECTIVE_PROMPT
 
 
 # --- (b) every framing seam returns the objective ---------------------------
@@ -123,7 +118,6 @@ def scan_source(source: str, rel: str) -> list[str]:
     """Return ``rel:line: phrase`` hits for retired phrases in string literals."""
     tree = ast.parse(source)
     skip = _docstring_ids(tree)
-    lines = source.splitlines()
     hits: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
@@ -138,9 +132,6 @@ def scan_source(source: str, rel: str) -> list[str]:
                 if phrase not in text.lower():
                     continue
                 lineno = node.lineno + offset
-                line = lines[lineno - 1].strip() if lineno <= len(lines) else text.strip()
-                if (rel, line) in _ALLOWED_SITES or (rel, text.strip()) in _ALLOWED_SITES:
-                    continue
                 hits.append(f"{rel}:{lineno}: {phrase}")
     return hits
 
@@ -168,11 +159,6 @@ def test_phrase_scan_fires_inside_fstring_and_skips_docstring() -> None:
     assert scan_source(seeded, "rival.py") == ["rival.py:4: self-evolving"]
 
 
-def test_allowlisted_site_is_exempt() -> None:
-    rel, line = next(iter(_ALLOWED_SITES))
-    assert scan_source(f'X = """\n{line}\n"""\n', rel) == []
-
-
 # --- (d) rendered priced prompts --------------------------------------------
 
 
@@ -188,25 +174,12 @@ async def test_rendered_evolution_lineage_prompts_are_clean(
     mem_fs: dict[str, str], mocks: Callable[[_Case], _Mocks], case: _Case,  # noqa: F811
 ) -> None:
     m = mocks(case)
-    await case.invoke(True, None)
+    await case.invoke(None)
     system = m.create.call_args.kwargs["system"]
     prompt = m.seam_turn.call_args.args[1]
     assert system.startswith(OBJECTIVE_PROMPT)
     _assert_clean(system)
     _assert_clean(prompt)
-
-
-@pytest.mark.asyncio
-async def test_rendered_update_self_model_contract_is_clean(mem_fs: dict[str, str]) -> None:
-    c = Consciousness(FAKE_DIR)
-    c.load_self_model()
-    query = AsyncMock(return_value=MockQueryResult(response="{}"))
-    with patch("maestro.consciousness.query", query):
-        await c.update_self_model("reflection", Journal(FAKE_DIR))
-    prompt = query.call_args.kwargs["prompt"]
-    assert "(capability / infrastructure)" in prompt
-    _assert_clean(prompt)
-    _assert_clean(query.call_args.kwargs.get("system") or "")
 
 
 # --- (e) the identity-context seam --------------------------------------------
@@ -221,7 +194,6 @@ def _agent(**overrides: Any) -> MaestroAgent:
         memory_dir=AGENT_DIR,
         workspace=AGENT_DIR,
         enable_session_reuse=False,
-        publication_enabled=False,
         **overrides,
     )
     return _build_agent(config)
@@ -255,5 +227,6 @@ def test_no_evolution_slot_system_call_passes_keywords() -> None:
                 continue
             sites += 1
             assert node.keywords == [], f"{path}:{node.lineno}"
-    # reflect's site went with reflect (proposal 155 step 4).
-    assert sites == 5
+    # curate_pending_plans' grounded and plain calls; the planner uses
+    # planner_system (proposal 162 step 2).
+    assert sites == 2

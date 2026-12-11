@@ -12,12 +12,12 @@ from maestro.evolution_fuel import (
     FUEL_PAGE_SIZE,
     GAP_CONTEXT_CAPS,
     GAP_LABELS,
+    NEEDS_DECISION_LABEL,
     EvolutionFuel,
     GapContextInputs,
     _cap_list,
     _cap_text,
     admit_gap_issues,
-    fuel_class_of,
     parse_owner_id,
     render_gap_block,
     select_evolution_fuel,
@@ -150,6 +150,23 @@ def test_full_page_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     assert "full page" in caplog.text
 
 
+def test_full_page_withholds_the_open_gap_set() -> None:
+    page = [_issue(n, f"x{n}", ["bug"]) for n in range(FUEL_PAGE_SIZE)]
+    selection, _ = _select(page)
+    assert selection.parked_gaps is None
+
+
+def test_complete_read_reports_only_parked_gaps() -> None:
+    parked = _issue(5, "parked", ["gap:maestro", NEEDS_DECISION_LABEL])
+    selection, _ = _select([_budget(), parked])
+    assert selection.parked_gaps == frozenset({5})
+
+
+def test_needs_decision_removed_on_github_is_not_parked() -> None:
+    selection, _ = _select([_budget()])
+    assert selection.parked_gaps == frozenset()
+
+
 def test_unreadable_issue_list_is_no_fuel() -> None:
     selection, _ = _select(None)
     assert selection.selected is None
@@ -165,16 +182,6 @@ def test_unverified_gap_is_not_fuel() -> None:
     selection, _ = _select([_budget()], actor="maestro-bot")
     assert selection.selected is None
 
-
-
-def test_operator_capability_gap_beats_source_budget() -> None:
-    """A5: with no stream ledger, an operator gap:capability issue wins."""
-    capability = _issue(4, "need an income provider", ["gap:capability"], "2026-10-10")
-    selection, _ = _select([_budget(), capability])
-    assert selection.selected is not None
-    assert selection.selected.issue.number == 4
-    assert selection.selected.owner is None
-    assert selection.selected.trust == "operator"
 
 
 def test_gate_is_class_one_and_carries_excerpt() -> None:
@@ -193,17 +200,6 @@ def test_oldest_first_within_a_class() -> None:
     assert selection.selected.issue.number == 5
 
 
-def test_pending_gap_plan_keeps_only_class_one() -> None:
-    """A8: while a gap-citing plan is pending_review, only a red gate is fuel."""
-    plans = [_plan("p", "pending_review", 3)]
-    selection, _ = _select([_budget(), _capability()], plans)
-    assert selection.selected is None
-    assert (2, "pending-review") in selection.skipped
-    gate_selection, _ = _select([_budget(), _capability(), _gate()], plans)
-    assert gate_selection.selected is not None
-    assert gate_selection.selected.issue.number == 1
-
-
 def test_live_plan_skips_its_gap() -> None:
     selection, _ = _select([_budget()], [_plan("p", "approved", 2)])
     assert selection.selected is None
@@ -218,6 +214,7 @@ def test_capped_gap_trips_to_needs_decision() -> None:
     assert selection.selected is None
     assert selection.skipped == ((2, "tripped"),)
     assert [t.issue_number for t in selection.tripped] == [2]
+    assert selection.parked_gaps == frozenset({2})
     tracker.add_label.assert_called_once_with(2, "needs-decision")
     assert journal.record_event.call_args.args[0].startswith("gap-tripwire #2:")
 
@@ -255,22 +252,6 @@ def test_cooldown_deferral_skips_until_the_rejection_ages() -> None:
     rejected.reviewed_at = "2026-10-01T00:00:00+00:00"
     aged, _ = _select([_budget()], [rejected, deferred])
     assert aged.selected is not None
-
-
-@pytest.mark.parametrize(
-    ("title", "labels", "expected"),
-    [
-        ("maestro:toolchain:node — a stream toolchain is missing", ["gap:maestro"], 2),
-        ("maestro:source_budget:maestro/agent.py — a source file is at its "
-         "split-due size", ["gap:maestro"], 3),
-    ],
-)
-def test_fuel_classes(title: str, labels: list[str], expected: int) -> None:
-    from maestro.evolution_fuel import _gap_label_of, owner_id_of_title
-
-    issue = _issue(1, title, labels)
-    owner = parse_owner_id(owner_id_of_title(title))
-    assert fuel_class_of(owner, _gap_label_of(issue, owner)) == expected
 
 
 def test_label_falls_back_to_gap_maestro() -> None:
@@ -387,6 +368,102 @@ def test_every_input_is_capped() -> None:
     rederived = _budget()
     rederived.body = "e" * (caps["evidence"].chars + 1)
     assert "[truncated: 1 chars]" in render_gap_block(_fuel(rederived, "rederived"), inputs)
+
+
+def _real_store() -> object:
+    import sqlite3
+
+    from maestro.gap_store import build_gap_store
+
+    config = MagicMock()
+    config.memory_dir = __import__("pathlib").Path("/fake/mem")
+    return build_gap_store(config, connection=sqlite3.connect(":memory:"))
+
+
+def test_current_episode_build_notes_scopes_to_episode_and_caps() -> None:
+    """Only notes at/after the latest reopen are returned, char+count capped."""
+    from maestro.evolution_fuel import current_episode_build_notes
+    from maestro.gap_store import utc_stamp
+
+    store = _real_store()
+    conn = store.connection  # type: ignore[attr-defined]
+    # A reopen row at 2026-10-05 defines the current episode start.
+    conn.execute(
+        "INSERT INTO gap_opens (owner_id, label, opener, issue_number, "
+        "decision_ref, untrusted_input, opened_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("maestro:x", "gap:maestro", "detector", 7, "reopen:1", 0,
+         utc_stamp(datetime(2026, 10, 5, tzinfo=UTC))),
+    )
+
+    def _note(when: datetime, note: str, reply: str) -> None:
+        conn.execute(
+            "INSERT INTO gap_build_notes (issue_number, reply_id, note, "
+            "untrusted_input, created_at) VALUES (?, ?, ?, ?, ?)",
+            (7, reply, note, 1, utc_stamp(when)),
+        )
+
+    _note(datetime(2026, 10, 1, tzinfo=UTC), "past-episode", "m0")
+    _note(datetime(2026, 10, 6, tzinfo=UTC), "current-one", "m1")
+    _note(datetime(2026, 10, 7, tzinfo=UTC), "current-two", "m2")
+    # An unparseable stored stamp is kept (fail toward showing the guidance).
+    conn.execute(
+        "INSERT INTO gap_build_notes (issue_number, reply_id, note, "
+        "untrusted_input, created_at) VALUES (?, ?, ?, ?, ?)",
+        (7, "mbad", "bad-stamp-kept", 1, "not-a-date"),
+    )
+    notes = current_episode_build_notes(store, 7)  # type: ignore[arg-type]
+    assert notes == ["current-one", "current-two", "bad-stamp-kept"]
+    # Overflow past the count cap drops oldest, marking the rest; a char-over
+    # note is truncated.
+    cap = GAP_CONTEXT_CAPS["build_notes"]
+    for i in range(cap.items + 1):
+        _note(datetime(2026, 10, 8, i, tzinfo=UTC), "x" * (cap.chars + 1), f"f{i}")
+    capped = current_episode_build_notes(store, 7)  # type: ignore[arg-type]
+    assert len(capped) == cap.items + 1
+    assert capped[-1].startswith("[+")
+    assert any("[truncated: 1 chars]" in n for n in capped)
+    store.close()  # type: ignore[attr-defined]
+
+
+def test_current_episode_build_notes_no_reopen_keeps_all() -> None:
+    """With no reopen row every stored note is current-episode."""
+    from maestro.evolution_fuel import current_episode_build_notes
+    from maestro.gap_store import utc_stamp
+
+    store = _real_store()
+    store.connection.execute(  # type: ignore[attr-defined]
+        "INSERT INTO gap_build_notes (issue_number, reply_id, note, "
+        "untrusted_input, created_at) VALUES (?, ?, ?, ?, ?)",
+        (7, "m1", "first-episode", 1, utc_stamp(datetime(2026, 10, 1, tzinfo=UTC))),
+    )
+    assert current_episode_build_notes(store, 7) == ["first-episode"]  # type: ignore[arg-type]
+    store.close()  # type: ignore[attr-defined]
+
+
+def test_render_gap_block_build_guidance() -> None:
+    """Build notes render as operator guidance, fenced as untrusted text."""
+    block = render_gap_block(
+        _fuel(_budget()),
+        GapContextInputs(build_notes=["scope it to the cli"]),
+    )
+    assert "Thomas's build guidance on this gap" in block
+    assert "scope it to the cli" in block
+    assert f"{FENCE_OPEN} source=gap_issue ref=issue:2>>>" in block
+    assert UNTRUSTED_DATA_RULE in block
+    # Capped at the build-notes char cap.
+    long = render_gap_block(
+        _fuel(_budget()),
+        GapContextInputs(
+            build_notes=["x" * (GAP_CONTEXT_CAPS["build_notes"].chars + 1)],
+        ),
+    )
+    assert "[truncated: 1 chars]" in long
+
+
+def test_render_gap_block_no_build_guidance_section_when_empty() -> None:
+    """A build reply with no note leaves no operator-guidance section (criterion 5)."""
+    block = render_gap_block(_fuel(_budget()), GapContextInputs(build_notes=[]))
+    assert "build guidance" not in block
 
 
 def _reopened_store(stamp: str | None) -> MagicMock:

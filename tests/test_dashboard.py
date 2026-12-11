@@ -181,34 +181,32 @@ async def test_client_page_sizes_clamped_under_lowered_caps(mem_fs: dict[str, st
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         limits = (await client.get("/api/status")).json()["limits"]
         logs_n = min(200, limits["log_buffer_size"])
-        reviews_n = min(50, limits["max_page_size"])
+        messages_n = min(50, limits["max_page_size"])
         logs = await client.get(f"/api/logs?n={logs_n}")
-        reviews = await client.get(f"/api/artifact-reviews?n={reviews_n}")
+        messages = await client.get(f"/api/messages?n={messages_n}")
         old_logs = await client.get("/api/logs?n=200")
-        old_reviews = await client.get("/api/artifact-reviews?n=50")
+        old_messages = await client.get("/api/messages?n=50")
     assert logs.status_code == 200
-    assert reviews.status_code == 200
+    assert messages.status_code == 200
     assert old_logs.status_code == 422
-    assert old_reviews.status_code == 422
+    assert old_messages.status_code == 422
 
 
 @pytest.mark.asyncio
 async def test_bare_page_sized_fetch_ok_below_default(mem_fs: dict[str, str]) -> None:
     """The bootstrap path omits ``n``; a ceiling below the route default must
     not 422 it — route defaults are clamped to the ceiling."""
-    from maestro.memory import ArtifactReview
+    from maestro.messaging import Message, MessageStore
 
     app, agent = _make_app(mem_fs, max_page_size=5)
+    agent.message_store = MessageStore(FAKE_DIR)
     for i in range(8):
-        agent.memory.write_artifact_review(ArtifactReview(
-            review_id=f"r{i}", task_id=f"t{i}", verdict="publish",
-            title=f"t{i}", reasoning="r",
-            bundle_file_names=["README.md"],
-            proposed_name=f"n{i}", proposed_description="d",
-            timestamp=f"2026-04-0{i + 1}T00:00:00+00:00",
+        agent.message_store.save_message(Message(
+            message_id=f"m{i}", timestamp=f"2026-04-0{i + 1}T00:00:00+00:00",
+            sender="thomas", content=f"msg {i}", message_type="info",
         ))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        r = await client.get("/api/artifact-reviews")
+        r = await client.get("/api/messages")
     assert r.status_code == 200
     assert len(r.json()) == 5
 
@@ -1546,6 +1544,5 @@ async def test_cost_rates_and_budget_carry_no_income(mem_fs: dict[str, str]) -> 
         budget = (await client.get("/api/budget?window_hours=24")).json()
     assert "income_usd_per_hour" not in rates
     assert "net_usd" not in budget
-
 
 

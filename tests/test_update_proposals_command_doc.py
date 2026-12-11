@@ -47,13 +47,6 @@ def _switch_section(doc: str) -> str:
     return doc[start:end]
 
 
-def _on_main_bullet(section: str) -> str:
-    """Slice the on-`main` sub-bullet, from the `main` arrow up to `HEAD`."""
-    start = section.index("- `main`")
-    end = section.index("- `HEAD`", start)
-    return section[start:end]
-
-
 def _safety_section(doc: str) -> str:
     """Slice the trailing `## Safety` section to the end of the document."""
     return doc[doc.index("## Safety") :]
@@ -68,31 +61,15 @@ def test_switch_to_main_section_present_and_refreshes() -> None:
         "stale or already-merged branch."
     )
     section = _switch_section(doc)
-    on_main = _on_main_bullet(section)
 
-    assert "git fetch origin main" in on_main, (
-        "The on-`main` bullet must run the best-effort `git fetch origin main` "
-        f"so verification reads the latest `main`. Bullet:\n{on_main}"
+    assert "scripts/sync-main.sh" in section, (
+        "The switch section must delegate to `scripts/sync-main.sh`, which owns "
+        f"the fetch, the fully-merged test and the fast-forward. Section:\n{section}"
     )
-    assert "git merge --ff-only origin/main" in on_main, (
-        "The on-`main` bullet must fast-forward local `main` to `origin/main` "
-        f"with `git merge --ff-only origin/main`, not skip the refresh. "
-        f"Bullet:\n{on_main}"
-    )
-    assert "git merge-base --is-ancestor" in section, (
-        "The section must gate the switch on the fully-merged "
-        "`git merge-base --is-ancestor HEAD origin/main` test, so it fires only "
-        f"when the branch adds nothing to `main`. Section:\n{section}"
-    )
-    assert "dirty" in on_main.lower(), (
-        "The on-`main` bullet must skip the refresh on a dirty tree, leaving "
-        f"uncommitted changes untouched. Bullet:\n{on_main}"
-    )
-    assert "warn" in on_main.lower() and "proceed on the current" in on_main.lower(), (
-        "The on-`main` bullet must warn and proceed on the current `main` when "
-        "the fetch is unavailable or the fast-forward fails, like every other "
-        f"fallback in the section. Bullet:\n{on_main}"
-    )
+    assert "git merge --ff-only origin/main" in section
+    assert "git merge-base --is-ancestor" in section
+    assert "dirty" in section.lower()
+    assert "proceed on the current branch" in section
 
 
 def test_safety_admits_switch_and_refresh() -> None:
@@ -213,3 +190,15 @@ def test_restated_criterion_detector_catches_seeded_paraphrase() -> None:
         "`burn-in:graduated` by reading the **Status Key**.",
         "ok.md",
     )
+
+
+def test_family_scope_and_superseded_skip() -> None:
+    """`--family=<NNN>` scopes to an umbrella plus its children; superseded docs skip status."""
+    doc = _UPDATE_PROPOSALS_DOC.read_text(encoding="utf-8")
+
+    assert "`--family=<NNN>`" in doc
+    assert "children table" in doc
+    assert "skip status derivation entirely" in doc
+    assert "> Superseded by NNN" in doc
+    assert "`NNN.M`" in doc
+    assert "only when step `M` of proposal `NNN` is marked `[x]`" in doc

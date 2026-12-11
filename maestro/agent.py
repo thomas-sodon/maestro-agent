@@ -16,33 +16,27 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from maestro import (
     audit_checks,
-    conscious_workspace,
     deed_ledger,
     diagnostics,
     gate_environment,
     secret_scan,
-    workspace_candidates,
 )
 from maestro.audit_checks import (
     GateActivationBackend,
     ImpactReviewSurfacedBackend,
     is_branch_merged_into_main,
-    measure_plan_theme_saturation,
     select_curation_target,
 )
 from maestro.audit_checks_calibration import (
     PredictionBackend,
-    PremiseBackend,
-    build_calibration_evidence,
     predict_task_outcome,
 )
 from maestro.audit_checks_phantom import (
     OrphanedCureBackend,
-    UnconfirmedOwnLandingBackend,
     _git_pr_merged_default,
 )
 from maestro.audit_checks_settlement import (
@@ -56,10 +50,6 @@ from maestro.ci_diagnosis import (
 from maestro.config import Config
 from maestro.consciousness import (
     Consciousness,
-    PendingPRRequest,
-    SelfModel,
-    _normalize_question,
-    match_open_question,
 )
 from maestro.contributions import ContributionTracker
 from maestro.cost_tracking import (
@@ -67,32 +57,23 @@ from maestro.cost_tracking import (
     CostSampleBackend,
     build_cost_rates,
 )
-from maestro.directive_ledger import (
-    DroppedDirectiveBackend,
-)
 from maestro.escalation_bridge import (
     EscalationLedgerBackend,
+    active_standdown_prs,
 )
-from maestro.evolution_tend import _fetch_eligible_overflow_findings
+from maestro.evolution_tend import (
+    _fetch_eligible_overflow_findings,
+    scan_eligible_threads,
+)
 from maestro.executor import Executor
 from maestro.fileutil import atomic_write, file_lock
 from maestro.gate_observation import Attribution
-from maestro.generation_gate import (
-    GenerationVerdict,
-    may_mint_plan,
-)
 from maestro.journal import Journal
 from maestro.lever_capture import (
     LeverAttemptsBackend,
 )
-from maestro.lexicon import (
-    extract_sensor_tags,
-    load_lexicon,
-    render_sensor_tag_map,
-)
 from maestro.loop import (
     assembly,
-    contemplation,
     implementation,
     iteration,
     self_audit,
@@ -118,9 +99,6 @@ from maestro.loop.lifecycle import (
     resolve_preflight_standdown,
     teardown_task_run,
 )
-from maestro.loop.lifecycle import (
-    _format_status_message as _format_status_message,
-)
 from maestro.loop.owed_act_binding import (
     gather_task_focus,
     owed_act_binding,
@@ -135,11 +113,11 @@ from maestro.loop.pr_remediation import (
     _BUG_COMMENTS_PROBLEM_MARKER as _BUG_COMMENTS_PROBLEM_MARKER,
 )
 from maestro.loop.pr_remediation import (
-    _PR_REFERENCE_PATTERN,
     _REMEDIATION_DEDUP_PREFIX,
     PrRemediationController,
     _OwnedPushResult,
     _same_base_partial_streak,
+    pr_reference_candidates,
 )
 from maestro.loop.pr_remediation import (
     _format_bug_comments_problem as _format_bug_comments_problem,
@@ -168,13 +146,6 @@ from maestro.loop.task_delivery import (
     observe_task_completion_state,
     resolve_addressed_review_threads,
 )
-from maestro.loop.task_generation import (
-    TaskGenerator,
-    _extract_file_paths,
-)
-from maestro.loop.task_generation import (
-    _format_prior_task_context as _format_prior_task_context,
-)
 from maestro.loop.task_outcome import (
     apply_session_landing_actuator,
     capture_lap_start_head_watermark,
@@ -182,7 +153,6 @@ from maestro.loop.task_outcome import (
     classify_task_outcome,
 )
 from maestro.loop.task_record import (
-    apply_merge_clean_promotion_directive,
     assemble_task_record,
     compose_task_summary,
     distill_task_findings,
@@ -194,12 +164,18 @@ from maestro.loop.task_setup import (
     resolve_resume_checkpoint,
     resolve_task_plan,
 )
+from maestro.loop_state import (
+    MAX_QUEUE_ITEMS,
+    LoopState,
+    LoopStateStore,
+    PendingPRRequest,
+    UserRequestSource,
+    truncate_user_request,
+)
 from maestro.memory import (
     _OBSOLETE_REASON_MAX_CHARS,
     EvolutionPlan,
     Memory,
-    PlanStep,
-    QuestionResolution,
     TaskRecord,
     VersionArchiveBackend,
 )
@@ -207,6 +183,7 @@ from maestro.messaging import (
     MAX_MESSAGE_CONTEXT_CHARS,
     Message,
     bound_message_context,
+    is_operational_review_post,
     is_pre_deploy_notice,
 )
 from maestro.notifications.base import NotifierTransportError
@@ -227,20 +204,20 @@ from maestro.pr_facts import (
     classify_pr_disposability,
     compute_owned_writable_branches,
     observe_pr_merge_truth,
-    select_live_plans,
 )
 from maestro.pr_facts import (
     observe_pr_readiness as _observe_pr_readiness,
 )
 from maestro.pr_ledger import PRLedger, PRLedgerBackend
 from maestro.pr_remediation_state import Marker, PrRemediationState
-from maestro.prompt_caps import MAX_TASK_GOAL_BYTES, cap_utf8
 from maestro.prompts.defaults import (
-    FINDINGS_DISTILLATION_PROMPT,
+    EVOLVE_FROZEN_NOTICE,
     MESSAGE_RESPONSE_PROMPT,
+    QUEUED_INSTRUCTION_ACK_DIRECTIVE,
+    QUEUED_INSTRUCTION_LABEL,
+    TASK_NO_PLAN_FILING_NOTICE,
     resolve_framing_prompt,
 )
-from maestro.providers.anthropic_tool_adapter import AnthropicToolAdapter
 from maestro.red_root import (
     CheckRun,
     CIStatus,
@@ -249,10 +226,6 @@ from maestro.red_root import (
     diagnose_red_root,
     render_remote_ci_section,
     run_gate_subprocess,
-)
-from maestro.reflection_retrieval import (
-    REFLECTION_SESSION_MAX_TURNS,
-    build_bounded_reflection_tool_set,
 )
 from maestro.remediation_tracker import (
     _CHOSEN_QUIET_MARKER,
@@ -280,7 +253,6 @@ from maestro.sdk import (
     QueryOptions,
     QueryUsage,
     SDKError,
-    _note_session_effort_override,
     chars_complete,
     create_session,
     diagnostic_stderr,
@@ -293,10 +265,6 @@ from maestro.sdk import (
     stderr_failure_tail,
     write_iteration_usage,
 )
-from maestro.self_calibration import (
-    CalibrationEvidence,
-    ClaimEvidenceSources,
-)
 from maestro.session_landing import (
     LandOutcome,
 )
@@ -304,10 +272,6 @@ from maestro.settlement_record_reconciler import (
     SettlementReconciliationBackend,
     reconcile_pr_settlement,
 )
-from maestro.stats import (
-    OwnedBacklogLedgerBackend,
-)
-from maestro.task_gates import drop_failed_branch_head
 from maestro.task_queue import TaskQueueBackend
 from maestro.types import TaskOutcome, TaskSource
 from maestro.vcs import VCSError, open_evolution_plan_ids
@@ -335,15 +299,6 @@ _WARNING_HOLD_MAX_PROBE_INTERVAL = 600
 _SHUTDOWN_NOTIFY_TIMEOUT = 5.0
 
 
-# Bounded tail reads feeding evidence-bound capability claims (proposal 129). When
-# ``[audit] evidence_bound_claims_enabled`` is on, ``contemplate`` reads at most
-# this many recent task rows (for the success/non-success task-id sets a TASK
-# citation resolves against) and version records (for the merge SHAs a SHA citation
-# is prefix-matched against). Bounded so the resolver's source set stays a
-# context-safe read.
-_CLAIM_EVIDENCE_TASK_WINDOW = 100
-_CLAIM_EVIDENCE_VERSION_WINDOW = 50
-
 # The transient-category policy now lives in ``maestro.sdk`` beside
 # ``ErrorCategory`` so ``evolution.py`` can key its own swallow on it
 # without importing ``agent`` (which imports ``evolution``). This alias
@@ -359,7 +314,8 @@ def _git_pr_merged(pr_num: int, cwd: Path | str | None = None) -> bool:
     that threads *cwd* (the agent's workspace) through to the ``git log`` query,
     so the :meth:`MaestroAgent.is_pr_settled` chokepoint's git-subject
     ``branch_oracle`` reads the *same* merge-truth oracle (#2523) the
-    unlanded-remediation sensor and PR-keyed audit rules trust, targeting the
+    ``remediation_tracker`` sensors and the agent's dequeue faces
+    (``_git_pr_merged`` / ``_host_or_git_pr_merged``) trust, targeting the
     agent's repo regardless of the process cwd. Isolated as a module-level
     function so the chokepoint's tests patch ``maestro.agent._git_pr_merged``
     without shelling git out. Best-effort/fail-open: the underlying oracle
@@ -374,62 +330,9 @@ def _git_pr_merged(pr_num: int, cwd: Path | str | None = None) -> bool:
 # literal) so the two can never drift out of sync. Emitted only by the
 # user-request preflight (``loop.lifecycle.resolve_preflight_standdown``, which
 # reaches the same marker through its own import; ``pr_branch is None``), whose
-# goals reference a PR but never match the strict ``^Remediate PR #<n>:`` lineage;
-# ``measure_forced_vs_chosen_quiet`` reads this marker as chosen on the marker
-# alone (not gated on the remediation lineage), so a stand-down on the
-# user-request channel actually counts as chosen rather than being skipped (#2662).
+# goals reference a PR but never match the strict ``^Remediate PR #<n>:`` lineage.
 _STAND_DOWN_MARKER = _CHOSEN_QUIET_MARKER
 
-
-# Minimum shared-prefix length for two tokens to count as morphological
-# variants in :func:`_prefix_overlap_count` (e.g. capable / capabilities).
-# Matches the prefix-matching semantics used by
-# :func:`audit_checks._matches_keyword`.
-_MIN_STEM_PREFIX = 4
-
-
-def _prefix_overlap_count(tokens_a: set[str], tokens_b: set[str]) -> int:
-    """Count tokens in *tokens_a* that have an exact or prefix match in *tokens_b*.
-
-    Two tokens match when they are identical **or** share a common prefix
-    of at least :data:`_MIN_STEM_PREFIX` characters — this catches
-    morphological variants like ``capable`` / ``capabilities`` or
-    ``execute`` / ``execution`` without a full stemming library.
-
-    Semantics mirror :func:`audit_checks._matches_keyword` which already
-    uses prefix matching for keyword detection.
-    """
-    count = 0
-    for ta in tokens_a:
-        for tb in tokens_b:
-            if ta == tb:
-                count += 1
-                break
-            prefix_len = min(len(ta), len(tb))
-            if prefix_len >= _MIN_STEM_PREFIX and ta[:_MIN_STEM_PREFIX] == tb[:_MIN_STEM_PREFIX]:
-                count += 1
-                break
-    return count
-
-
-# The control envelope in force, recorded on every ``ConsciousMoment``'s
-# ``AttentionSchema.permission_summary`` (proposal 130). A stable description of
-# the *authorization* profile — not the throttle state, which rides in as its own
-# candidate — so identical inputs yield an identical moment. Bounded well under
-# ``conscious_workspace.MAX_PERMISSION_SUMMARY_CHARS``.
-_CONSCIOUS_PERMISSION_SUMMARY = (
-    "human-in-the-loop: code changes require approval; "
-    "Bash action-gated; workspace observe-only"
-)
-
-# Maps a persistent-session slot to the SDK phase name it serves, so
-# ``_get_or_create_session`` resolves the per-phase provider override at session
-# creation (proposal 058 Step 6 runtime routing). Slot "a" carries contemplation
-# (``contemplate`` only; the ``respond_to_messages`` reply deliberately does NOT
-# reuse Session A — it runs at ``effort="low"`` off-session, see fix #1239);
-# slot "b" carries evolution (``evolve`` + the curate refinement on Session B).
-# The ephemeral phase sessions pass their phase to ``create_session`` directly.
-_SESSION_SLOT_PHASES: dict[str, str] = {"a": "contemplation", "b": "evolution"}
 
 def write_heartbeat(memory_dir: Path) -> None:
     """Write the Docker healthcheck heartbeat file.
@@ -452,13 +355,6 @@ def write_heartbeat(memory_dir: Path) -> None:
         logger.warning("Failed to write heartbeat file %s", heartbeat)
 
 
-# Marker substituted for ``key_findings`` when surfacing a failed
-# self-directed task to ``update_self_model``. The LLM treats this as a
-# prompt to REFINE-or-REMOVE the question — abandonment is a first-class
-# verdict, not an absence of signal.
-_FAILED_TASK_FINDING_MARKER = "[task failed — no finding produced]"
-
-
 # Defensive cap on how many missing paths the advisory premise report lists
 # in a single prompt-injected block, matching the ``≤10 items`` prompt-input
 # discipline. Any overflow is summarized as a trailing count rather than
@@ -467,30 +363,25 @@ _FAILED_TASK_FINDING_MARKER = "[task failed — no finding produced]"
 _MAX_PREMISE_REPORT_PATHS = 10
 
 
-@dataclass(frozen=True)
-class QuestionPair:
-    """One ``(question, finding)`` candidate fed to ``update_self_model``.
+# Regex matching Python file paths with at least one directory component.
+# Captures paths like ``maestro/agent.py``, ``tests/test_foo.py``,
+# ``src/lib/bar.py``. Ignores bare filenames without a slash — those
+# are ambiguous and cannot be reliably located on disk.
+_FILE_PATH_RE = re.compile(r"(?:[\w.-]+/)+[\w.-]+\.py")
 
-    Carries the source ``task_id`` and ``outcome`` alongside the prompt
-    text so the contemplate loop can stamp a :class:`QuestionResolution`
-    row per pair after the LLM commits its REMOVE/REFINE/KEEP verdict.
-    *normalized_key* is the case- and whitespace-folded form of the
-    pre-fuzzy-match question, used for de-duplication and disposition
-    matching against ``open_questions`` after the update.
 
-    *refinement_count* is the number of historical predecessor wordings
-    reachable through the ``refined_to`` lineage chain in the recent
-    resolution log. Surfaced verbatim in the contemplation prompt so
-    the LLM can prefer REMOVE over REFINE when a question has been
-    rephrased repeatedly without yielding closure.
+def _extract_file_paths(text: str) -> list[str]:
+    """Extract Python file paths from *text* using :data:`_FILE_PATH_RE`.
+
+    Returns de-duplicated paths in discovery order.
     """
-
-    question: str
-    finding: str
-    task_id: str
-    outcome: TaskOutcome
-    normalized_key: str
-    refinement_count: int = 0
+    seen: set[str] = set()
+    result: list[str] = []
+    for match in _FILE_PATH_RE.findall(text):
+        if match not in seen:
+            seen.add(match)
+            result.append(match)
+    return result
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -543,6 +434,17 @@ _ABANDONMENT_PHRASES: tuple[str, ...] = (
 )
 
 
+def _select_reply_to_id(reply_ids: list[tuple[str, bool]]) -> str | None:
+    """The message a reply answers: the newest non-``plan_feedback`` entry,
+    else the newest entry, else ``None`` (*reply_ids* is chronological)."""
+    for message_id, is_feedback in reversed(reply_ids):
+        if not is_feedback:
+            return message_id
+    if reply_ids:
+        return reply_ids[-1][0]
+    return None
+
+
 def _is_abandonment_reply(answer: str) -> bool:
     """Return ``True`` when *answer* is an explicit decision to abandon the plan.
 
@@ -583,7 +485,7 @@ def _plan_instruction_appends(
         if mid in seen:
             continue
         seen.add(mid)
-        stored = Consciousness._truncate_item(content, Consciousness.MAX_ITEM_CHARS)
+        stored = truncate_user_request(content)
         if tail is not None and tail in (content, stored):
             out.append((mid, None))
             continue
@@ -592,18 +494,52 @@ def _plan_instruction_appends(
     return out
 
 
+async def _disconnect_preserving(session: Session, turn_exc: BaseException) -> None:
+    """Disconnect *session* after its turn raised *turn_exc*.
+
+    A disconnect failure here must not replace the in-flight turn error —
+    ``run_loop``'s ``SDKError`` classifier has to see the original — so the
+    turn error is re-raised with its own cause chain intact (the provider's
+    root error stays the ``__cause__``) and the disconnect failure recorded as
+    a note. A clean disconnect returns and the caller re-raises the turn
+    error itself.
+    """
+    try:
+        await disconnect_session(session)
+    except Exception as disconnect_exc:
+        turn_exc.add_note(
+            f"disconnect after the failed turn also failed: {disconnect_exc!r}"
+        )
+        raise turn_exc from turn_exc.__cause__
+
+
+@dataclass(frozen=True)
+class SmokeRateLimited:
+    """Why a ``--smoke`` run ended inconclusive: the account was rate-limited.
+
+    ``resets_at`` is the rejected event's reset (epoch seconds), or ``None``
+    when only stderr keywords named the rate limit. ``cmd_loop`` turns it into
+    the ``MAESTRO_SMOKE_OUTCOME=inconclusive`` marker and a dedicated exit code.
+    """
+
+    resets_at: int | None
+
+
 class MaestroAgent:
+    # Set when a ``--smoke`` run stopped on a rate limit: the new build is
+    # untested, so the deploy smoke is inconclusive rather than pass or fail.
+    smoke_rate_limited: SmokeRateLimited | None = None
     # Instance attributes bound by :func:`maestro.loop.assembly.assemble_agent`
     # (proposal 147), declared on the class so the type checker sees them.
     config: Config
     consciousness: Consciousness
+    loop_state: LoopStateStore
     journal: Journal
     memory: Memory
     executor: Executor
     planner: Planner
     evolution: EvolutionEngine
     notifier: Notifier
-    _agent_tools: dict[str, Any] | None
     message_store: MessageStore | None
     email_client: EmailClient | None
     contributions: ContributionTracker
@@ -611,7 +547,6 @@ class MaestroAgent:
     pr_ledger: PRLedger
     _settlement_reconciler_registry: tuple[SettlementReconciler, ...]
     _pr_remediation: PrRemediationController
-    _task_generator: TaskGenerator
     _lifecycle: LifecycleController
     _phase_runners: dict[str, PhaseRunner]
     _open_evolution_pr_count: int
@@ -623,6 +558,7 @@ class MaestroAgent:
     _last_remediation_merge_observed_at: float | None
     _merge_truth_memo: dict[int, MergeTruth]
     _pr_readiness_memo: dict[int, PRReadiness]
+    _thread_scan_failed_memo: dict[int, bool]
     _ci_oracle_surfaced: dict[int, bool]
     _ahead_of_origin_memo: dict[str, int]
     _open_owned_pr_states_memo: dict[str, PrMergeState] | None
@@ -635,7 +571,6 @@ class MaestroAgent:
     _iteration_usage: IterationUsage | None
     _last_phase_iteration: dict[str, int]
     _consecutive_remediation: int
-    _last_status_iteration: int | None
     _resume_iteration: int
     _resume_phase: str | None
     _budget_throttle_entered_at: str | None
@@ -643,20 +578,10 @@ class MaestroAgent:
     _maintenance_mode_active: bool
     _maintenance_milestone_persisted: bool
     _rate_limit_idle_entered_at: str | None
-    _iter_message_context: str
     _iter_reply_context: str
-    _iter_reflection: str
-    _iter_diag_snapshot: diagnostics.DiagnosticSnapshot | None
-    _active_conscious_moment_id: str | None
-    _active_conscious_moment: conscious_workspace.ConsciousMoment | None
-    _active_broadcast_receipts: list[ conscious_workspace.BroadcastReceipt ]
-    _active_cited_plan_ids: list[str]
-    _active_cited_task_ids: list[str]
-    _pending_crash_gap: bool
+    _iter_reply_to_id: str | None
     _pending_gap_asks: list[TrippedGap]
-    _iter_session_a_id: str | None
     _iter_session_b_id: str | None
-    _session_a: Session | None
     _session_b: Session | None
     _resumed_mid_iteration: bool
     _consecutive_rate_limits: int
@@ -667,24 +592,19 @@ class MaestroAgent:
     task_queue: TaskQueueBackend
     cost_samples: CostSampleBackend
     deed_ledger: deed_ledger.DeedLedgerBackend
-    conscious_episodes: conscious_workspace.ConsciousEpisodeBackend
-    owned_backlog: OwnedBacklogLedgerBackend
     pr_provenance: PrProvenanceBackend
     settlement_reconciliations: SettlementReconciliationBackend
     obligation_fork: ObligationForkBackend
     fetch_truth: FetchTruthBackend
     preflight_passes: PreflightPassBackend
-    dropped_directives: DroppedDirectiveBackend
     settled_verdicts: SettledVerdictsBackend
     stand_down_verdicts: StandDownVerdictBackend
-    unconfirmed_own_landing: UnconfirmedOwnLandingBackend
     orphaned_cure: OrphanedCureBackend
     impact_review_surfaced: ImpactReviewSurfacedBackend
     merge_request_serviced: MergeRequestServicedBackend
     lever_attempts: LeverAttemptsBackend
     gate_activations: GateActivationBackend
     predictions: PredictionBackend
-    premise_observations: PremiseBackend
     version_archive: VersionArchiveBackend
     pr_ledger_backend: PRLedgerBackend
     remediation_tracker_backend: RemediationTrackerBackend
@@ -706,13 +626,12 @@ class MaestroAgent:
         vcs: VCSClient | None = None,
         email_client: EmailClient | None = None,
         issues: IssueTracker | None = None,
-        agent_tools: dict[str, Any] | None = None,
     ) -> None:
         """Delegate to :func:`maestro.loop.assembly.assemble_agent`."""
         assembly.assemble_agent(
             self, config, consciousness, journal, memory, executor, planner,
             evolution, notifier, contributions, message_store, vcs, email_client,
-            issues, agent_tools,
+            issues,
         )
 
     def _ensure_shutdown_event(self) -> asyncio.Event:
@@ -1053,18 +972,6 @@ class MaestroAgent:
             )
             return False
 
-    async def _send_status_update(
-        self,
-        iteration: int,
-        diag_snapshot: diagnostics.DiagnosticSnapshot | None,
-    ) -> None:
-        """Send the iteration-start status update.
-
-        Delegating shim (068 step 3) — the body lives in
-        :meth:`maestro.loop.lifecycle.LifecycleController.send_status_update`.
-        """
-        await self._lifecycle.send_status_update(iteration, diag_snapshot)
-
     def _branch_merged_into_main(self, head_ref: str) -> bool:
         """Return ``True`` when *head_ref* is already an ancestor of ``origin/main``.
 
@@ -1100,7 +1007,6 @@ class MaestroAgent:
         evolve_every: int,
         dream_every: int,
         audit_self_every: int,
-        contemplate_every: int = 1,
         curate_every: int = 0,
         curate_enabled: bool = False,
         body_frozen: bool = False,
@@ -1119,7 +1025,6 @@ class MaestroAgent:
             evolve_every=evolve_every,
             dream_every=dream_every,
             audit_self_every=audit_self_every,
-            contemplate_every=contemplate_every,
             curate_every=curate_every,
             curate_enabled=curate_enabled,
             body_frozen=body_frozen,
@@ -1142,7 +1047,8 @@ class MaestroAgent:
 
         The objective framing comes first and no stage is read (proposal
         148): ``resolve_framing_prompt`` owns the selection and always returns
-        ``OBJECTIVE_PROMPT``.
+        ``OBJECTIVE_PROMPT``; the identity half is the static
+        ``IDENTITY_SLAB`` (proposal 170), so the whole context is byte-stable.
         """
         framing = resolve_framing_prompt()
         identity = self.consciousness.get_identity_prompt()
@@ -1218,10 +1124,10 @@ class MaestroAgent:
         Fields:
           * ``last_shutdown`` — ISO timestamp used to compute downtime.
           * ``iteration`` / ``next_phase`` — the resume cursor.
-          * ``message_context`` / ``reflection`` — per-iteration ephemeral
-            text, capped to the consumer limits.
+          * ``reply_context`` — per-iteration ephemeral reply text, capped to
+            the consumer limit.
           * ``iteration_usage`` — serialized ``IterationUsage`` or ``None``.
-          * ``session_a_id`` / ``session_b_id`` — SDK session IDs (only
+          * ``session_b_id`` — the SDK session ID (only
             populated when session reuse is enabled and a session has
             produced at least one response this iteration).
         """
@@ -1239,26 +1145,16 @@ class MaestroAgent:
                 self._maintenance_milestone_persisted
             ),
             "rate_limit_idle_entered_at": self._rate_limit_idle_entered_at,
-            "message_context": self._iter_message_context[
-                : self._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
-            ],
             "reply_context": self._iter_reply_context[
                 : self._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
             ],
-            "reflection": self._iter_reflection[
-                : self._MAX_PERSISTED_REFLECTION_CHARS
-            ],
+            "reply_to_id": self._iter_reply_to_id,
             "iteration_usage": (
                 self._iteration_usage.to_dict()
                 if self._iteration_usage is not None
                 else None
             ),
-            "session_a_id": self._iter_session_a_id,
             "session_b_id": self._iter_session_b_id,
-            # Conscious-access workspace continuity (proposal 130): the last
-            # recorded moment id, restored at startup so the next ``attend``
-            # can prove a ``linked`` continuity.
-            "active_conscious_moment_id": self._active_conscious_moment_id,
             # Consecutive-failure counters survive shutdown so a deploy
             # during rate-limit cooldown (or a CLI-crash / stream-stall
             # retry window) does not reset the back-off progress toward
@@ -1276,8 +1172,9 @@ class MaestroAgent:
 
         Delegates to the module-level :func:`write_heartbeat` helper so that
         in-loop refreshes (run_loop entry, after every phase via
-        ``_persist_progress``) and the pre-build write from ``cmd_loop`` all
-        hit the same path with identical best-effort semantics.
+        ``_persist_progress``), the pre-build write from ``cmd_loop``, and the
+        SDK in-query retry sleeps (registered by ``run_loop`` via
+        ``sdk.set_heartbeat_sink``) all hit the same path with identical best-effort semantics.
         """
         write_heartbeat(self.config.memory_dir)
 
@@ -1285,7 +1182,6 @@ class MaestroAgent:
     # producer bound ``_process_messages`` applies, so a resumed pass restores
     # exactly what the failed pass saw; lifecycle.json stays small.
     _MAX_PERSISTED_MESSAGE_CONTEXT_CHARS = MAX_MESSAGE_CONTEXT_CHARS
-    _MAX_PERSISTED_REFLECTION_CHARS = 1000
     # Caps on the ``last_sdk_error`` fields written during crash unwind.
     # Stderr is persisted as the scrubbed, debug-filtered tail
     # (``diagnostic_stderr`` + ``stderr_failure_tail``) so the failure
@@ -1294,66 +1190,9 @@ class MaestroAgent:
     _MAX_PERSISTED_SDK_STDERR_CHARS = 500
     _MAX_PERSISTED_SDK_MESSAGE_CHARS = 500
 
-    async def _get_or_create_session(
-        self,
-        *,
-        slot: str,
-        existing: Session | None,
-        options: QueryOptions,
-        system: str,
-    ) -> Session | None:
-        """Return a phase session, creating or resuming it as needed.
-
-        When session reuse is disabled, returns ``None`` — the phase falls
-        back to stateless ``query()`` calls. When *existing* is non-None
-        (already created earlier in the same iteration), returns it
-        unchanged. Otherwise creates a new session; if the matching
-        ``_iter_session_<slot>_id`` is set (from a prior run's persisted
-        state or the mid-iteration rate-limit retry), the SDK is asked to
-        resume that session via ``ClaudeAgentOptions.resume``.
-
-        On connect-time resume failure, :func:`maestro.sdk.create_session`
-        already falls back to a fresh session. This helper additionally
-        clears the dead id from the per-iteration mirror so subsequent
-        retries do not keep attempting the same stale resume.
-
-        The agent tracks the session_id via a sidecar attribute on the
-        client (set by :func:`maestro.sdk.query_on_session`); callers
-        should invoke :meth:`_capture_session_id` after each phase block
-        that used the session.
-        """
-        if not self.config.enable_session_reuse:
-            return None
-        if existing is not None:
-            return existing
-        saved_id = self._slot_session_id(slot)
-        try:
-            return await create_session(
-                system=system,
-                options=options,
-                resume_session_id=saved_id,
-                phase=_SESSION_SLOT_PHASES.get(slot),
-            )
-        except Exception:
-            # ``create_session`` has its own connect-retry fallback for
-            # resume failure; reaching here means even the fresh-session
-            # path failed. Clear the dead id and re-raise so the caller
-            # (the phase block) can decide whether to bail out or retry.
-            if saved_id is not None:
-                self._set_slot_session_id(slot, None)
-            raise
-
-    def _slot_session_id(self, slot: str) -> str | None:
-        if slot == "a":
-            return self._iter_session_a_id
-        if slot == "b":
-            return self._iter_session_b_id
-        raise ValueError(f"unknown session slot: {slot!r}")
 
     def _set_slot_session_id(self, slot: str, sid: str | None) -> None:
-        if slot == "a":
-            self._iter_session_a_id = sid
-        elif slot == "b":
+        if slot == "b":
             self._iter_session_b_id = sid
         else:
             raise ValueError(f"unknown session slot: {slot!r}")
@@ -1394,8 +1233,8 @@ class MaestroAgent:
         raised since dropping a single progress write is recoverable (we'll
         re-persist on the next phase boundary).
 
-        Reads ephemeral per-iteration state (message_context, reflection,
-        iteration_usage, session_a_id, session_b_id) from ``self._iter_*``
+        Reads ephemeral per-iteration state (reply_context,
+        iteration_usage, session_b_id) from ``self._iter_*``
         mirrors so the caller does not have to thread them through. These
         fields let a mid-iteration rate-limit retry or crash restart resume
         the failed phase with the same context the failed pass had.
@@ -1423,26 +1262,16 @@ class MaestroAgent:
                 self._maintenance_milestone_persisted
             ),
             "rate_limit_idle_entered_at": self._rate_limit_idle_entered_at,
-            "message_context": self._iter_message_context[
-                : self._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
-            ],
             "reply_context": self._iter_reply_context[
                 : self._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
             ],
-            "reflection": self._iter_reflection[
-                : self._MAX_PERSISTED_REFLECTION_CHARS
-            ],
+            "reply_to_id": self._iter_reply_to_id,
             "iteration_usage": (
                 self._iteration_usage.to_dict()
                 if self._iteration_usage is not None
                 else None
             ),
-            "session_a_id": self._iter_session_a_id,
             "session_b_id": self._iter_session_b_id,
-            # Conscious-access workspace continuity (proposal 130): mirrored on
-            # every phase boundary so a hard kill after ``attend`` restores the
-            # last recorded moment id and the next pass proves ``linked``.
-            "active_conscious_moment_id": self._active_conscious_moment_id,
             # See ``_write_lifecycle_shutdown`` — counters are persisted on
             # every phase boundary so a hard kill or deploy mid-cooldown
             # preserves back-off progress toward the extended-idle ceiling.
@@ -1620,10 +1449,7 @@ class MaestroAgent:
         str | None,
         int | None,
         bool,
-        str,
-        str,
         IterationUsage | None,
-        str | None,
         str | None,
         str | None,
         bool,
@@ -1784,10 +1610,7 @@ class MaestroAgent:
         *,
         linked_question: str | None = None,
         pr_branch: str | None = None,
-        acceptance_criteria: list[str] | None = None,
         task_id: str | None = None,
-        workspace_moment_id: str | None = None,
-        workspace_item_ids: list[str] | None = None,
         defer_persist: bool = False,
     ) -> TaskRecord:
         """Execute a goal with full self-awareness context.
@@ -1804,21 +1627,9 @@ class MaestroAgent:
         skips the branch deletion in this mode (the PR branch belongs to
         ``_tend_single_pr``, not to ``run``).
 
-        When *acceptance_criteria* is non-empty, the outcome classification
-        is anchored to per-criterion MET/UNMET assessment rather than raw
-        step counts.
-
         When *task_id* is set (the ``resume_task`` path), the run reuses that
         id instead of minting a fresh one so a surviving checkpoint can be
         reloaded and the task resumed from its last completed step group.
-
-        *workspace_moment_id* / *workspace_item_ids* carry the conscious-access
-        citation (proposal 130) the task-generation decision stamped on the
-        queued task: which conscious moment it saw and which admitted item ids
-        it declared it used. They flow verbatim onto the resulting
-        ``TaskRecord`` (the ``linked_question`` precedent). ``None`` for every
-        entry point without queued-task provenance (external requests, PR
-        remediation, CLI ``run-task``); advisory only — nothing reads them yet.
         """
         if not goal or not goal.strip():
             raise ValueError("goal must be a non-empty, non-whitespace string")
@@ -1836,8 +1647,6 @@ class MaestroAgent:
             pr_branch=pr_branch,
             source=source,
             linked_question=linked_question,
-            workspace_moment_id=workspace_moment_id,
-            workspace_item_ids=workspace_item_ids,
         )
         if standdown_record is not None:
             return standdown_record
@@ -1846,11 +1655,10 @@ class MaestroAgent:
             self, goal=goal, task_id=task_id,
         )
 
-        # Run-scoped session: planner.decompose, planner.replan, and
-        # _distill_findings share one warm transcript so the identity
-        # prompt and shared context stay in the prompt cache. Kept
-        # separate from Session B in the loop to prevent the evolution
-        # transcript from ballooning with planner / distill noise.
+        # Run-scoped session: planner.decompose, planner.replan, and the
+        # criteria assessment share one warm transcript so the identity
+        # prompt and shared context stay in the prompt cache, without
+        # mixing planner noise into any loop session.
         run_session: Session | None = None
 
         # Hoisted so the outer ``finally`` can pass branch_name and
@@ -1965,25 +1773,16 @@ class MaestroAgent:
                     task_id=task_id,
                     source=source,
                     linked_question=linked_question,
-                    acceptance_criteria=acceptance_criteria,
-                    workspace_moment_id=workspace_moment_id,
-                    workspace_item_ids=workspace_item_ids,
                 )
             )
 
-            # 4. + 4a. + 4b. Outcome classification (extracted). The base
-            # step-count verdict, the API-error guard, and the criteria-anchored
-            # override collapse into one named stage; the returned trio flows to
-            # its existing readers unchanged — ``outcome`` into every downstream
-            # stamping stage, ``criteria_verdicts`` onto the ``TaskRecord``, and
-            # ``failed`` into the post-task reflection.
-            outcome, criteria_verdicts, failed = await classify_task_outcome(
-                self,
+            # 4. + 4a. Outcome classification (extracted). The base
+            # step-count verdict and the API-error guard collapse into one
+            # named stage; ``outcome`` flows into every downstream stamping
+            # stage and ``failed`` into the post-task reflection.
+            outcome, failed = classify_task_outcome(
                 steps=steps,
                 all_output=all_output,
-                acceptance_criteria=acceptance_criteria,
-                goal=goal,
-                session=run_session,
             )
 
             # 4b-i. Post-session, pre-§4b-ii watermarks (extracted). The head
@@ -2100,11 +1899,8 @@ class MaestroAgent:
                 remediation_note=remediation_note,
             )
 
-            # 5b. Distill key findings from step results (extracted).
-            key_findings = await distill_task_findings(
-                self,
-                goal=goal, steps=steps, outcome=outcome, run_session=run_session,
-            )
+            # 5b. Key findings: a pure, deterministic digest of the steps.
+            key_findings = distill_task_findings(steps=steps)
 
             # 5b-ii. + 5c. Push-truth claim scrub, then honest framing of a
             # stamp-gate-downgraded remediation (extracted, order load-bearing).
@@ -2167,15 +1963,12 @@ class MaestroAgent:
                 artifacts_path=artifacts_path,
                 replans=replans,
                 linked_question=linked_question,
-                criteria_verdicts=criteria_verdicts,
                 pr_head_sha_stamp=lap_start_head_stamp,
                 base_head_sha_stamp=base_head_sha_stamp,
                 merge_clean=merge_clean,
                 pr_readiness_snapshot_stamp=pr_readiness_snapshot_stamp,
                 push_delivered=push_delivered,
                 push_error=push_error,
-                workspace_moment_id=workspace_moment_id,
-                workspace_item_ids=workspace_item_ids,
             )
 
             # 5f. Frame-discharge costume cap (extracted).
@@ -2195,14 +1988,6 @@ class MaestroAgent:
                 # partial, or failure — so the checkpoint is garbage. No-op when
                 # none was written (``pr_branch`` runs, branch-fallback runs).
                 self.memory.clear_checkpoint(task_id)
-
-            # 5g. Merge-clean promotion directive (extracted).
-            apply_merge_clean_promotion_directive(
-                self,
-                merge_clean=merge_clean,
-                kept_branch=kept_branch,
-                task_id=task_id,
-            )
 
             # 6. Brief post-task reflection and completion notice (extracted).
             await run_post_task_reflection(
@@ -2243,7 +2028,7 @@ class MaestroAgent:
 
         Invoked from ``run``'s outer ``finally`` (which evaluates the three
         run-scoped locals at teardown time and passes them in), so that escaping
-        exceptions (STREAM_STALL from planner, SDKError from executor, distill
+        exceptions (STREAM_STALL from planner, SDKError from executor, record
         failures, etc.) can never leave the repo on a task branch with
         uncommitted edits — which would otherwise leak into the next task branch
         on retry. Extracted verbatim from ``run``'s teardown closure onto its own
@@ -2293,12 +2078,8 @@ class MaestroAgent:
         Loads the checkpoint and delegates to ``run`` with the same
         ``task_id`` — the load-on-entry logic in ``run`` performs the actual
         resume (skipping completed step groups, reusing the task branch).
-        The checkpoint's ``linked_question`` and ``acceptance_criteria`` are
-        threaded back so the resumed run keeps its criteria-anchored outcome
-        classification and still closes the open question it was probing, and
-        its ``workspace_moment_id`` / ``workspace_item_ids`` so the resumed
-        run's ``TaskRecord`` cites the same conscious moment the original
-        generation decision saw (proposal 130).
+        The checkpoint's ``linked_question`` is threaded back so the resumed
+        run still closes the open question it was probing.
         Raises ``ValueError`` when no checkpoint exists for *task_id* or its
         branch no longer resolves, so a stale id surfaces a clear error
         instead of silently starting a fresh task.
@@ -2327,411 +2108,6 @@ class MaestroAgent:
             source=checkpoint.source,
             task_id=task_id,
             linked_question=checkpoint.linked_question,
-            acceptance_criteria=checkpoint.acceptance_criteria or None,
-            workspace_moment_id=checkpoint.workspace_moment_id,
-            workspace_item_ids=checkpoint.workspace_item_ids,
-        )
-
-    async def _distill_findings(
-        self, goal: str, steps: list[PlanStep], outcome: TaskOutcome,
-        session: Session | None = None,
-    ) -> str | None:
-        """Distill per-step results into concise key findings via LLM.
-
-        With *session*, ``effort`` is ignored (session effort applies).
-        """
-        try:
-            _note_session_effort_override("distill_findings", "low", session)
-            step_results = ""
-            for s in steps:
-                result_text = (s.result or "")[:500]
-                step_results += f"- [{s.status}] {s.description}: {result_text}\n"
-            step_results = step_results[:3000]
-
-            prompt = FINDINGS_DISTILLATION_PROMPT.format(
-                goal=cap_utf8(goal, MAX_TASK_GOAL_BYTES),
-                outcome=outcome,
-                step_results=step_results or "(no step results)",
-            )
-            if session is not None:
-                result = await query_on_session(
-                    session, prompt, caller="distill_findings",
-                    complete_on=chars_complete(200),
-                )
-            else:
-                result = await query(
-                    prompt=prompt,
-                    options=QueryOptions(
-                        effort="low", caller="distill_findings",
-                    ),
-                    complete_on=chars_complete(200),
-                )
-            return result.response.strip()[:1000] or None
-        except SDKError:
-            raise
-        except Exception:
-            logger.warning("Failed to distill task findings", exc_info=True)
-            return None
-
-    # --- Criteria-anchored outcome classification ---
-    # Regex to match per-criterion verdict lines produced by the LLM.
-    # Canonical form per ``CRITERIA_ASSESSMENT_PROMPT`` is::
-    #
-    #     1. MET — evidence ...
-    #     2. UNMET — evidence ...
-    #
-    # but we tolerate common formatting variants the LLM may emit even
-    # when the prompt forbids them — bold/italic emphasis, paren-style
-    # numbering, list-bullet prefixes, checkbox glyphs, and verdict-token
-    # casing (``Met``/``met``/``UNMET``, matched via ``re.IGNORECASE``).
-    # Silent undercounts here deterministically downgrade ``success`` →
-    # ``partial`` (or ``failure``), which is precisely the false-negative
-    # this gate is meant to eliminate.  The complementary safeguard is
-    # the parse-completeness assertion in ``_assess_criteria_outcome``
-    # that falls back to the step-based outcome when the match count
-    # does not equal the criterion count.  Because ``IGNORECASE`` returns
-    # the matched casing verbatim, ``_assess_criteria_outcome`` upper-cases
-    # each captured verdict before tallying.
-    _CRITERION_VERDICT_RE = re.compile(
-        r"^[\s\-*+•\[\]xX✓✗]*\**\s*\d+[.)]\s*\**\s*(MET|UNMET)\b",
-        re.MULTILINE | re.IGNORECASE,
-    )
-
-    # Companion to ``_CRITERION_VERDICT_RE`` used only to recover the
-    # trailing per-line evidence text for persistence on the task record.
-    # Shares the same line prefix, then captures the verdict token
-    # (group 1) and the evidence after an optional ``—``/``-``/``:``
-    # separator (group 2).  The separator admits any whitespace but
-    # ``\n``, so the tail never runs onto the next line; that is what makes
-    # its matches coincide with ``_CRITERION_VERDICT_RE``'s (pinned by
-    # ``tests/test_criteria_verdict_evidence.py``).
-    _CRITERION_VERDICT_EVIDENCE_RE = re.compile(
-        r"^[\s\-*+•\[\]xX✓✗]*\**\s*\d+[.)]\s*\**\s*(MET|UNMET)\b"
-        r"\**(?:[^\S\n]|[\-—:])*(.*)$",
-        re.MULTILINE | re.IGNORECASE,
-    )
-
-    # Per-field char cap for persisted verdict dicts; mirrors the
-    # 500/3000-char step-result caps so a runaway LLM line cannot bloat
-    # the task record.
-    _CRITERION_VERDICT_FIELD_MAX_CHARS = 500
-
-    async def _assess_criteria_outcome(
-        self,
-        step_based_outcome: TaskOutcome,
-        acceptance_criteria: list[str],
-        goal: str,
-        steps: list[PlanStep],
-        *,
-        session: Session | None = None,
-    ) -> tuple[TaskOutcome, list[dict[str, str]] | None]:
-        """Delegate to :func:`maestro.loop.implementation._assess_criteria_outcome`."""
-        return await implementation._assess_criteria_outcome(self, step_based_outcome, acceptance_criteria, goal, steps, session=session)
-
-    _SELF_DIRECTED_PAIR_LIMIT = 5
-
-    # Recent-resolution lookback used by lineage walks in the audit-stall
-    # actuator and the self-directed pair builder. Wide enough to span
-    # several refinement chains without re-reading the full
-    # ``question_resolutions.jsonl`` log on every iteration.
-    _STALL_LINEAGE_RESOLUTION_LOOKBACK = 50
-
-    # Task-history window feeding proposal 116's generative-debt reader — the
-    # tasks whose ``linked_question`` couples a limitation's question-lineage to
-    # the ``obsolete``/``rejected`` plans citing them via ``source_task_id``.
-    # Sized like the resolution lookback so both lineage joins span a
-    # comparable slice of recent history.
-    _GENERATIVE_DEBT_TASK_LOOKBACK = 50
-
-    def _build_self_directed_pairs(
-        self, recent: list[TaskRecord],
-    ) -> list[QuestionPair]:
-        """Pair self-directed task findings with their targeted open questions.
-
-        Filters ``recent`` to ``source == "self_directed"`` records that
-        carry a ``linked_question``. Successes and partial successes pass
-        their ``key_findings`` text through verbatim; failures are surfaced
-        with :data:`_FAILED_TASK_FINDING_MARKER` substituted for the
-        finding so abandonment becomes a first-class verdict the LLM can
-        REFINE or REMOVE on. Resolves each ``linked_question`` against
-        the live ``open_questions`` list via :func:`match_open_question`
-        so a question that was edited between generation and contemplation
-        is still recognised; if no live match is found the pair is
-        preserved with a ``[no longer tracked]`` marker so the LLM can
-        decide whether to re-add or discard. Most-recent-wins dedupe by
-        question, capped at :attr:`_SELF_DIRECTED_PAIR_LIMIT` so the
-        prompt stays bounded.
-
-        A task whose ``task_id`` already appears in the recent
-        ``question_resolutions.jsonl`` window is skipped: the LLM has
-        already committed a verdict on its ``(question, finding)`` pair,
-        and the underlying ``TaskRecord`` is immutable, so re-surveying
-        buys nothing and only pollutes the resolution log with zombie
-        ``unresolved`` rows once the pair's question has been closed.
-        Genuine orphans (contemplation crashed before
-        ``_record_question_resolutions`` ran, or pair was capped out by
-        :attr:`_SELF_DIRECTED_PAIR_LIMIT`) still surface because no row
-        was ever written.
-
-        Each pair carries a ``refinement_count`` derived from the
-        recent question-resolution log via :func:`audit_checks.lineage_keys`
-        so the contemplation prompt can show the LLM how many times the
-        same logical question has already been rephrased.
-        """
-        model = self.consciousness.load_self_model()
-        open_questions = list(model.open_questions)
-        try:
-            recent_resolutions = self.memory.get_recent_question_resolutions(
-                self._STALL_LINEAGE_RESOLUTION_LOOKBACK,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to load recent question resolutions for lineage; "
-                "proceeding with refinement_count=0",
-                exc_info=True,
-            )
-            recent_resolutions = []
-
-        verdicted_task_ids = {
-            r.task_id for r in recent_resolutions if r.task_id
-        }
-
-        seen: dict[str, QuestionPair] = {}
-        # Walk newest-first so the first occurrence wins the dedupe slot.
-        for t in reversed(recent):
-            if t.source != "self_directed":
-                continue
-            if not t.linked_question:
-                continue
-            if t.task_id in verdicted_task_ids:
-                continue
-            if t.outcome == "failure":
-                finding = _FAILED_TASK_FINDING_MARKER
-            elif t.outcome in ("success", "partial"):
-                if not t.key_findings:
-                    continue
-                finding = t.key_findings
-            else:
-                continue
-            live = match_open_question(t.linked_question, open_questions)
-            display_q = live or f"{t.linked_question} [no longer tracked]"
-            normalized_key = (
-                _normalize_question(live)
-                if live is not None
-                else _normalize_question(t.linked_question)
-            )
-            if normalized_key in seen:
-                continue
-            # Count of distinct predecessor wordings — minus 1 because
-            # the lineage set always includes the question itself.
-            lineage = audit_checks.lineage_keys(
-                live or t.linked_question, recent_resolutions,
-            )
-            refinement_count = max(0, len(lineage) - 1)
-            seen[normalized_key] = QuestionPair(
-                question=display_q,
-                finding=finding,
-                task_id=t.task_id,
-                outcome=t.outcome,
-                normalized_key=normalized_key,
-                refinement_count=refinement_count,
-            )
-            if len(seen) >= self._SELF_DIRECTED_PAIR_LIMIT:
-                break
-        return list(seen.values())
-
-    def _record_question_resolutions(
-        self,
-        *,
-        pairs: list[QuestionPair],
-        before_open_questions: list[str],
-        after_open_questions: list[str],
-        iteration: int,
-        suppressed_keys: set[str] | None = None,
-    ) -> None:
-        """Stamp one :class:`QuestionResolution` row per pair.
-
-        Called only after :meth:`Consciousness.update_self_model` returns
-        — if it raises, control never reaches here and no rows are
-        written, which matches the contract: a row exists iff the LLM
-        committed a verdict. Disposition is computed by
-        :meth:`_classify_disposition` from the before/after diff of
-        ``open_questions``. *suppressed_keys* (proposal-116's fuel-starve
-        set) is threaded through so a persisting-but-starved
-        ``[limitation]`` question the debt gate withheld from re-mirroring
-        records as ``kept``, not ``removed`` — see
-        :meth:`_classify_disposition`. Append errors are logged but do not
-        abort the cycle — telemetry is best-effort.
-        """
-        now = datetime.now(UTC).isoformat()
-        for pair in pairs:
-            try:
-                disposition, successor = self._classify_disposition(
-                    pair, before_open_questions, after_open_questions,
-                    suppressed_keys,
-                )
-                self.memory.append_question_resolution(QuestionResolution(
-                    resolution_id=uuid.uuid4().hex[:12],
-                    iteration=iteration,
-                    timestamp=now,
-                    question=pair.question,
-                    task_id=pair.task_id,
-                    outcome=pair.outcome,
-                    disposition=disposition,
-                    finding=pair.finding,
-                    refined_to=successor,
-                ))
-            except Exception:
-                logger.warning(
-                    "Failed to persist question resolution for task %s",
-                    pair.task_id,
-                    exc_info=True,
-                )
-
-    @staticmethod
-    def _classify_disposition(
-        pair: QuestionPair,
-        before: list[str],
-        after: list[str],
-        suppressed_keys: set[str] | None = None,
-    ) -> tuple[
-        Literal["removed", "refined", "kept", "unresolved"],
-        str | None,
-    ]:
-        """Pure helper: derive the LLM's verdict on a *(question, finding)* pair.
-
-        Decides by diffing the *before* / *after* ``open_questions`` lists
-        recorded around an :meth:`Consciousness.update_self_model` call.
-        Returns ``(verdict, successor)``: *successor* carries the matched
-        ``refined`` substitute's verbatim wording so the
-        :class:`QuestionResolution` row records the lineage edge; on every
-        non-``refined`` branch *successor* is ``None``.
-
-        - ``kept`` — the pair's normalized question is still in *after*.
-        - ``unresolved`` — it was in neither *before* nor *after*. Rare
-          orphan: the question was evicted between pair construction and
-          the update, so the LLM had nothing to verdict on.
-        - ``refined`` — gone from *after*, and *after* contains a new
-          entry whose content tokens prefix-overlap
-          (:func:`_prefix_overlap_count`) with the original question
-          above an adaptive threshold (≥ 1 when the question has < 3
-          content tokens, ≥ 2 otherwise).  Prefix matching (shared
-          prefix ≥ :data:`_MIN_STEM_PREFIX` chars) catches
-          morphological variants like ``capable`` / ``capabilities``.
-          The matched-after entry is returned as the successor verbatim
-          — not normalized — so downstream lineage walks see the LLM's
-          actual wording.
-        - ``removed`` — gone from *after* with no prefix-overlapping
-          successor above the adaptive threshold — the LLM closed it
-          as answered.
-
-        *suppressed_keys* carries proposal-116's fuel-starve set (the
-        :func:`_normalize_question` keys the generative-debt gate withheld
-        from re-mirroring this cycle). A ``[limitation]`` question is only
-        in that set because its limitation *still persists* in
-        ``limitations_known`` — the gate keys off the post-update
-        limitations — so the missing re-add is a mechanical suppression,
-        not an LLM resolution. Without this the absent re-add would read
-        as ``removed`` ("closed as answered"), writing a factually-wrong
-        row and muting rule-5 stall detection; recording ``kept``
-        reproduces the pre-116 truth (a persisting limitation always
-        re-surfaced and so always read ``kept``). ``None`` (the default,
-        and every flag-off cycle) preserves the pre-116 diff exactly.
-        """
-        if suppressed_keys and pair.normalized_key in suppressed_keys:
-            return "kept", None
-        before_norm = {
-            _normalize_question(q) for q in before if isinstance(q, str)
-        }
-        after_norm = {
-            _normalize_question(q) for q in after if isinstance(q, str)
-        }
-        if pair.normalized_key in after_norm:
-            return "kept", None
-        if pair.normalized_key not in before_norm:
-            return "unresolved", None
-        pair_tokens = audit_checks._content_tokens(pair.normalized_key)
-        threshold = 1 if len(pair_tokens) < 3 else 2
-        for q in after:
-            if not isinstance(q, str):
-                continue
-            if _normalize_question(q) in before_norm:
-                continue
-            if _prefix_overlap_count(pair_tokens, audit_checks._content_tokens(q)) >= threshold:
-                return "refined", q
-        return "removed", None
-
-    def _collect_calibration_evidence(
-        self,
-        open_bets: list[dict[str, str]],
-        iteration: int,
-    ) -> dict[str, CalibrationEvidence]:
-        """Build one :class:`CalibrationEvidence` bundle per open reflection bet.
-
-        Thin instance wrapper over the pure
-        :func:`audit_checks_calibration.build_calibration_evidence`, binding this agent's
-        ledger readers (``memory``, ``gate_activations``). All windowing and
-        per-kind evidence semantics — including SENSOR_THRESHOLD readings filtered
-        to each bet's window — live in that owner; see its docstring.
-        """
-        iu = self._iteration_usage
-        return build_calibration_evidence(
-            open_bets, self.memory, self.gate_activations,
-            current_iteration=iteration,
-            current_started_at=iu.started_at if iu is not None else "",
-        )
-
-    def _collect_claim_evidence_sources(self) -> ClaimEvidenceSources:
-        """Build the evidence-source bundle for evidence-bound capability claims.
-
-        Proposal 129. Reads only what a citation is resolved against, mirroring
-        :meth:`_collect_calibration_evidence`'s caller-injects-observations shape:
-        the recent task ids split into success / non-success slices, the archived
-        merge SHAs, and the canonical behavioural-sensor tag set. Called by
-        :meth:`contemplate` *only* when
-        ``config.audit_evidence_bound_claims_enabled`` is set, so a flag-off cycle
-        adds zero reads. Zero SDK cost — pure ledger + lexicon reads.
-        """
-        tasks = self.memory.get_recent_tasks(_CLAIM_EVIDENCE_TASK_WINDOW)
-        known_task_ids = {t.task_id for t in tasks}
-        successful_task_ids = {t.task_id for t in tasks if t.outcome == "success"}
-        failed_task_ids = {t.task_id for t in tasks if t.outcome == "failure"}
-        archived_shas = tuple(
-            record.commit_sha
-            for record in self.memory.read_version_records(
-                _CLAIM_EVIDENCE_VERSION_WINDOW
-            )
-            if record.commit_sha
-        )
-        lexicon_path = self.config.workspace / "docs" / "lexicon.md"
-        sensor_tags: frozenset[str] = frozenset()
-        if lexicon_path.exists():
-            entries = load_lexicon(lexicon_path)
-            sensor_tags = frozenset(
-                extract_sensor_tags(render_sensor_tag_map(entries))
-            )
-        return ClaimEvidenceSources(
-            successful_task_ids=frozenset(successful_task_ids),
-            failed_task_ids=frozenset(failed_task_ids),
-            known_task_ids=frozenset(known_task_ids),
-            archived_shas=archived_shas,
-            sensor_tags=sensor_tags,
-        )
-
-    async def contemplate(
-        self,
-        context: str = "",
-        session: Session | None = None,
-        iteration: int = 0,
-        diag_snapshot: diagnostics.DiagnosticSnapshot | None = None,
-    ) -> str:
-        """Delegate to :func:`maestro.loop.contemplation.contemplate`."""
-        return await contemplation.contemplate(
-            self,
-            context,
-            session=session,
-            iteration=iteration,
-            diag_snapshot=diag_snapshot,
         )
 
     async def _audit_self_model(self, iteration: int) -> None:
@@ -2849,7 +2225,7 @@ class MaestroAgent:
         """Phase body for proposal 060's curation; delegates to the engine.
 
         Warns on over-budget plans first (#4476). No target: zero-cost return.
-        Else opens/resumes slot B (none under single-use, proposal 139).
+        Else one single-use call (proposal 139); *session* is returned as-is.
         """
         plans = self.memory.get_all_plans()
         audit_checks.warn_over_budget_curation(plans)
@@ -2863,25 +2239,11 @@ class MaestroAgent:
             ),
         ) is None:
             return session
-        if self.config.sdk_single_use_evolution_calls_enabled:
-            await self.evolution.curate_pending_plans(
-                session=None,
-                tree_reads=self.evolution.tree_reads_for(
-                    "curate_pending_plans", throttled=self.budget_throttle_active,
-                ),
-            )
-            return session
-        session = await self._get_or_create_session(
-            slot="b",
-            existing=session,
-            options=QueryOptions(
-                effort="high",
-                tools=[],
-                caller="curate_session",
+        await self.evolution.curate_pending_plans(
+            tree_reads=self.evolution.tree_reads_for(
+                "curate_pending_plans", throttled=self.budget_throttle_active,
             ),
-            system=self._build_identity_context(),
         )
-        await self.evolution.curate_pending_plans(session=session)
         return session
 
     async def ask_thomas(self, question: str) -> str:
@@ -2904,7 +2266,23 @@ class MaestroAgent:
             logger.warning("Failed to send question to Thomas", exc_info=True)
         return msg.message_id
 
-    async def _probe_rate_limit(self) -> None:
+    def _stop_smoke_rate_limited(self, resets_at: int | None, *, where: str) -> None:
+        """End a ``--smoke`` run as inconclusive: record why and request stop.
+
+        ``where`` names what hit the limit (the startup probe before the
+        iteration, else the iteration phase) for the log line. No idle
+        entry, no cooldown and no ``_consecutive_rate_limits`` bump — the
+        loop's own ``shutdown.is_set()`` check ends the run cleanly.
+        """
+        self.smoke_rate_limited = SmokeRateLimited(resets_at=resets_at)
+        logger.warning(
+            "Smoke inconclusive: account rate-limited at %s (resets_at=%s) — stopping",
+            where,
+            resets_at if resets_at is not None else "unknown",
+        )
+        self._ensure_shutdown_event().set()
+
+    async def _probe_rate_limit(self, *, smoke: bool = False) -> None:
         """Issue a minimal SDK call to detect rate limiting before the loop.
 
         Single attempt. On RATE_LIMIT the probe funnels into the extended
@@ -2914,11 +2292,16 @@ class MaestroAgent:
         canonical recovery path. Non-rate-limit SDK errors and unexpected
         exceptions are logged and swallowed so the loop still gets a
         chance to start.
+
+        Under *smoke* (deploy validation) the probe fails fast
+        (``QueryOptions.rate_limit_fail_fast``) and a rate limit ends the run
+        as inconclusive via ``_stop_smoke_rate_limited`` instead of idling.
         """
         probe_opts = QueryOptions(
             effort="low",
             max_turns=1,
             caller="startup_probe",
+            rate_limit_fail_fast=smoke,
         )
         try:
             await query("Reply with OK.", options=probe_opts)
@@ -2928,6 +2311,9 @@ class MaestroAgent:
                 logger.warning(
                     "Startup probe failed (non-rate-limit): %s", exc,
                 )
+                return
+            if smoke:
+                self._stop_smoke_rate_limited(exc.resets_at, where="the startup probe")
                 return
             logger.warning(
                 "Startup rate-limit probe failed: %s — entering extended idle",
@@ -2951,10 +2337,11 @@ class MaestroAgent:
     async def _process_messages(self) -> str:
         """Read unread messages from Thomas and mark them as read.
 
-        Returns the contemplation context; ``_iter_reply_context`` gets the
+        Returns the bounded message context; ``_iter_reply_context`` gets the
         subset worth a reply (pre-deploy notices excluded).
         """
         self._iter_reply_context = ""
+        self._iter_reply_to_id = None
         if not self.message_store:
             return ""
         unread = self.message_store.get_unread()
@@ -2962,9 +2349,14 @@ class MaestroAgent:
             return ""
         parts: list[str] = []
         reply_parts: list[str] = []
+        queued_reply_index: dict[str, tuple[int, str]] = {}
         enqueue_candidates: list[tuple[str, str]] = []
         ids_to_mark: set[str] = set()
         feedback_msgs: list[Message] = []
+        # (message_id, is_plan_feedback) of each reply-context message, in
+        # ``get_unread()`` (chronological) order — the saved reply threads
+        # ``reply_to`` to the newest non-feedback one.
+        reply_ids: list[tuple[str, bool]] = []
         # Proposal 131: a Thomas reply threading (``reply_to``) to a
         # ``blocked`` plan's question re-admits it to ``approved``, or retires
         # it to ``obsolete`` on explicit abandonment; empty when
@@ -2984,8 +2376,13 @@ class MaestroAgent:
             label = msg.message_type.replace("_", " ").title()
             part = f"[{label} from Thomas] {msg.content}"
             parts.append(part)
+            reply_index: int | None = None
             if not is_pre_deploy_notice(msg):
+                reply_index = len(reply_parts)
                 reply_parts.append(part)
+                reply_ids.append(
+                    (msg.message_id, msg.message_type == "plan_feedback"),
+                )
             ids_to_mark.add(msg.message_id)
             if (
                 msg.sender == "thomas"
@@ -3022,30 +2419,53 @@ class MaestroAgent:
                 and msg.content.strip()
             ):
                 enqueue_candidates.append((msg.message_id, msg.content))
+                if reply_index is not None:
+                    queued_reply_index[msg.message_id] = (
+                        reply_index, msg.content,
+                    )
         context = bound_message_context(parts, MAX_MESSAGE_CONTEXT_CHARS)
-        self._iter_reply_context = bound_message_context(
-            reply_parts, MAX_MESSAGE_CONTEXT_CHARS,
-        )
-        # ``load_self_model`` is intentionally outside the journal try/except
-        # below: a corrupt ``self_model.json`` is a load-bearing failure that
-        # must surface, not be silenced by the journal-write fallback.
-        model = self.consciousness.load_self_model()
+        self._iter_reply_to_id = _select_reply_to_id(reply_ids)
+        # Outside the try below: a corrupt loop_state.json must surface.
+        model = self.loop_state.load()
 
-        def _add(m: SelfModel) -> None:
+        def _add(m: LoopState) -> list[str]:
             for mid, c in _plan_instruction_appends(
                 m.pending_user_requests, m.enqueued_instruction_ids,
                 enqueue_candidates,
             ):
                 if c is not None:
+                    if len(m.pending_user_requests) >= MAX_QUEUE_ITEMS:
+                        logger.warning(
+                            "pending_user_requests full; instruction %s "
+                            "not queued", mid,
+                        )
+                        m.enqueued_instruction_ids.append(mid)
+                        continue
                     m.pending_user_requests.append(c)
+                    m.user_request_sources.append(
+                        UserRequestSource(truncate_user_request(c), mid),
+                    )
                 m.enqueued_instruction_ids.append(mid)
+            return list(m.pending_user_requests)
 
         # Transact only when an append would land (#3716).
+        queue_after = list(model.pending_user_requests)
         if any(c is not None for _, c in _plan_instruction_appends(
             model.pending_user_requests, model.enqueued_instruction_ids,
             enqueue_candidates,
         )):
-            self.consciousness.mutate_self_model(_add)
+            queue_after = self.loop_state.mutate(_add)
+        # Ack "queued" only for text actually in the post-drain queue: a
+        # cap-refused instruction, its same-batch duplicate, or a crash
+        # re-drain of a refused id is never told it is running as a task.
+        queued_texts = set(queue_after)
+        for idx, content in queued_reply_index.values():
+            if truncate_user_request(content) in queued_texts:
+                # Reply context only: the respond turn acks, the task answers.
+                reply_parts[idx] = f"[{QUEUED_INSTRUCTION_LABEL}] {content}"
+        self._iter_reply_context = bound_message_context(
+            reply_parts, MAX_MESSAGE_CONTEXT_CHARS,
+        )
         # Persist-before-consume (#2531 / #3184): mark read only once the
         # enqueue and the feedback fold (proposal 145) are durable; re-drains
         # dedup on the message id (#4602 / #4577) and ``feedback_id``, and the
@@ -3157,17 +2577,18 @@ class MaestroAgent:
     async def _respond_to_messages(
         self,
         message_context: str,
-        reflection: str,
+        *,
+        reply_to: str | None = None,
         session: Session | None = None,
     ) -> None:
         """Generate and send a response to Thomas's messages via Telegram.
 
-        *session* is test/reuse-only: no production loop caller passes a
-        non-None session (fix #1239 routes the reply through the
-        ``effort="low"`` off-session ``query()`` branch below rather than
-        reusing the high-effort contemplation Session A). The session-attached
-        branch is retained for the ``enable_session_reuse`` shape the
-        ``tests/test_structural_guards.py`` AST guard blesses.
+        *session* is the production ``enable_session_reuse`` path: a
+        dedicated tool-free ``respond_session`` opened (and closed) by
+        :meth:`_phase_respond_to_messages` on the ``messages`` phase, so the
+        reply never inherits another phase's transcript. Without a session
+        the reply is a bare tool-free ``query()`` on the same phase. The
+        saved reply threads *reply_to* to the message it answers.
         """
         if not message_context or not self.message_store:
             return
@@ -3178,6 +2599,8 @@ class MaestroAgent:
         for m in recent:
             if is_pre_deploy_notice(m):
                 continue
+            if is_operational_review_post(m):
+                continue
             label = "Thomas" if m.sender == "thomas" else "Maestro"
             conv_parts.append(f"[{label}] {m.content[:200]}")
         conversation_context = ""
@@ -3186,12 +2609,15 @@ class MaestroAgent:
                 "Recent conversation for context:\n" + "\n".join(conv_parts) + "\n\n"
             )
 
+        bounded_context = message_context[:MAX_MESSAGE_CONTEXT_CHARS]
         prompt = MESSAGE_RESPONSE_PROMPT.format(
-            messages=message_context[:MAX_MESSAGE_CONTEXT_CHARS],
-            reflection=reflection[:1000],
+            messages=bounded_context,
             conversation_context=conversation_context,
             max_chars=self.config.message_max_length,
         )
+        if f"[{QUEUED_INSTRUCTION_LABEL}]" in bounded_context:
+            # User turn only — the system string stays the identity prompt.
+            prompt += "\n\n" + QUEUED_INSTRUCTION_ACK_DIRECTIVE
 
         if session is not None:
             result = await query_on_session(
@@ -3207,13 +2633,9 @@ class MaestroAgent:
                     effort="low", caller="respond_to_messages", tools=[],
                 ),
                 complete_on=chars_complete(200),
-                # ``phase="contemplation"`` preserves the pre-#1239 provider
-                # routing: the reply used to ride the contemplation-tagged
-                # Session A, so under a ``[sdk] contemplation_provider`` override
-                # it still resolves to that provider instead of silently
-                # falling back to the active one. #1239 changed session/effort,
-                # not which provider serves the reply.
-                phase="contemplation",
+                # The reply routes on its own ``messages`` phase, so a
+                # ``[sdk] messages_provider`` override selects its provider.
+                phase="messages",
             )
         response_text = str(result.response).strip()
         if not response_text:
@@ -3226,64 +2648,13 @@ class MaestroAgent:
             sender="maestro",
             content=response_text,
             message_type="info",
+            reply_to=reply_to,
         )
         self.message_store.save_message(msg)
 
         await self._notify_best_effort(
             f"[Maestro] {response_text}",
             failure_log="Failed to send response to Thomas via Telegram",
-        )
-
-    def _pre_mint_generation_verdict(self) -> GenerationVerdict | None:
-        """Shared pre-mint verdict for every self-initiated plan-mint channel.
-
-        Proposal 120, Phase B. The single owner of the "may a net-new plan be
-        minted this tick?" decision for both self-initiated minters —
-        ``evolve()`` and :meth:`_implement_approved_plans` — so they no longer
-        each re-derive the backlog/theme inputs and call :func:`may_mint_plan`
-        inline.
-
-        Returns ``None`` when ``[loop] pre_mint_generation_gate_enabled`` is off,
-        without reading any plans, so the flag-off path stays free of the
-        ``get_all_plans`` read. Otherwise it assembles exactly the inputs the
-        submission-side admission gate reads — the live-work backlog depth via
-        the sanctioned ``select_live_plans`` accessor, and the obsolete-graveyard
-        theme saturation over ``generation_admission_window`` — coerces the
-        ``dict[str, object]`` metric values with the same isinstance guards the
-        submission gate applies, and returns the :func:`may_mint_plan` verdict.
-        No new threshold, zero SDK cost.
-
-        Every channel refuses on backlog saturation alone: no candidate exists
-        before the priced calls, so the candidate itself is judged at the
-        submission door's value check.
-        """
-        if not self.config.pre_mint_generation_gate_enabled:
-            return None
-        all_plans = self.memory.get_all_plans()
-        pending_count = len(select_live_plans(all_plans))
-        obsolete_plans = [p for p in all_plans if p.status == "obsolete"]
-        saturation = measure_plan_theme_saturation(
-            obsolete_plans, self.config.generation_admission_window,
-        )
-        window_total = saturation["total"]
-        themed_fraction = saturation["themed_fraction"]
-        return may_mint_plan(
-            pending_count=pending_count,
-            block_threshold=(
-                self.config.loop_pending_plan_submit_block_threshold
-            ),
-            candidate_is_self_measurement=False,
-            themed_fraction=(
-                float(themed_fraction)
-                if isinstance(themed_fraction, (int, float))
-                else 0.0
-            ),
-            theme_window_total=(
-                window_total if isinstance(window_total, int) else 0
-            ),
-            theme_fraction_threshold=(
-                self.config.generation_admission_theme_fraction
-            ),
         )
 
     def _admitted_evolution_fuel(self, now: datetime) -> FuelSelection | None:
@@ -3310,14 +2681,6 @@ class MaestroAgent:
         finally:
             self._running = False
             self._current_task = None
-
-    async def _slice_scope_rejected_plan(
-        self,
-        plan: EvolutionPlan,
-        scope_reason: str,
-    ) -> bool:
-        """Delegate to :func:`maestro.loop.implementation._slice_scope_rejected_plan`."""
-        return await implementation._slice_scope_rejected_plan(self, plan, scope_reason)
 
     async def _replan_for_scope(
         self,
@@ -3355,10 +2718,6 @@ class MaestroAgent:
     ) -> None:
         """Delegate to :func:`maestro.loop.implementation._snapshot_version`."""
         return implementation._snapshot_version(self, plan_id, snapshot, recent_tasks)
-
-    def _slice_pr_settled(self, slice_plan: EvolutionPlan) -> bool:
-        """Delegate to :func:`maestro.loop.implementation._slice_pr_settled`."""
-        return implementation._slice_pr_settled(self, slice_plan)
 
     async def _advance_slice_rollouts(self) -> None:
         """Delegate to :func:`maestro.loop.implementation._advance_slice_rollouts`."""
@@ -3429,102 +2788,9 @@ class MaestroAgent:
         )
         return True
 
-    async def _on_publication_approve(self, proposal_id: str) -> str:
-        """Approve a publication proposal from the Telegram callback.
-
-        Raises :class:`ValueError` when the proposal is missing or already
-        resolved (so the notifier's error-display path fires); returns
-        ``"approved"`` on success, ``"ignored"`` when the lock-checked
-        update bailed because the proposal vanished or another surface
-        resolved it between the status-check and the update.
-        """
-        proposal = self.memory.get_proposal(proposal_id)
-        if proposal is None or proposal.status != "pending_approval":
-            logger.warning(
-                "Telegram pub_approve ignored: proposal %s not "
-                "pending_approval",
-                proposal_id,
-            )
-            raise ValueError(
-                f"proposal {proposal_id} not pending_approval"
-            )
-        now = datetime.now(UTC).isoformat()
-        if not self.memory.update_proposal_status(
-            proposal_id, "approved",
-            expect_status="pending_approval",
-            reviewed_at=now,
-        ):
-            logger.warning(
-                "Telegram pub_approve: proposal %s lost the lock-checked "
-                "race or disappeared during update",
-                proposal_id,
-            )
-            return "ignored"
-        try:
-            self.journal.record_event(
-                content=(
-                    f"Publication proposal {proposal_id} approved: "
-                    f"{proposal.proposed_name}"
-                ),
-                entry_type="milestone",
-                triggered_by=f"publication:{proposal_id}",
-            )
-        except Exception:
-            logger.warning(
-                "Failed to journal approval milestone for proposal %s",
-                proposal_id, exc_info=True,
-            )
-        return "approved"
-
-    async def _on_publication_reject(self, proposal_id: str) -> str:
-        """Reject a publication proposal from the Telegram callback.
-
-        Same error semantics as :meth:`_on_publication_approve`.
-        """
-        proposal = self.memory.get_proposal(proposal_id)
-        if proposal is None or proposal.status != "pending_approval":
-            logger.warning(
-                "Telegram pub_reject ignored: proposal %s not "
-                "pending_approval",
-                proposal_id,
-            )
-            raise ValueError(
-                f"proposal {proposal_id} not pending_approval"
-            )
-        now = datetime.now(UTC).isoformat()
-        reason = "Rejected via Telegram"
-        if not self.memory.update_proposal_status(
-            proposal_id, "rejected",
-            expect_status="pending_approval",
-            rejection_reason=reason,
-            reviewed_at=now,
-        ):
-            logger.warning(
-                "Telegram pub_reject: proposal %s lost the lock-checked "
-                "race or disappeared during update",
-                proposal_id,
-            )
-            return "ignored"
-        try:
-            self.journal.record_event(
-                content=(
-                    f"Publication proposal {proposal_id} rejected "
-                    f"({proposal.proposed_name}): {reason}"
-                ),
-                entry_type="realization",
-                triggered_by=f"publication:{proposal_id}",
-            )
-        except Exception:
-            logger.warning(
-                "Failed to journal rejection for proposal %s",
-                proposal_id, exc_info=True,
-            )
-        return "rejected"
-
     async def _process_rejected_plans(
         self,
         session: Session | None = None,
-        self_model_session: Session | None = None,
     ) -> None:
         """Learn from newly rejected plans that haven't been processed yet.
 
@@ -3538,20 +2804,10 @@ class MaestroAgent:
 
         When *session* is provided, every classifier call inside
         :meth:`EvolutionEngine.learn_from_rejection` is dispatched on
-        that session — the caller owns its lifecycle. *self_model_session*
-        is the separate high-effort session the self-model update runs on
-        (opened alongside the classifier session by
-        :func:`maestro.loop.rejection_sessions.rejection_sessions`);
-        ``None`` leaves that update on its documented one-shot ``query()``
-        arm.
-
-        Both sessions are shared across the whole batch, so the self-model
-        session accumulates one full self-model JSON turn per plan. The
-        bound is the batch size: every plan reached here is stamped
-        :meth:`Memory.mark_rejection_learned` and never re-enters, and the
-        phase runs each iteration, so the batch is the plans rejected since
-        the previous run — a handful in steady state, larger only when a
-        first run drains a standing backlog.
+        that session (opened by
+        :func:`maestro.loop.rejection_sessions.rejection_sessions`) — the
+        caller owns its lifecycle; ``None`` leaves the classifier on its
+        documented one-shot ``query()`` arm.
         """
         rejected = [
             p for p in self.memory.get_all_plans()
@@ -3563,7 +2819,6 @@ class MaestroAgent:
             reason = plan.rejection_reason or "No reason provided"
             await self.evolution.learn_from_rejection(
                 plan, reason, session=session,
-                self_model_session=self_model_session,
             )
             self.memory.mark_rejection_learned(plan.plan_id)
             try:
@@ -3574,16 +2829,14 @@ class MaestroAgent:
     def _file_reference_exists(self, rel_path: str) -> bool:
         """Return whether *rel_path* resolves to an existing in-workspace file.
 
-        The existence-only half of :meth:`_check_issue_preconditions`'s per-path
-        probe, factored out so the traversal guard (#1882) is shared, not
-        duplicated. An LLM-supplied path string is untrusted and may carry
+        The existence-only half of :meth:`_file_reference_present`'s per-path
+        probe, kept separate so the traversal guard (#1882) reads on its own. An LLM-supplied path string is untrusted and may carry
         ``..`` traversal segments (the extractor does not reject them), so the
         joined path is re-anchored inside the workspace before the existence
         probe. A reference that escapes the workspace, cannot be resolved, or
         does not exist on disk returns ``False`` — "not a real file in the
         tree". Unlike :meth:`_file_reference_present` this does *not*
-        ``ast.parse`` the file: it is the on-disk-existence predicate the
-        premise-accuracy leading indicator counts references against (#2304).
+        ``ast.parse`` the file: it is the on-disk-existence predicate alone.
         """
         full = self.config.workspace / rel_path
         try:
@@ -3602,10 +2855,8 @@ class MaestroAgent:
         inside the workspace (traversal guard, #1882) and confirms the file
         exists on disk — then adds an ``ast.parse`` check on its content.
         Returns ``False`` when the path escapes the workspace, is
-        missing/unreadable, or contains a syntax error. Shared by
-        :meth:`_check_issue_preconditions` and
-        :meth:`_missing_file_references` so both apply the identical
-        containment guard, existence probe, and parse check.
+        missing/unreadable, or contains a syntax error. Read by
+        :meth:`_missing_file_references` for the advisory premise report.
         """
         if not self._file_reference_exists(rel_path):
             return False
@@ -3616,23 +2867,6 @@ class MaestroAgent:
         except (SyntaxError, UnicodeDecodeError, OSError):
             return False
         return True
-
-    def _check_issue_preconditions(self, task_text: str) -> bool:
-        """Check that Python files referenced in *task_text* exist and parse.
-
-        Returns ``True`` when no file paths are found (nothing to verify)
-        or when all discovered paths exist on disk and ``ast.parse``
-        succeeds on their content. Returns ``False`` if any referenced
-        file is missing, unreadable, or contains a syntax error — a
-        signal that the issue landscape has drifted from the current
-        source tree. The containment + existence half of each per-path probe
-        (including the #1882 traversal guard) is shared with the premise-
-        accuracy indicator via :meth:`_file_reference_exists`.
-        """
-        paths = _extract_file_paths(task_text)
-        if not paths:
-            return True
-        return all(self._file_reference_present(rel_path) for rel_path in paths)
 
     def _missing_file_references(self, goal: str) -> list[str]:
         """Return the ``.py`` paths in *goal* that are absent from the tree.
@@ -3683,27 +2917,16 @@ class MaestroAgent:
             lines.append(f"- … and {overflow} more not shown")
         return "\n".join(lines)
 
-    async def generate_task(
-        self,
-        session: Session | None = None,
-    ) -> None:
-        """Maintain the candidate-task queue (prune / edit / enqueue).
-
-        Delegating shim (068 step 2) — the body lives in
-        :meth:`maestro.loop.task_generation.TaskGenerator.generate_task`.
-        """
-        await self._task_generator.generate_task(session)
-
     def _has_runnable_work(self) -> bool:
         """Return True when ``_run_task_phase`` has anything to do this iteration.
 
-        Reads ``pending_user_requests`` + ``pending_pr_requests`` off the
-        self-model (already in memory most calls) and the head of the
+        Reads ``pending_user_requests`` + ``pending_pr_requests`` off
+        ``loop_state.json`` and the head of the
         on-disk task queue. Returns ``False`` only when all three sources
         are empty — letting ``_phase_will_run`` skip the phase entirely so
         a fresh restart with nothing pending stays quiet.
         """
-        model = self.consciousness.load_self_model()
+        model = self.loop_state.load()
         if model.pending_user_requests:
             return True
         if model.pending_pr_requests:
@@ -3996,7 +3219,7 @@ class MaestroAgent:
         path; a user-request task that merely *references* a PR bypasses them
         and gets serviced even when git already shows the PR landed (#2579 was
         checked four times across four user-channel tasks). This closes that
-        channel: extract the first ``#NNNN`` / ``PR NNNN`` reference from *goal*
+        channel: pick the first real PR reference in *goal* (see below)
         and read merge-truth through the shared :meth:`is_pr_settled` chokepoint
         (proposal 087) — one provenance-stamped
         :class:`~maestro.pr_facts.MergeTruth` whose ``settled`` is exactly
@@ -4014,15 +3237,27 @@ class MaestroAgent:
         fresh refs rather than a lagging tree, which would both *miss* an
         already-landed PR and hand the SDK a *phantom conflict* to re-resolve
         (the engine of the remediation-monoculture lap). The read is scoped to
-        goals that actually name a PR (after the regex match) so a PR-less goal
-        pays no git cost.
+        goals that actually name a PR, so a goal with no ``#N`` / PR reference
+        pays no git or host cost; a goal whose first reference is a bare ``#N``
+        the host classifies as an issue pays one host classification call and
+        no git cost (a bare reference confirmed as a PR, or one the host cannot
+        classify, proceeds to the read).
+
+        Only a real PR reference is read (#4761): an explicit ``PR #N`` /
+        ``PR N`` / ``/pull/N`` form counts without a host call, while a bare
+        ``#N`` — which may name an issue — counts only when
+        ``code_host.is_pull_request`` does not answer ``False`` (an unknown
+        ``None`` keeps the conservative read). A ``/pull/N`` URL is explicit only
+        when it names this repo; another repository's URL is skipped. The
+        goal's first reference is its subject: when that is a bare ``#N`` the
+        host calls an issue, a PR cited later is only context, so no
+        merge-truth read is made and the issue request is serviced.
 
         Pure read of merge-truth — zero SDK cost.
         """
-        match = _PR_REFERENCE_PATTERN.search(goal)
-        if match is None:
+        pr_num = self._first_real_pr_reference(goal)
+        if pr_num is None:
             return None
-        pr_num = int(match.group(1))
         # Centralized observation (proposal 087): one provenance-stamped
         # MergeTruth decides the stand-down. ``settled`` folds together the
         # merged and the closed-unmerged forks; ``is_pr_settled`` performs its
@@ -4034,6 +3269,23 @@ class MaestroAgent:
         # so the downstream conflict assessment sees fresh refs, not a stale
         # base.
         self._fetch_origin_and_fast_forward()
+        return None
+
+    def _first_real_pr_reference(self, goal: str) -> int | None:
+        """The PR that is *goal*'s subject: its first reference, when that is
+        an explicit PR form or a bare ``#N`` the host does not classify as a
+        non-PR (#4761). A first reference the host calls an issue makes the
+        issue the subject, so a PR cited after it is context, never read."""
+        candidates = pr_reference_candidates(
+            goal, self.config.work_target().github_repo,
+        )
+        if not candidates:
+            return None
+        number, explicit = candidates[0]
+        if explicit:
+            return number
+        if self.evolution.code_host.is_pull_request(number) is not False:
+            return number
         return None
 
     def _fetch_origin_and_fast_forward(self) -> None:
@@ -4377,11 +3629,19 @@ class MaestroAgent:
             findings, scan_ok = _fetch_eligible_overflow_findings(code_host, n)
             return len(findings) if scan_ok else 1
 
+        def _thread_count(n: int) -> int:
+            # Record whether this scan failed beside the count it produced,
+            # so ``_thread_scan_failed`` answers from the same host read the
+            # cached readiness carries rather than a fresh, divergent probe.
+            count, scan_ok = scan_eligible_threads(code_host, n)
+            self._thread_scan_failed_memo[n] = not scan_ok
+            return count
+
         readiness = _observe_pr_readiness(
             pr_num,
             merge_truth=self.is_pr_settled,
             ci_oracle=lambda _n: ci_state_from_conclusion(check_conclusion),
-            thread_oracle=self.evolution.count_eligible_threads_fail_safe,
+            thread_oracle=_thread_count,
             overflow_oracle=_overflow_count,
             merge_block_oracle=lambda n: self._observe_pr_merge_block_reason(
                 n, pr_branch, check_conclusion,
@@ -4521,11 +3781,49 @@ class MaestroAgent:
         the owed-act map under ``[loop] owed_act_binding_enabled``, and asks
         :func:`~maestro.wip_primacy.select_task_focus`. Zero SDK cost; the
         enumeration snapshot and the readiness memo keep both consults cheap.
+
+        While ``[loop] pr_remediation_lap_budget > 0`` (route_feedback's own
+        stand-down gate) the escalation stand-down set is read once and passed
+        on, so a PR handed off under a stand-down does not own the slot unless
+        the review-thread carve-out would still service it.
         """
         states = self._open_owned_pr_states(strict=False)
+        stood_down: frozenset[int] = (
+            frozenset(active_standdown_prs(self.escalation_standdowns))
+            if self.config.pr_remediation_lap_budget > 0
+            else frozenset()
+        )
         return gather_task_focus(
             states, self.observe_pr_readiness, owed_act_binding(self.config),
+            stood_down=stood_down,
+            thread_carveout_live=self.config.tend_bug_comments_enabled,
+            thread_scan_failed=self._thread_scan_failed,
         )
+
+    def _thread_scan_failed(self, pr_number: int) -> bool:
+        """Did the review-thread scan behind *pr_number*'s readiness fail?
+
+        Answers from ``self._thread_scan_failed_memo``, written by the same
+        thread read :meth:`observe_pr_readiness` caches, so the probe and the
+        cached ``unresolved_threads`` count always agree for the iteration.
+        Only when no readiness observation recorded it does this fall back
+        to one strict read, memoized under the same lifecycle.
+        """
+        cached = self._thread_scan_failed_memo.get(pr_number)
+        if cached is not None:
+            return cached
+        try:
+            self.evolution.code_host.get_pr_review_threads_strict(pr_number)
+        except VCSError:
+            logger.info(
+                "PR #%d review-thread scan failed; a stood-down PR releases "
+                "the WIP slot", pr_number,
+            )
+            failed = True
+        else:
+            failed = False
+        self._thread_scan_failed_memo[pr_number] = failed
+        return failed
 
     def _open_owned_pr_states(self, *, strict: bool) -> dict[str, PrMergeState]:
         """Return the per-iteration open own ``maestro/evolve/*`` PR snapshot.
@@ -4570,14 +3868,14 @@ class MaestroAgent:
         ``THREADS_UNRESOLVED`` blocker the loop can clear itself). The
         ``and`` short-circuits on the flag: with ``wip_primacy_enabled`` off the
         ``_current_task_focus`` probe (a ``gh pr list`` + per-PR readiness
-        observation) is never called, so the flag-off path stays free.
+        observation) is never called, so the flag-off path stays free. A PR
+        under an escalation stand-down owns the slot only while it carries an
+        unanswered review thread (see :meth:`_current_task_focus`).
 
         Consumed by the head-of-chain minters that must defer to owned work:
-        the audit→directive bridge in :meth:`_audit_self_model`, evolution-PR
-        minting in :meth:`_implement_approved_plans`, and :meth:`evolve`'s propose/submit tail. None of
-        them author the finish-this-PR directive — that stays
-        the sole province of the ``wip_primacy`` gate (``task_gates.py``); this
-        predicate only tells them whether to stand down.
+        evolution-PR minting in :meth:`_implement_approved_plans` and
+        :meth:`evolve`'s propose/submit tail. Neither authors a finish-this-PR
+        note; this predicate only tells them whether to stand down.
         """
         return self.config.wip_primacy_enabled and isinstance(
             self._current_task_focus(), TendOwnedPR,
@@ -4697,7 +3995,7 @@ class MaestroAgent:
         """Prepend the host-verdict *note* to *summary* and *key_findings*.
 
         ``summary`` keeps its 500-char cap. ``key_findings`` may be ``None`` or
-        empty (``_distill_findings`` can return ``None``), in which case the
+        empty (``distill_task_findings`` returns ``None`` with no steps), in which case the
         note alone becomes the findings. Pure/sync so the framing branches are
         unit-testable without driving a full ``run()`` (#2457).
         """
@@ -4835,7 +4133,7 @@ class MaestroAgent:
         """Delegate to :meth:`PrRemediationController._mechanical_standdown_verdict`."""
         return self._pr_remediation._mechanical_standdown_verdict(entry)
 
-    def _dispose_mechanical_standdown(self, model: SelfModel) -> bool:
+    def _dispose_mechanical_standdown(self, model: LoopState) -> bool:
         """Delegate to :meth:`PrRemediationController._dispose_mechanical_standdown`."""
         return self._pr_remediation._dispose_mechanical_standdown(model)
 
@@ -4903,26 +4201,12 @@ class MaestroAgent:
         cycle moves net ``pending_review`` rather than re-lapping an
         externally-addressed PR. Self-extinguishes on one owned act in-window.
         """
-        model = self.consciousness.load_self_model()
+        model = self.loop_state.load()
         source: TaskSource
         goal: str
         linked_question: str | None = None
         pr_branch: str | None = None
-        # Only queued tasks currently carry binding success criteria; the
-        # external-request schemas (``pending_user_requests`` /
-        # ``pending_pr_requests``) are bare ``list[str]`` and have no
-        # criteria channel. Forward whatever the queued entry recorded so
-        # the criteria-anchored outcome classification path in
-        # :meth:`run` is reachable from the only production task entry
-        # point.
-        acceptance_criteria: list[str] | None = None
-        # Only queued tasks carry the conscious-access citation (proposal 130);
-        # the external-request / remediation paths have no queued-task
-        # provenance and leave these ``None``. Forwarded to :meth:`run` from the
-        # queue-head branch so the citation rides onto the completed
-        # ``TaskRecord``.
-        workspace_moment_id: str | None = None
-        workspace_item_ids: list[str] | None = None
+        reply_source: str | None = None
         queue_head_fallthrough = False
         # Resolve which ``pending_pr_requests`` entry (if any) takes this slot
         # *before* the selection chain so the chain stays a flat if/elif/else
@@ -4949,8 +4233,9 @@ class MaestroAgent:
         # never calls it and stays byte-identical to today.
         #
         # The cap diverts only to an *existing* queue head (#4047): with an
-        # empty queue (e.g. ``self_directed_tasks_enabled = false``) there is
-        # nothing to divert to, and engaging it would starve remediation.
+        # empty queue (the queue has no writer since self-directed generation
+        # was retired) there is nothing to divert to, and engaging it would
+        # starve remediation.
         cap_engaged = (
             self._remediation_streak_capped()
             and self.task_queue.head() is not None
@@ -4986,11 +4271,16 @@ class MaestroAgent:
             and pr_index > 0
             and self._owned_act_drought_active()
         )
+        # Set only by the operator-instruction drain, so the no-plan-filing
+        # notice (#4759) never reaches a legacy branch-less PR-request row.
+        from_user_request = False
         if model.pending_user_requests:
-            if (req := self.consciousness.dequeue_user_request()) is None:
+            if (req := self.loop_state.dequeue_user_request()) is None:
                 return
-            goal = req
+            goal = req.request
+            reply_source = req.source_message_id
             source = "external"
+            from_user_request = True
             # Not remediation: resets the streak.
             self._consecutive_remediation = 0
             # Human-PR-message routing (proposal 091): when the drained message
@@ -5058,7 +4348,7 @@ class MaestroAgent:
             if unheld_index is None:
                 queue_head_fallthrough = True
             else:
-                live = self.consciousness.dequeue_pr_request(
+                live = self.loop_state.dequeue_pr_request(
                     model.pending_pr_requests[unheld_index])
                 if live is None:  # vanished (#4403)
                     return
@@ -5078,15 +4368,10 @@ class MaestroAgent:
 
         if queue_head_fallthrough:
             head = self.task_queue.pop_head()
-            if head is None or drop_failed_branch_head(
-                self, head,
-            ):
+            if head is None:
                 return
             goal = head.goal
             linked_question = head.linked_question
-            acceptance_criteria = head.acceptance_criteria
-            workspace_moment_id = head.workspace_moment_id
-            workspace_item_ids = head.workspace_item_ids
             source = "self_directed"
             # Queue-head tasks are non-remediation; reset the streak so the
             # cap measures only *consecutive* remediation slots.
@@ -5131,14 +4416,13 @@ class MaestroAgent:
         # the drift rather than dropping the goal. It rides the advisory
         # ``context`` channel, NOT the ``goal`` string: ``goal`` is recorded
         # verbatim as ``TaskRecord.goal`` and feeds the goal-shape sensors
-        # (``classify_task_shape`` → ``format_task_shape_summary`` /
-        # ``predict_task_outcome``), and the report boilerplate's word
+        # (``classify_task_shape`` → ``predict_task_outcome``), and the report boilerplate's word
         # "create" would flip the recorded shape to ``construction``,
         # durably skewing the self-measurement instruments. ``context``
         # reaches the same planner (``decompose`` / ``replan``) but is never
-        # recorded. Issue-citing goals keep their generation-time
-        # ``terrain_exhaustion`` drop; this closes the gap for self-directed
-        # goals that cite no issue number (#2336).
+        # recorded. No generation-time premise drop remains, so this
+        # advisory report is the only premise check a legacy self-directed
+        # queue head gets (#2336).
         task_context: str = source
         if source == "self_directed":
             premise_report = self._build_premise_report(goal)
@@ -5148,17 +4432,34 @@ class MaestroAgent:
                     "goal (references files missing from the tree)",
                 )
                 task_context = f"{source}\n\n{premise_report}"
-        record = await self.run(
-            goal,
-            context=task_context,
-            source=source,
-            linked_question=linked_question,
-            pr_branch=pr_branch,
-            acceptance_criteria=acceptance_criteria,
-            workspace_moment_id=workspace_moment_id,
-            workspace_item_ids=workspace_item_ids,
-            defer_persist=defer_persist,
-        )
+        elif from_user_request and pr_branch is None:
+            # Tell an operator task the truth about the evolve path (#4759);
+            # advisory context only, so ``goal`` stays untouched.  Only the
+            # user-request drain: a PR-remediation drain (``pr_branch`` set)
+            # is told to fix its own evolve branch, which the frozen notice
+            # would contradict.  ``context`` reaches only the planner
+            # (``decompose`` / ``replan``), not the step executor; the hard
+            # backstops are the costume refusal in the send tools and the
+            # ``_EVOLVE_BRANCH_DENY`` action gate.
+            task_context = f"{source}\n\n{TASK_NO_PLAN_FILING_NOTICE}"
+            if (
+                self.config.loop_evolve_every <= 0
+                or not self.config.loop_implementation_enabled
+            ):
+                task_context = f"{task_context}\n\n{EVOLVE_FROZEN_NOTICE}"
+        # Thread the task's send_message_to_thomas replies to the instruction.
+        self.executor.set_message_reply_to(reply_source)
+        try:
+            record = await self.run(
+                goal,
+                context=task_context,
+                source=source,
+                linked_question=linked_question,
+                pr_branch=pr_branch,
+                defer_persist=defer_persist,
+            )
+        finally:
+            self.executor.set_message_reply_to(None)
 
         await finish_task_phase(
             self, record, predicted_outcome, goal=goal, pr_branch=pr_branch,
@@ -5276,16 +4577,14 @@ class MaestroAgent:
     #
     # Every ``_LOOP_PHASES`` member's runner, dispatched by one lookup in
     # the data-driven ``self._phase_runners`` table.
-    # The persistent-session phases (``_phase_contemplate`` /
-    # ``_phase_evolve`` / ``_phase_curate_pending_plans``) share the promoted
-    # ``self._session_a`` / ``self._session_b`` the loop threads across
-    # phases. Every runner shares the ``(self, *, iteration: int) ->
+    # The persistent-session phases (``_phase_evolve`` /
+    # ``_phase_curate_pending_plans``) share the promoted ``self._session_b``
+    # the loop threads across phases. Every runner shares the ``(self, *, iteration: int) ->
     # None`` signature so the dispatch can call any of them uniformly; only
     # ``_phase_tend_evolution_prs`` (its ``_reconcile_settled_tend_prs`` tail),
     # ``_phase_check_merged_plans`` (its ``_reconcile_settled_merge_check``
-    # tail), ``_phase_audit_self_model`` (forwarded to ``_audit_self_model``),
-    # and ``_phase_contemplate`` (forwarded to ``contemplate``) use
-    # ``iteration``.
+    # tail) and ``_phase_audit_self_model`` (forwarded to
+    # ``_audit_self_model``) use ``iteration``.
     # ``REGISTERED_PHASE_NAMES`` in ``maestro/loop/phases.py`` pins the set
     # and its order.
     # ------------------------------------------------------------------
@@ -5302,7 +4601,7 @@ class MaestroAgent:
         )
 
     async def _phase_process_messages(self, *, iteration: int) -> None:
-        self._iter_message_context = await self._process_messages()
+        await self._process_messages()
 
     async def _phase_tend_evolution_prs(self, *, iteration: int) -> None:
         # PR tending is purely mechanical — fetch,
@@ -5353,271 +4652,67 @@ class MaestroAgent:
             tend_result, iteration,
         )
 
-    async def _phase_attend(self, *, iteration: int) -> None:
-        # Conscious-access workspace, observation only (proposal 130). A zero-SDK
-        # phase gated on ``conscious_workspace_observe_enabled``: it gathers
-        # candidates from facts this iteration has *already* materialised,
-        # assembles exactly one immutable ``ConsciousMoment``, and appends one
-        # episode to the ledger. It reaches no host, git or subprocess seam, and
-        # injects the moment nowhere — no prompt changes, no decision changes, no
-        # gate consults it. Attention is not authorization.
-        now = datetime.now(UTC).isoformat()
-        self_model = self.consciousness.load_self_model()
-        # ``self._iter_diag_snapshot`` is built once per fresh iteration for the
-        # status update and reused here; ``None`` on a cold mid-iteration resume,
-        # in which case the diagnostic adapter is skipped and the gap is declared
-        # a blind spot below.
-        snapshot = self._iter_diag_snapshot
-        audit_result = self.memory.get_most_recent_audit()
-        task_records = self.memory.get_recent_tasks()
-        live_plans = self.memory.get_live_plans()
-        queued_tasks = self.task_queue.load()
-        # The ninth candidate owner: reflection bets the calibration oracle has
-        # already scored (the adapter admits only ``measured`` verdicts).
-        scored_bets = workspace_candidates.load_prediction_verdict_inputs(
-            self.predictions,
-        )
-        # What this observe-only pass did not sample, declared rather than
-        # silently omitted; the vocabulary is owned by the adapter module.
-        blind_spots = workspace_candidates.declare_blind_spots(
-            snapshot=snapshot,
-            audit_result=audit_result,
-            scored_bets=scored_bets,
-        )
+    async def _run_smoke_probe(self) -> None:
+        """Deploy smoke's one SDK round trip: a tool-free, session-attached
+        ``smoke_probe`` turn.
 
-        candidates = workspace_candidates.gather_candidates(
-            self_model=self_model,
-            snapshot=snapshot,
-            audit_result=audit_result,
-            task_records=task_records,
-            now=now,
-            task_focus=None,
-            live_plans=live_plans,
-            queued_tasks=queued_tasks,
-            queue_cap=self.config.task_queue_max,
-            burn_rate_throttle_active=self.burn_rate_throttle_active,
-            maintenance_mode_active=self.maintenance_mode_active,
-            throttle_entered_at=self.budget_throttle_entered_at,
-            scored_bets=scored_bets,
+        Any error propagates (the caller classifies transient ones); an
+        empty reply raises a non-transient :class:`SDKError`. The session is
+        always disconnected; a disconnect failure propagates too, except that
+        a failing turn's own error is re-raised over it (chained) so the
+        caller still classifies the original.
+        """
+        session = await create_session(
+            system=self.consciousness.get_identity_prompt(),
+            options=QueryOptions(tools=[], caller="smoke_probe"),
         )
-
-        # Predecessor link + continuity kind, classified honestly (step 7):
-        # no predecessor -> genesis; else this process's startup reported a crash
-        # -> crash_gap (one-shot); else the predecessor is the restored active
-        # moment -> linked; else the loop ran without recording -> disabled_interval.
-        recent = self.conscious_episodes.read_recent(1)
-        predecessor = recent[0] if recent else None
-        predecessor_id: str | None
-        predecessor_source_refs: frozenset[tuple[str, str]]
-        continuity: conscious_workspace.ContinuityKind
-        if predecessor is None:
-            predecessor_id = None
-            predecessor_source_refs = frozenset()
-            continuity = "genesis"
-        else:
-            predecessor_id = predecessor.moment.moment_id
-            predecessor_source_refs = frozenset(
-                (item.source_kind, item.source_ref)
-                for item in predecessor.moment.items
+        try:
+            result = await query_on_session(
+                session, "Reply with OK.", caller="smoke_probe",
             )
-            if self._pending_crash_gap:
-                continuity = "crash_gap"
-            elif predecessor_id == self._active_conscious_moment_id:
-                continuity = "linked"
-            else:
-                continuity = "disabled_interval"
-        # Self-extinguishing: the crash marker is consumed on the first ``attend``
-        # of the process regardless of branch, so it never re-fires.
-        self._pending_crash_gap = False
-
-        moment = conscious_workspace.assemble_moment(
-            candidates,
-            assembled_at=now,
-            permission_summary=_CONSCIOUS_PERMISSION_SUMMARY,
-            blind_spots=blind_spots,
-            predecessor_id=predecessor_id,
-            continuity=continuity,
-            predecessor_source_refs=predecessor_source_refs,
-        )
-        # ``receipts`` / ``cited_task_ids`` / ``cited_plan_ids`` belong to later
-        # wiring (broadcast, decision citation); they land empty now so the ledger
-        # row shape is settled. One clock read serves both the moment's
-        # ``assembled_at`` and the episode's ``recorded_at``.
-        episode = conscious_workspace.ConsciousEpisode(
-            moment=moment,
-            receipts=(),
-            cited_task_ids=(),
-            cited_plan_ids=(),
-            recorded_at=now,
-        )
-        self.conscious_episodes.append(episode)
-        self._active_conscious_moment_id = moment.moment_id
-        # Retain the full moment for this iteration's broadcast (proposal 130) and
-        # reset the per-moment receipt list; ``_broadcast_moment_prefix`` renders
-        # from this object and appends a receipt per delivered consumer.
-        self._active_conscious_moment = moment
-        self._active_broadcast_receipts = []
-        # Reset the per-iteration cited-plan and cited-task accumulators
-        # (proposal 130) alongside the receipt list, so a plan or task citing the
-        # *previous* moment never leaks into this moment's finalized episode.
-        self._active_cited_plan_ids = []
-        self._active_cited_task_ids = []
-
-    def _resolve_active_moment(
-        self,
-    ) -> conscious_workspace.ConsciousMoment | None:
-        """Return this iteration's active moment, or ``None`` (proposal 130).
-
-        Prefers the in-memory ``self._active_conscious_moment`` retained by
-        ``_phase_attend``; falls back to reconstructing it from the episode ledger
-        (``read_recent(1)``) when the in-memory moment is gone but its id was
-        restored into ``self._active_conscious_moment_id`` on a cold mid-iteration
-        resume, and only when the newest ledger row corroborates that id. Returns
-        ``None`` when neither source yields a moment — and, when no id is restored,
-        never touches the ledger. Shared by ``_broadcast_moment_prefix`` (per-consumer
-        delivery) and ``_finalize_conscious_episode`` (end-of-iteration persistence).
-        """
-        moment = self._active_conscious_moment
-        if moment is None and self._active_conscious_moment_id is not None:
-            recent = self.conscious_episodes.read_recent(1)
-            if recent and recent[0].moment.moment_id == self._active_conscious_moment_id:
-                moment = recent[0].moment
-        return moment
-
-    def _deliver_moment_to_consumer(
-        self, consumer: conscious_workspace.ConsumerName,
-    ) -> tuple[str, conscious_workspace.ConsciousMoment, frozenset[str]] | None:
-        """Render + deliver the active moment to *consumer*, or ``None`` (proposal 130).
-
-        The sole reader of ``conscious_workspace_broadcast_enabled`` and the sole
-        writer of ``self._active_broadcast_receipts`` this increment. Off, or with
-        no active moment, returns ``None`` so the caller can fall back to its
-        byte-identical no-broadcast path. On, it resolves the active moment via
-        :meth:`_resolve_active_moment` (the in-memory moment, falling back to a
-        ledger reconstruction on a cold mid-iteration resume), renders it via
-        :func:`conscious_workspace.render_active_moment`, and records one
-        :class:`~maestro.conscious_workspace.BroadcastReceipt` proving delivery.
-        Returns ``(block, moment, visible_item_ids)`` where *visible_item_ids* is
-        the admitted set the consumer actually saw — the moment's item ids **minus**
-        the ids :func:`~maestro.conscious_workspace.render_active_moment` withheld —
-        so a citation filter keyed off it can never accept a redacted id the
-        consumer never saw. Advisory only: the block is prompt text and consults no
-        gate.
-        """
-        if not self.config.conscious_workspace_broadcast_enabled:
-            return None
-        moment = self._resolve_active_moment()
-        if moment is None:
-            return None
-        block, redacted_item_ids = conscious_workspace.render_active_moment(
-            moment, consumer,
-        )
-        self._active_broadcast_receipts.append(
-            conscious_workspace.build_broadcast_receipt(
-                moment=moment,
-                consumer=consumer,
-                delivered_at=datetime.now(UTC).isoformat(),
-                redacted_item_ids=redacted_item_ids,
-            ),
-        )
-        # The consumer-visible admitted ids come from the single visibility owner
-        # (proposal 130), the same rule ``validate_citation`` re-derives — never a
-        # hand-rolled second copy — so the set handed to a producer and the set the
-        # citation guard checks against can never drift.
-        visible = conscious_workspace.visible_item_ids(moment, consumer)
-        return block, moment, visible
-
-    def _broadcast_moment_prefix(
-        self, consumer: conscious_workspace.ConsumerName,
-    ) -> str:
-        """Return the active moment rendered for *consumer*, or ``""`` (proposal 130).
-
-        Thin block-only wrapper over :meth:`_deliver_moment_to_consumer` for the
-        callers that need only the prompt prefix (contemplation and task
-        execution). Off, or with no active moment,
-        returns the empty string so the caller's prompt is byte-identical to
-        today's; on, returns the rendered block (and, as a side effect of the
-        delegate, records the delivery receipt). Advisory only.
-        """
-        delivery = self._deliver_moment_to_consumer(consumer)
-        return delivery[0] if delivery is not None else ""
-
-    def _finalize_conscious_episode(self) -> None:
-        """Persist this iteration's collected broadcast receipts (proposal 130).
-
-        Zero-SDK, advisory/observation-only — consults no gate and grants no
-        capability. Called once at the iteration-completion seam. No-op when the
-        broadcast flag is off or no receipt was collected this iteration, so with
-        broadcast off nothing new is written and every state write stays
-        byte-identical to today's. Otherwise it resolves the active moment via
-        :meth:`_resolve_active_moment` (returning if it is ``None``) and appends one
-        :class:`~maestro.conscious_workspace.ConsciousEpisode` carrying that moment
-        and the collected receipts, then clears the per-iteration receipt list. The
-        finalized row is an append-only *supersede* of the ``attend``-time bootstrap
-        row: it shares that row's ``moment_id``, so the next ``attend``'s predecessor
-        read (``read_recent(1)``) still returns the correct moment. ``cited_plan_ids``
-        lists the plans that cited this moment (proposal 130), order-preserved and
-        de-duplicated from ``self._active_cited_plan_ids`` (empty when no plan cited
-        it); ``cited_task_ids`` mirrors it for the tasks that cited this moment,
-        drained the same way from ``self._active_cited_task_ids`` (empty when no
-        task cited it).
-        """
-        if not self.config.conscious_workspace_broadcast_enabled:
-            return
-        if not self._active_broadcast_receipts:
-            return
-        moment = self._resolve_active_moment()
-        if moment is None:
-            return
-        episode = conscious_workspace.ConsciousEpisode(
-            moment=moment,
-            receipts=tuple(self._active_broadcast_receipts),
-            cited_task_ids=tuple(dict.fromkeys(self._active_cited_task_ids)),
-            cited_plan_ids=tuple(dict.fromkeys(self._active_cited_plan_ids)),
-            recorded_at=datetime.now(UTC).isoformat(),
-        )
-        self.conscious_episodes.append(episode)
-        self._active_broadcast_receipts = []
-        self._active_cited_plan_ids = []
-        self._active_cited_task_ids = []
+            if not str(result.response).strip():
+                raise SDKError(
+                    "smoke probe returned an empty reply",
+                    category=ErrorCategory.UNKNOWN,
+                )
+        except BaseException as turn_exc:
+            await _disconnect_preserving(session, turn_exc)
+            raise
+        await disconnect_session(session)
 
     async def _phase_respond_to_messages(self, *, iteration: int) -> None:
-        # Replies MUST run at ``effort="low"``: never reuse the high-effort
-        # Session A, whose ``effort="high"`` a follow-up turn inherits (fix
-        # #1239); no session takes the low-effort one-shot branch. Pre-deploy
-        # notices are never replied to.
-        await self._respond_to_messages(
-            self._iter_reply_context,
-            self._iter_reflection,
-        )
-
-    async def _phase_execute_approved_publications(
-        self, *, iteration: int,
-    ) -> None:
-        # Zero-SDK-cost executor for proposal 033.
-        # Reuses the evolution engine's CodeHost
-        # so ``gh`` calls share one configured
-        # workspace and timeouts. Smoke + the
-        # publication_enabled flag are already
-        # gated by ``_phase_will_run``; if we got
-        # here, it's safe to run the pipeline.
-        from maestro.publication import Publisher
-
-        publisher = Publisher(
-            memory=self.memory,
-            journal=self.journal,
-            notifier=self.notifier,
-            host=self.evolution.code_host,
-            config=self.config,
-            shutdown_event=self._ensure_shutdown_event(),
-        )
-        await publisher.tick()
+        # The reply rides its own tool-free ``respond_session`` (never a
+        # loop session, so it inherits no other phase's transcript) under
+        # session reuse, else a bare call; pre-deploy notices are never
+        # replied to. A disconnect failure propagates (fail loud),
+        # but never masks the turn's own error.
+        if not self._iter_reply_context:
+            return
+        session: Session | None = None
+        if self.config.enable_session_reuse:
+            session = await create_session(
+                system=self.consciousness.get_identity_prompt(),
+                options=QueryOptions(tools=[], caller="respond_session"),
+                phase="messages",
+            )
+        try:
+            await self._respond_to_messages(
+                self._iter_reply_context,
+                reply_to=self._iter_reply_to_id,
+                session=session,
+            )
+        except BaseException as turn_exc:
+            if session is not None:
+                await _disconnect_preserving(session, turn_exc)
+            raise
+        if session is not None:
+            await disconnect_session(session)
 
     async def _phase_run_task(self, *, iteration: int) -> None:
         # No persistent SDK session here — ``run()``
         # creates its own run-scoped session at
-        # effort=medium for the planner / executor /
-        # distill pipeline. Loop-level running flag
+        # effort=medium for the planner / executor
+        # pipeline. Loop-level running flag
         # restored after ``run()`` resets it.
         try:
             await self._run_task_phase()
@@ -5628,7 +4723,7 @@ class MaestroAgent:
         # Zero-SDK-cost phase: runs deterministic
         # rules over (tasks, errors, self-model) and
         # persists the findings to ``audit_history.jsonl``
-        # for the next contemplation to consume.
+        # for the next audit cycle to consume.
         # Failures here propagate to the iteration-level
         # handler — a rule bug or I/O error is a real
         # bug that must surface, not be swallowed.
@@ -5685,7 +4780,7 @@ class MaestroAgent:
             # call (no broad except) — a local
             # read-modify-write failure is a real bug and
             # must propagate, matching the journal write.
-            self.consciousness.increment_evolution()
+            self.loop_state.increment_evolution()
             if plan is not None:
                 self._snapshot_version(
                     plan_id,
@@ -5696,14 +4791,13 @@ class MaestroAgent:
             async with rejection_sessions(
                 enabled=self.config.enable_session_reuse,
                 identity=self._build_identity_context,
-            ) as (rejection_session, self_model_session):
+            ) as rejection_session:
                 for plan_id, reason in check_result.rejected:
                     plan = self.memory.get_plan(plan_id)
                     if plan:
                         await self.evolution.learn_from_rejection(
                             plan, reason,
                             session=rejection_session,
-                            self_model_session=self_model_session,
                         )
                         self.memory.mark_rejection_learned(plan_id)
         # On-settlement record reconciliation (proposal
@@ -5717,65 +4811,6 @@ class MaestroAgent:
         self._reconcile_settled_merge_check(
             check_result, iteration,
         )
-
-    async def _phase_review_artifacts(self, *, iteration: int) -> None:
-        # Zero-cost selection still runs under budget
-        # throttle — only the LLM classification call
-        # inside ``review()`` is gated via
-        # ``budget_throttle_active`` so the candidate
-        # list is always fresh for the next cycle.
-        # ``host`` + ``notifier`` enable the 032
-        # publication-proposal emission path; the
-        # reviewer short-circuits cleanly when the
-        # [publication] enabled flag is off.
-        from maestro.artifact_review import ArtifactReviewer
-
-        reviewer = ArtifactReviewer(
-            self.memory,
-            self.journal,
-            self.config,
-            host=self.evolution.code_host,
-            notifier=self.notifier,
-        )
-        # Backfill fires on every tick — even
-        # those with zero live candidates — so
-        # flipping ``[publication] enabled``
-        # retroactively drains historical publish
-        # rows. No-op when publication is off or
-        # not fully wired.
-        await reviewer.backfill()
-        candidates = reviewer.select_candidates(
-            self.config.artifact_review_batch_size,
-        )
-        if candidates:
-            review_session: Session | None = None
-            try:
-                if self.config.enable_session_reuse:
-                    review_session = await create_session(
-                        system=self._build_identity_context(),
-                        options=QueryOptions(
-                            effort="medium",
-                            tools=[],
-                            caller="artifact_review_session",
-                        ),
-                        phase="artifact_review",
-                    )
-                await reviewer.review(
-                    candidates,
-                    budget_throttle_active=(
-                        self.budget_throttle_active
-                    ),
-                    session=review_session,
-                )
-            finally:
-                if review_session is not None:
-                    try:
-                        await disconnect_session(review_session)
-                    except Exception:
-                        logger.debug(
-                            "artifact_review_session disconnect failed",
-                            exc_info=True,
-                        )
 
     async def _phase_process_rejected_plans(self, *, iteration: int) -> None:
         # Learn from newly rejected plans (after
@@ -5802,159 +4837,27 @@ class MaestroAgent:
                 and self.config.enable_session_reuse
             ),
             identity=self._build_identity_context,
-        ) as (process_rejected_session, self_model_session):
+        ) as process_rejected_session:
             await self._process_rejected_plans(
                 session=process_rejected_session,
-                self_model_session=self_model_session,
             )
-
-    async def _phase_generate_task(self, *, iteration: int) -> None:
-        # Session D — short-lived, scoped to this
-        # phase. Created inline (not via
-        # ``_get_or_create_session``) so it does
-        # not persist across iterations or share
-        # Session B's high-effort adaptive thinking
-        # configuration. ``generate_task`` only
-        # needs effort=low, and a per-turn effort
-        # override on a session would be silently
-        # dropped by the SDK. The phase no longer
-        # chains into ``self.run()``: queue
-        # consumption is handled by the
-        # ``run_task`` phase that follows.
-        task_session: Session | None = None
-        try:
-            if self.config.enable_session_reuse:
-                task_session = await create_session(
-                    system=self._build_identity_context(),
-                    options=QueryOptions(
-                        effort="low",
-                        tools=[],
-                        caller="task_generation_session",
-                    ),
-                    phase="task_generation",
-                )
-            await self.generate_task(
-                session=task_session,
-            )
-        finally:
-            if task_session is not None:
-                try:
-                    await disconnect_session(task_session)
-                except Exception:
-                    logger.debug(
-                        "task_session disconnect failed",
-                        exc_info=True,
-                    )
-
-    def _grounded_reflection_active(self) -> bool:
-        """Whether the priced reflection gets its bounded read-only tool surface.
-
-        The single source of the ``[loop] grounded_reflection_enabled`` flag read
-        *and* of the throttle degrade (proposal 132): true only when the flag is
-        on, the introspection registry is present (``cli._build_agent`` supplied
-        it — absent in most test constructions), and the loop is **not**
-        budget-throttled. While the loop deliberately slows (burn-rate or operator
-        maintenance), the most expensive phase is never widened with tools.
-        ``_session_a`` is reset to ``None`` at the top of every iteration, so this
-        decision is re-taken fresh each cycle.
-        """
-        return (
-            self.config.grounded_reflection_enabled
-            and self._agent_tools is not None
-            and not self.budget_throttle_active
-        )
-
-    def _build_contemplation_session_options(self) -> QueryOptions:
-        """Build the slot-A contemplation session options.
-
-        Inactive (the shipped default, or throttled, or no registry): exactly
-        today's tool-free options — ``tools=[]`` and no
-        ``mcp_servers``/``allowed_tools``/``max_turns``. Active: the same options
-        plus the bounded read-only reflection surface, materialised through the
-        provider tool adapter (the executor's proven registry→session shape).
-
-        ``tools=[]`` is kept in **both** branches: the CLI's ``--tools ""``
-        disables only the *built-in* tool set, while the in-process MCP servers
-        ride ``--mcp-config`` and are admitted by ``--allowedTools`` — so the
-        active session exposes exactly the ``READ_ONLY_REFLECTION_TOOLS`` members
-        as ``mcp__<server>__<tool>`` names and no ``Bash``/``Read``/``Write``. The ``disallowed_tools=["Agent"]``
-        default (applied in the query path) is untouched.
-        """
-        base_kwargs: dict[str, Any] = {
-            "effort": "high",
-            "tools": [],
-            "caller": "contemplation_session",
-        }
-        if not self._grounded_reflection_active():
-            return QueryOptions(**base_kwargs)
-        assert self._agent_tools is not None  # narrowed by _grounded_reflection_active
-        bounded = build_bounded_reflection_tool_set(self._agent_tools["registry"])
-        allowed_tools, mcp_servers = AnthropicToolAdapter().materialize(bounded)
-        return QueryOptions(
-            **base_kwargs,
-            allowed_tools=allowed_tools,
-            mcp_servers=mcp_servers,
-            max_turns=REFLECTION_SESSION_MAX_TURNS,
-        )
-
-    async def _phase_contemplate(self, *, iteration: int) -> None:
-        # Persistent slot-A contemplation session (proposal 106):
-        # get-or-create into ``self._session_a`` and thread it into
-        # ``contemplate``. The ``finally`` restores the loop-level running
-        # flag — ``contemplate`` resets it in its own ``finally``.
-        try:
-            self._session_a = await self._get_or_create_session(
-                slot="a",
-                existing=self._session_a,
-                options=self._build_contemplation_session_options(),
-                system=self._build_identity_context(),
-            )
-            self._iter_reflection = await self.contemplate(
-                context=self._iter_message_context,
-                session=self._session_a,
-                iteration=iteration,
-                diag_snapshot=self._iter_diag_snapshot,
-            )
-        finally:
-            # Restore loop-level running flag; sub-methods
-            # reset it in their own finally.
-            self._running = True
 
     async def _phase_implement_approved_plans(
         self, *, iteration: int,
     ) -> None:
-        # End contemplation session before
-        # implementation — Session C will be created
-        # per-plan inside implement_plan().
-        if self._session_a is not None:
-            with contextlib.suppress(Exception):
-                await disconnect_session(self._session_a)
-            self._session_a = None
+        # Session C is created per-plan inside implement_plan().
         await self._implement_approved_plans(iteration=iteration)
 
     async def _phase_evolve(self, *, iteration: int) -> None:
-        # Fuel first (proposal 155 step 4): no fuel opens no session. Slot B
-        # (proposal 106) is shared with curate; unopened under the single-use
-        # flag (139). ``finally`` undoes _evolve_with_fuel's reset.
+        # Fuel first (proposal 155 step 4): no fuel makes no call. Evolve
+        # never opens slot B: its calls run single-use (proposal 139).
+        # ``finally`` undoes _evolve_with_fuel's reset.
         selection = self._admitted_evolution_fuel(datetime.now(UTC))
         await self_health.deliver_gap_decision_asks(self)
         if selection is None:
             return
         try:
-            if self.config.sdk_single_use_evolution_calls_enabled:
-                await self._evolve_with_fuel(selection, None)
-                return
-            self._session_b = await self._get_or_create_session(
-                slot="b",
-                existing=self._session_b,
-                options=QueryOptions(
-                    effort="high",
-                    tools=[],
-                    caller="evolution_session",
-                ),
-                system=self._build_identity_context(),
-            )
-            await self._evolve_with_fuel(selection, self._session_b)
+            await self._evolve_with_fuel(selection, None)
         finally:
             self._running = True
 
@@ -5962,7 +4865,7 @@ class MaestroAgent:
         self, *, iteration: int,
     ) -> None:
         # Proposal 060: refine or prune the oldest
-        # unrefined pending plan on slot B (if open); no
+        # unrefined pending plan on its own single-use session; no
         # SDK call when no pending plan exists.
         self._session_b = await self._curate_pending_plans(
             session=self._session_b,
@@ -6070,10 +4973,9 @@ class MaestroAgent:
         task_every: int = 3,
         dream_every: int = 10,
         audit_self_every: int = 10,
-        contemplate_every: int = 1,
         curate_every: int = 0,
         curate_enabled: bool = False,
         smoke: bool = False,
     ) -> bool:
         """Delegate to :func:`maestro.loop.iteration.run_loop`."""
-        return await iteration.run_loop(self, interval, max_iters, evolve_every, task_every, dream_every, audit_self_every, contemplate_every, curate_every, curate_enabled, smoke)
+        return await iteration.run_loop(self, interval, max_iters, evolve_every, task_every, dream_every, audit_self_every, curate_every, curate_enabled, smoke)

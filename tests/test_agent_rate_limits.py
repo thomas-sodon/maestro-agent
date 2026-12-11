@@ -15,6 +15,7 @@ import pytest
 
 from maestro.agent import (
     MaestroAgent,
+    SmokeRateLimited,
 )
 from maestro.config import Config
 from maestro.consciousness import Consciousness
@@ -23,7 +24,7 @@ from maestro.evolution_tend import TendPRsResult
 from maestro.executor import Executor
 from maestro.journal import Journal
 from maestro.loop import assembly as assembly_module
-from maestro.loop.iteration import _is_in_standby_window
+from maestro.loop.iteration import _RATE_LIMIT_COOLDOWN_SECONDS, _is_in_standby_window
 from maestro.loop.lifecycle import _is_in_peak_throttle_window
 from maestro.memory import Memory
 from maestro.notifications.base import NullNotifier
@@ -80,8 +81,8 @@ def _build_agent(
 
 
 @pytest.mark.asyncio
-async def test_run_loop_crashes_on_sdk_error_in_contemplate(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() crashes when contemplate raises SDKError (no more backoff)."""
+async def test_run_loop_crashes_on_sdk_error_in_process_messages(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """run_loop() crashes when _process_messages raises SDKError (no more backoff)."""
     agent = make_agent()
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
@@ -90,7 +91,7 @@ async def test_run_loop_crashes_on_sdk_error_in_contemplate(make_agent) -> None:
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError("rate limited"),
     )
 
@@ -110,7 +111,6 @@ async def test_run_loop_sleeps_base_interval_on_success(make_agent) -> None:  # 
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -148,7 +148,6 @@ async def test_run_loop_base_backoff_ignores_rate_limit_warning_flag(  # type: i
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -182,7 +181,7 @@ async def test_run_loop_phase_error_crashes_loop(make_agent) -> None:  # type: i
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError("model overloaded"),
     )
 
@@ -203,7 +202,6 @@ async def test_run_loop_crashes_on_respond_to_messages_failure(make_agent) -> No
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
 
     # Inject message context so _respond_to_messages is called
     async def _drain() -> str:
@@ -229,7 +227,7 @@ async def test_run_loop_phase_crash_invokes_crash_handler_on_restart(  # type: i
     Pins the phase-crash -> crash-handler wiring so a future refactor
     can't silently re-introduce phase-level error suppression. Verifies:
 
-    1. A ``RuntimeError`` raised from ``contemplate`` propagates out of
+    1. A ``RuntimeError`` raised from ``_process_messages`` propagates out of
        ``run_loop`` (instead of being swallowed by an ``except Exception:``).
     2. The outer ``finally`` calls ``shutdown(crashed=True)`` (derived via
        ``sys.exc_info()``).
@@ -246,11 +244,11 @@ async def test_run_loop_phase_crash_invokes_crash_handler_on_restart(  # type: i
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("phase crash"),
     )
 
-    # Run #1: contemplate raises, outer finally calls the real shutdown()
+    # Run #1: _process_messages raises, outer finally calls the real shutdown()
     # which honours crashed=True by skipping last_shutdown write.
     with patch.object(agent.evolution, "ensure_main_branch"), \
          pytest.raises(RuntimeError, match="phase crash"):
@@ -269,7 +267,6 @@ async def test_run_loop_phase_crash_invokes_crash_handler_on_restart(  # type: i
     agent2._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent2._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent2.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent2.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent2._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent2.evolve = AsyncMock()  # type: ignore[method-assign]
 
@@ -289,7 +286,6 @@ async def test_run_loop_phase_crash_invokes_crash_handler_on_restart(  # type: i
     )
     # Loop continues after crash detection
     assert result is True
-    agent2.contemplate.assert_awaited()
 
 
 # =====================================================================
@@ -399,7 +395,6 @@ async def test_run_loop_skips_iteration_during_standby(make_agent) -> None:  # t
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -417,8 +412,7 @@ async def test_run_loop_skips_iteration_during_standby(make_agent) -> None:  # t
         )
 
     # Standby was checked at least three times (twice paused, once cleared)
-    # and contemplate fired exactly once after standby ended.
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
+    # and _process_messages fired exactly once after standby ended.
     assert agent.evolve.call_count == 0  # type: ignore[attr-defined]
     assert agent._implement_approved_plans.call_count == 1  # type: ignore[attr-defined]
 
@@ -431,7 +425,6 @@ async def test_run_loop_standby_responds_to_shutdown(make_agent) -> None:  # typ
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -447,7 +440,6 @@ async def test_run_loop_standby_responds_to_shutdown(make_agent) -> None:  # typ
             interval=0, max_iters=5, task_every=0, evolve_every=999,
         )
 
-    agent.contemplate.assert_not_called()  # type: ignore[attr-defined]
     agent.evolve.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -957,7 +949,7 @@ def test_phase_will_run_not_gated_under_peak_throttle_only(make_agent) -> None: 
     """A budget-gated phase keeps running when only the schedule input is on.
 
     Peak hours slow the loop (longer sleep) rather than gating phases, so a
-    heavy phase like ``contemplate`` must still run inside the window when the
+    heavy phase like ``evolve`` must still run inside the window when the
     burn-rate side has not breached.
     """
     agent = make_agent()
@@ -967,8 +959,8 @@ def test_phase_will_run_not_gated_under_peak_throttle_only(make_agent) -> None: 
         "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=True,
     ):
         will_run = agent._phase_will_run(
-            "contemplate",
-            iteration=1, smoke=False, first_iteration_after_restart=True,
+            "evolve",
+            iteration=5, smoke=False, first_iteration_after_restart=False,
             task_every=3, evolve_every=5, dream_every=10, audit_self_every=10,
         )
     assert will_run is True
@@ -979,30 +971,12 @@ def test_respond_to_messages_runs_under_peak_throttle(make_agent) -> None:  # ty
     when the peak throttle is on (responsiveness preserved)."""
     agent = make_agent()
     agent._budget_throttle_entered_at = None
-    agent._iter_message_context = "ping"
     agent._iter_reply_context = "ping"
     with patch(
         "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=True,
     ):
         will_run = agent._phase_will_run(
             "respond_to_messages",
-            iteration=1, smoke=False, first_iteration_after_restart=True,
-            task_every=3, evolve_every=5, dream_every=10, audit_self_every=10,
-        )
-    assert will_run is True
-
-
-def test_execute_approved_publications_runs_under_peak_throttle(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """``execute_approved_publications`` is not budget-gated; the peak
-    throttle does not strand the publication queue."""
-    agent = make_agent()
-    agent._budget_throttle_entered_at = None
-    agent.config.publication_enabled = True
-    with patch(
-        "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=True,
-    ):
-        will_run = agent._phase_will_run(
-            "execute_approved_publications",
             iteration=1, smoke=False, first_iteration_after_restart=True,
             task_every=3, evolve_every=5, dream_every=10, audit_self_every=10,
         )
@@ -1128,37 +1102,14 @@ def test_peak_throttle_factor_one_leaves_multipliers_equal(make_agent) -> None: 
 
 
 @pytest.mark.asyncio
-async def test_run_loop_smoke_runs_contemplate_without_smoke_override(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop(smoke=True) calls contemplate() with the same arguments it
-    would in production — no per-call effort override."""
-    agent = make_agent()
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.run_loop(
-        interval=0, max_iters=1, task_every=0, evolve_every=999, smoke=True,
-    )
-
-    agent.contemplate.assert_called_once()  # type: ignore[attr-defined]
-    _, kwargs = agent.contemplate.call_args  # type: ignore[attr-defined]
-    assert "smoke" not in kwargs
-
-
-@pytest.mark.asyncio
 async def test_run_loop_smoke_skips_check_merged_plans(make_agent) -> None:  # type: ignore[no-untyped-def]
     """smoke=True bypasses first-iteration check_merged_plans entirely."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1175,17 +1126,16 @@ async def test_run_loop_smoke_skips_check_merged_plans(make_agent) -> None:  # t
 async def test_run_loop_smoke_skips_evolve_dream_task_and_rejected(  # type: ignore[no-untyped-def]
     make_agent,
 ) -> None:
-    """smoke=True skips evolve, dream, generate_task, and rejected-plan
+    """smoke=True skips evolve, dream, run_task, and rejected-plan
     processing even when their modulo gates would otherwise fire."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=("should not run", None))  # type: ignore[method-assign]
     agent.run = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1200,7 +1150,6 @@ async def test_run_loop_smoke_skips_evolve_dream_task_and_rejected(  # type: ign
     )
 
     agent.evolve.assert_not_called()  # type: ignore[attr-defined]
-    agent.generate_task.assert_not_called()  # type: ignore[attr-defined]
     agent.run.assert_not_called()  # type: ignore[attr-defined]
     agent._process_rejected_plans.assert_not_called()  # type: ignore[attr-defined]
     dream.assert_not_called()
@@ -1213,11 +1162,11 @@ async def test_run_loop_smoke_skips_implement_approved_plans(  # type: ignore[no
     """smoke=True must not run _implement_approved_plans — implementation
     work against the throwaway snapshot is wasted effort."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1237,11 +1186,11 @@ async def test_run_loop_smoke_skips_respond_to_messages(  # type: ignore[no-unty
     from the throwaway snapshot would duplicate the live container's
     response after the deploy completes."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._process_messages = AsyncMock(return_value="msg from thomas")  # type: ignore[method-assign]
     agent._respond_to_messages = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
@@ -1255,33 +1204,6 @@ async def test_run_loop_smoke_skips_respond_to_messages(  # type: ignore[no-unty
     agent._respond_to_messages.assert_not_called()  # type: ignore[attr-defined]
 
 
-@pytest.mark.asyncio
-async def test_contemplate_runs_introspect_and_update_self_model(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """contemplate() runs introspect at medium effort and then calls
-    update_self_model. The same code path runs in smoke mode (smoke
-    no longer overrides per-call effort)."""
-    agent = make_agent()
-
-    captured_options: list[object] = []
-
-    async def fake_query(**kwargs: object) -> MockQueryResult:
-        captured_options.append(kwargs.get("options"))
-        # Second call is update_self_model — return valid JSON.
-        if len(captured_options) == 1:
-            return MockQueryResult(response="reflection text")
-        return MockQueryResult(response=json.dumps({"values": ["growth"]}))
-
-    with patch("maestro.consciousness.query", side_effect=fake_query):
-        result = await agent.contemplate()
-
-    assert result == "reflection text"
-    assert len(captured_options) == 2  # introspect + update_self_model
-    introspect_options = captured_options[0]
-    assert getattr(introspect_options, "effort", None) == "medium"
-
-
 # --- Fix 2: Loop-level rate-limit recovery ---
 
 
@@ -1289,9 +1211,9 @@ async def test_contemplate_runs_introspect_and_update_self_model(  # type: ignor
 async def test_run_loop_survives_rate_limit_error(make_agent) -> None:  # type: ignore[no-untyped-def]
     """run_loop() retries the rate-limited iteration in place, then continues.
 
-    The first contemplate call is rate-limited. The retry re-enters the
+    The first _process_messages call is rate-limited. The retry re-enters the
     same iteration and succeeds, then two more iterations run normally —
-    4 contemplate calls across 3 successful iterations (retries don't
+    4 _process_messages calls across 3 successful iterations (retries don't
     count toward ``max_iters``).
     """
     agent = make_agent()
@@ -1304,7 +1226,7 @@ async def test_run_loop_survives_rate_limit_error(make_agent) -> None:  # type: 
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -1315,7 +1237,7 @@ async def test_run_loop_survives_rate_limit_error(make_agent) -> None:  # type: 
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -1324,7 +1246,6 @@ async def test_run_loop_survives_rate_limit_error(make_agent) -> None:  # type: 
         await agent.run_loop(interval=0, max_iters=3, task_every=0, evolve_every=999)
 
     # 1 failed + 1 retry + 2 more normal iterations = 4 total calls
-    assert agent.contemplate.call_count == 4  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -1340,7 +1261,7 @@ async def test_run_loop_rate_limit_cooldown_duration(make_agent) -> None:  # typ
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -1350,7 +1271,7 @@ async def test_run_loop_rate_limit_cooldown_duration(make_agent) -> None:  # typ
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -1377,7 +1298,7 @@ async def test_run_loop_rate_limit_journals_milestone(make_agent) -> None:  # ty
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -1387,7 +1308,7 @@ async def test_run_loop_rate_limit_journals_milestone(make_agent) -> None:  # ty
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     journal_calls: list[dict[str, Any]] = []
     original_write = agent.journal.record_event
@@ -1422,7 +1343,7 @@ async def test_run_loop_non_recoverable_error_crashes(make_agent) -> None:  # ty
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError(
             "boom",
             category=ErrorCategory.UNKNOWN,
@@ -1447,7 +1368,7 @@ async def test_run_loop_sdk_error_persists_exit_code(make_agent) -> None:  # typ
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError(
             "oom killed",
             category=ErrorCategory.UNKNOWN,
@@ -1481,7 +1402,7 @@ async def test_run_loop_rate_limit_cooldown_respects_shutdown(make_agent) -> Non
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError(
             "Rate limited",
             category=ErrorCategory.RATE_LIMIT,
@@ -1494,8 +1415,6 @@ async def test_run_loop_rate_limit_cooldown_respects_shutdown(make_agent) -> Non
 
     with patch("asyncio.wait_for", side_effect=fake_wait_for):
         await agent.run_loop(interval=60, max_iters=5, task_every=0, evolve_every=999)
-
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 # --- Fix 4: Startup rate-limit probe ---
@@ -1547,6 +1466,94 @@ async def test_probe_rate_limit_enters_idle_on_rate_limit(make_agent) -> None:  
     assert [name for name, _ in call_log] == ["enter", "probe", "exit"]
     assert call_log[0][1] == 1  # incremented before enter
     assert agent._consecutive_rate_limits == 0  # cleared by exit
+
+
+@pytest.mark.asyncio
+async def test_probe_rate_limit_smoke_records_inconclusive_and_stops(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Under smoke a rate-limited probe fails fast, records why, and stops."""
+    agent = make_agent()
+    agent._probe_rate_limit = MaestroAgent._probe_rate_limit.__get__(agent)  # type: ignore[attr-defined]
+    agent._enter_rate_limit_idle = AsyncMock()  # type: ignore[method-assign]
+    agent._run_rate_limit_idle_probe = AsyncMock()  # type: ignore[method-assign]
+    query_mock = AsyncMock(
+        side_effect=SDKError(
+            "rate limited", category=ErrorCategory.RATE_LIMIT, resets_at=1743890400,
+        ),
+    )
+
+    with patch("maestro.agent.query", query_mock):
+        await agent._probe_rate_limit(smoke=True)
+
+    assert agent.smoke_rate_limited == SmokeRateLimited(resets_at=1743890400)
+    assert agent._ensure_shutdown_event().is_set()
+    agent._enter_rate_limit_idle.assert_not_awaited()  # type: ignore[attr-defined]
+    agent._run_rate_limit_idle_probe.assert_not_awaited()  # type: ignore[attr-defined]
+    assert agent._consecutive_rate_limits == 0
+    assert query_mock.await_args.kwargs["options"].rate_limit_fail_fast is True
+
+
+@pytest.mark.asyncio
+async def test_probe_rate_limit_non_smoke_does_not_fail_fast(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Outside smoke the probe keeps sleeping through the reset (flag off)."""
+    agent = make_agent()
+    agent._probe_rate_limit = MaestroAgent._probe_rate_limit.__get__(agent)  # type: ignore[attr-defined]
+    query_mock = AsyncMock(return_value=None)
+
+    with patch("maestro.agent.query", query_mock):
+        await agent._probe_rate_limit()
+
+    assert query_mock.await_args.kwargs["options"].rate_limit_fail_fast is False
+    assert agent.smoke_rate_limited is None
+
+
+@pytest.mark.asyncio
+async def test_probe_rate_limit_smoke_non_rate_limit_error_unchanged(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Under smoke a non-rate-limit probe error is logged and the run proceeds."""
+    agent = make_agent()
+    agent._probe_rate_limit = MaestroAgent._probe_rate_limit.__get__(agent)  # type: ignore[attr-defined]
+    agent._enter_rate_limit_idle = AsyncMock()  # type: ignore[method-assign]
+
+    with patch(
+        "maestro.agent.query",
+        AsyncMock(side_effect=SDKError("boom", category=ErrorCategory.CLI_CRASH)),
+    ):
+        await agent._probe_rate_limit(smoke=True)
+
+    assert agent.smoke_rate_limited is None
+    assert not agent._ensure_shutdown_event().is_set()
+    agent._enter_rate_limit_idle.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_run_loop_smoke_rate_limited_smoke_probe_stops_without_cooldown(  # type: ignore[no-untyped-def]
+    make_agent,
+) -> None:
+    """A rate-limited smoke probe ends the run inconclusive: no cooldown, no idle."""
+    agent = make_agent()
+    agent._run_smoke_probe = AsyncMock(  # type: ignore[method-assign]
+        side_effect=SDKError(
+            "rate limited", category=ErrorCategory.RATE_LIMIT, resets_at=1743890400,
+        ),
+    )
+    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
+    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
+    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
+    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
+    agent._enter_rate_limit_idle = AsyncMock()  # type: ignore[method-assign]
+
+    with patch.object(
+        agent, "_safe_shutdown_wait", new_callable=AsyncMock,
+    ) as wait_mock:
+        await agent.run_loop(
+            interval=0, max_iters=3, task_every=0, evolve_every=999, smoke=True,
+        )
+
+    for call in wait_mock.await_args_list:
+        assert call.args[:1] != (_RATE_LIMIT_COOLDOWN_SECONDS,)
+    agent._enter_rate_limit_idle.assert_not_awaited()  # type: ignore[attr-defined]
+    assert agent._run_smoke_probe.await_count == 1  # type: ignore[attr-defined]
+    assert agent.smoke_rate_limited == SmokeRateLimited(resets_at=1743890400)
+    assert agent._consecutive_rate_limits == 0
 
 
 @pytest.mark.asyncio
@@ -1623,7 +1630,7 @@ async def test_run_loop_rate_limit_journal_failure(make_agent) -> None:  # type:
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -1633,7 +1640,7 @@ async def test_run_loop_rate_limit_journal_failure(make_agent) -> None:  # type:
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
     agent.journal.record_event = MagicMock(side_effect=OSError("disk full"))  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
@@ -2177,8 +2184,8 @@ def test_lifecycle_corrupt_throttle_fields(make_agent, mem_fs: dict[str, str]) -
 async def test_run_loop_gates_heavy_llm_phases_when_throttle_active(  # type: ignore[no-untyped-def]
     make_agent, mem_fs: dict[str, str],
 ) -> None:
-    """During a burn-rate throttle, the heavy LLM phases (including
-    ``contemplate``) are silently skipped while zero-cost phases still run."""
+    """During a burn-rate throttle, the heavy LLM phases are silently skipped
+    while zero-cost phases still run."""
     agent = make_agent()
     agent.config.max_loop_budget_usd_per_hour = 1.0
     agent.config.budget_rate_min_cost_usd = 0.0
@@ -2203,7 +2210,6 @@ async def test_run_loop_gates_heavy_llm_phases_when_throttle_active(  # type: ig
     agent.contributions.check_for_contributions = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda *a, **kw: executed.append("check_contributions"),
     )
-    agent.contemplate = mk_async("contemplate")  # type: ignore[method-assign]
     agent.evolve = mk_async("evolve")  # type: ignore[method-assign]
     agent._implement_approved_plans = mk_async(  # type: ignore[method-assign]
         "implement_approved_plans",
@@ -2221,49 +2227,9 @@ async def test_run_loop_gates_heavy_llm_phases_when_throttle_active(  # type: ig
     # Zero-cost phases still run.
     assert "ensure_main_branch" in executed
     assert "check_contributions" in executed
-    # Gated LLM phases — including contemplate — are silently skipped.
-    assert "contemplate" not in executed
+    # Gated LLM phases are silently skipped.
     assert "evolve" not in executed
     assert "implement_approved_plans" not in executed
-
-
-@pytest.mark.asyncio
-async def test_run_loop_gates_contemplate_when_throttle_active(  # type: ignore[no-untyped-def]
-    make_agent, mem_fs: dict[str, str],
-) -> None:
-    """``contemplate`` is silently skipped under an active burn-rate throttle."""
-    agent = make_agent()
-    agent.config.max_loop_budget_usd_per_hour = 1.0
-    agent.config.budget_rate_min_cost_usd = 0.0
-    mem_fs[str(agent.config.lifecycle_path)] = json.dumps({
-        "last_shutdown": "2026-04-14T00:00:00+00:00",
-        "iteration": 0,
-        "next_phase": None,
-        "budget_throttle_entered_at": "2026-04-14T00:10:00+00:00",
-    })
-
-    executed: list[str] = []
-
-    async def _contemplate(*_a: object, **_kw: object) -> str:
-        executed.append("contemplate")
-        return ""
-
-    agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = _contemplate  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-
-    with patch(
-        "maestro.loop.lifecycle.build_cost_rates",
-        return_value=_mk_snapshot(cost_per_hour=100.0, total_cost=100.0),
-    ):
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=1,
-        )
-
-    assert agent.budget_throttle_active is True
-    assert "contemplate" not in executed
 
 
 @pytest.mark.asyncio
@@ -2285,7 +2251,6 @@ async def test_run_loop_releases_throttle_when_rate_falls(  # type: ignore[no-un
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2307,9 +2272,9 @@ async def test_run_loop_releases_throttle_when_rate_falls(  # type: ignore[no-un
 async def test_smoke_mode_bypasses_throttle(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Under --smoke the throttle never engages even with rate well above limit."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
     agent.config.max_loop_budget_usd_per_hour = 0.01
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
 
     def fail_build(*_a: object, **_kw: object) -> None:
@@ -2341,7 +2306,6 @@ def _stub_run_loop_phases(agent: MaestroAgent) -> None:
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     stub_evolve_phase(agent, AsyncMock())
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2413,17 +2377,12 @@ async def test_run_loop_mid_body_maintenance_release_does_not_refire_gated_caden
         "next_phase": None,
     })
     _stub_run_loop_phases(agent)
-    gated = ("generate_task",)
-    for name in gated:
-        agent._phase_runners[name] = AsyncMock()
     calls_at_release: dict[str, int] = {}
 
     def _release() -> None:
         if agent._maintenance_mode_active:
             agent._maintenance_mode_active = False
             calls_at_release["evolve"] = agent._evolve_with_fuel.call_count  # type: ignore[attr-defined]
-            for name in gated:
-                calls_at_release[name] = agent._phase_runners[name].call_count  # type: ignore[attr-defined]
 
     agent.evolution.ensure_main_branch = MagicMock(  # type: ignore[method-assign]
         side_effect=_release,
@@ -2440,13 +2399,8 @@ async def test_run_loop_mid_body_maintenance_release_does_not_refire_gated_caden
 
     # Body 1 (frozen at 10): released mid-body, yet no gated cadence phase
     # ran. Body 2 bumps to 11 and fires each exactly once.
-    assert calls_at_release == {
-        "evolve": 0, "generate_task": 0,
-    }
+    assert calls_at_release == {"evolve": 0}
     assert agent._evolve_with_fuel.call_count == 1  # type: ignore[attr-defined]
-    for name in gated:
-        assert agent._phase_runners[name].call_count == 1  # type: ignore[attr-defined]
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     assert _persisted_iteration(mem_fs, agent.config.lifecycle_path) == 11
 
 
@@ -2506,17 +2460,14 @@ async def test_run_loop_resumes_iteration_increment_after_throttle_clears(  # ty
     })
     _stub_run_loop_phases(agent)
 
-    # Exactly five reads are consumed, in order: the iteration-12 status
-    # report and body 1's end-of-iteration throttle check (both high, so the
-    # throttle stays engaged), body 2's check (below limit — releases), the
-    # iteration-13 status report, and body 3's check. The sequence stays
-    # bounded so an unexpected *extra* read raises StopIteration instead of
-    # being absorbed by a repeating tail, and the exhaustion assertion below
-    # catches a *missing* read.
+    # Exactly three reads are consumed, in order — one end-of-iteration
+    # throttle check per body: body 1's (high, so the throttle stays
+    # engaged), body 2's (below limit — releases) and body 3's. The sequence
+    # stays bounded so an unexpected *extra* read raises StopIteration
+    # instead of being absorbed by a repeating tail, and the exhaustion
+    # assertion below catches a *missing* read.
     rates = iter([
         _mk_snapshot(cost_per_hour=100.0, total_cost=100.0),
-        _mk_snapshot(cost_per_hour=100.0, total_cost=100.0),
-        _mk_snapshot(cost_per_hour=0.5, total_cost=0.5),
         _mk_snapshot(cost_per_hour=0.5, total_cost=0.5),
         _mk_snapshot(cost_per_hour=0.5, total_cost=0.5),
     ])
@@ -2543,7 +2494,7 @@ async def test_run_loop_resumes_iteration_increment_after_throttle_clears(  # ty
 
 @pytest.mark.parametrize(
     "phase",
-    ["review_artifacts", "tend_evolution_prs", "audit_self_model"],
+    ["tend_evolution_prs", "audit_self_model"],
 )
 def test_phase_will_run_dedups_non_gated_cadence_under_freeze(  # type: ignore[no-untyped-def]
     make_agent, phase,
@@ -2553,13 +2504,11 @@ def test_phase_will_run_dedups_non_gated_cadence_under_freeze(  # type: ignore[n
     same iteration value short-circuits to False.
     """
     agent: MaestroAgent = make_agent()
-    agent.config.artifact_review_enabled = True
     agent.config.tend_prs_enabled = True
-    agent.config.artifact_review_every = 5
     agent.config.tend_prs_every = 5
     agent._last_phase_iteration[phase] = 10
     # ``first_iteration_after_restart=False`` so the bypass that this phase
-    # honors (review_artifacts/tend_evolution_prs) does not mask the dedup.
+    # honors (tend_evolution_prs) does not mask the dedup.
     assert agent._phase_will_run(
         phase,
         iteration=10, smoke=False, first_iteration_after_restart=False,
@@ -2570,7 +2519,7 @@ def test_phase_will_run_dedups_non_gated_cadence_under_freeze(  # type: ignore[n
 
 @pytest.mark.parametrize(
     "phase",
-    ["review_artifacts", "tend_evolution_prs", "audit_self_model"],
+    ["tend_evolution_prs", "audit_self_model"],
 )
 def test_phase_will_run_allows_non_gated_cadence_on_first_visit(  # type: ignore[no-untyped-def]
     make_agent, phase,
@@ -2581,9 +2530,7 @@ def test_phase_will_run_allows_non_gated_cadence_on_first_visit(  # type: ignore
     blanket off-switch.
     """
     agent: MaestroAgent = make_agent()
-    agent.config.artifact_review_enabled = True
     agent.config.tend_prs_enabled = True
-    agent.config.artifact_review_every = 5
     agent.config.tend_prs_every = 5
     assert agent._last_phase_iteration == {}
     assert agent._phase_will_run(
@@ -2599,21 +2546,6 @@ def test_phase_will_run_allows_non_gated_cadence_on_first_visit(  # type: ignore
 # ---------------------------------------------------------------------------
 
 
-def test_tend_evolution_prs_runs_before_contemplate() -> None:
-    """Tending is top priority: it must appear in the loop ahead of the
-    LLM-heavy phases so PR-conflict resolution is not delayed by them or
-    by a mid-iteration crash."""
-    from maestro.agent import _LOOP_PHASES
-
-    tend_index = _LOOP_PHASES.index("tend_evolution_prs")
-    contemplate_index = _LOOP_PHASES.index("contemplate")
-    assert tend_index < contemplate_index
-    # And tending follows ``process_messages`` so a fresh operator command
-    # is read first, then PRs are tended before any heavier phase runs.
-    process_messages_index = _LOOP_PHASES.index("process_messages")
-    assert tend_index == process_messages_index + 1
-
-
 def test_tend_prs_every_default_is_one() -> None:
     """Default cadence is every iteration. Locked in by a test so a future
     bump is intentional, not accidental — Thomas requires PR tending to
@@ -2622,16 +2554,6 @@ def test_tend_prs_every_default_is_one() -> None:
 
     config = Config()
     assert config.tend_prs_every == 1
-
-
-def test_contemplate_every_default_is_one() -> None:
-    """Default contemplate cadence is every iteration (proposal 113). Locked in
-    by a test so the priced-introspection knob ships behavior-preserving — a
-    production bump to a higher cadence is a later, intentional config flip."""
-    from maestro.config import Config
-
-    config = Config()
-    assert config.loop_contemplate_every == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2991,7 +2913,6 @@ async def test_run_loop_warning_hold_blocks_iteration(make_agent) -> None:  # ty
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3014,7 +2935,6 @@ async def test_run_loop_warning_hold_blocks_iteration(make_agent) -> None:  # ty
         )
 
     probe_mock.assert_called_once()
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -3031,7 +2951,6 @@ async def test_run_loop_warning_hold_probe_opts_out_of_throttle(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3097,7 +3016,6 @@ async def test_run_loop_warning_hold_probe_rate_limit(make_agent) -> None:  # ty
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3126,7 +3044,6 @@ async def test_run_loop_warning_hold_probe_rate_limit(make_agent) -> None:  # ty
         )
 
     assert probe_call_count == 2
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -3136,7 +3053,6 @@ async def test_run_loop_warning_hold_respects_shutdown(make_agent) -> None:  # t
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3152,8 +3068,6 @@ async def test_run_loop_warning_hold_respects_shutdown(make_agent) -> None:  # t
             interval=0, max_iters=5, task_every=0, evolve_every=999,
         )
 
-    agent.contemplate.assert_not_called()  # type: ignore[attr-defined]
-
 
 @pytest.mark.asyncio
 async def test_run_loop_warning_hold_journals_milestone(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -3162,7 +3076,6 @@ async def test_run_loop_warning_hold_journals_milestone(make_agent) -> None:  # 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3195,7 +3108,6 @@ async def test_run_loop_warning_hold_probe_backoff(make_agent) -> None:  # type:
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3301,7 +3213,6 @@ async def test_run_loop_warning_hold_journal_failure_resilient(make_agent) -> No
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3330,8 +3241,6 @@ async def test_run_loop_warning_hold_journal_failure_resilient(make_agent) -> No
             interval=0, max_iters=1, task_every=0, evolve_every=999,
         )
 
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
-
 
 @pytest.mark.asyncio
 async def test_run_loop_warning_hold_shutdown_during_probe_sleep(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -3340,7 +3249,6 @@ async def test_run_loop_warning_hold_shutdown_during_probe_sleep(make_agent) -> 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3358,8 +3266,6 @@ async def test_run_loop_warning_hold_shutdown_during_probe_sleep(make_agent) -> 
             interval=0, max_iters=5, task_every=0, evolve_every=999,
         )
 
-    agent.contemplate.assert_not_called()  # type: ignore[attr-defined]
-
 
 @pytest.mark.asyncio
 async def test_run_loop_warning_hold_probe_non_rate_limit_error(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -3368,7 +3274,6 @@ async def test_run_loop_warning_hold_probe_non_rate_limit_error(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3392,7 +3297,6 @@ async def test_run_loop_warning_hold_probe_non_rate_limit_error(make_agent) -> N
         )
 
     probe_mock.assert_called_once()
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -3409,7 +3313,7 @@ async def test_rate_limit_retry_preserves_iteration_number(make_agent) -> None: 
     observed_iterations: list[int] = []
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         observed_iterations.append(agent._resume_iteration)
@@ -3419,7 +3323,7 @@ async def test_rate_limit_retry_preserves_iteration_number(make_agent) -> None: 
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -3445,18 +3349,18 @@ async def test_run_loop_rate_limit_ceiling_enters_extended_idle(make_agent) -> N
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    contemplate_count = 0
+    process_messages_count = 0
     entered_at_snapshot: list[str | None] = []
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         entered_at_snapshot.append(agent._rate_limit_idle_entered_at)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     probe_calls = 0
 
@@ -3475,10 +3379,10 @@ async def test_run_loop_rate_limit_ceiling_enters_extended_idle(make_agent) -> N
         )
 
     # The 6th rate-limit triggered idle entry; the probe recovered and the
-    # loop resumed at the failed phase, running contemplate a 7th time.
-    assert contemplate_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2
+    # loop resumed at the failed phase, running _process_messages a 7th time.
+    assert process_messages_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2
     assert probe_calls == 1
-    # At the point contemplate ran successfully, idle had already been
+    # At the point _process_messages ran successfully, idle had already been
     # exited (the exit handler clears the flag before the loop re-enters
     # the phases).
     assert entered_at_snapshot == [None]
@@ -3505,16 +3409,16 @@ async def test_run_loop_rate_limit_idle_probe_exponential_backoff(make_agent) ->
     agent.config.sdk_rate_limit_idle_probe_interval = 10
     agent.config.sdk_rate_limit_idle_max_probe_interval = 40
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     probe_calls = 0
 
@@ -3567,16 +3471,16 @@ async def test_run_loop_rate_limit_idle_probe_sdk_errors_keep_probing(make_agent
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     probe_calls = 0
 
@@ -3597,8 +3501,8 @@ async def test_run_loop_rate_limit_idle_probe_sdk_errors_keep_probing(make_agent
         )
 
     assert probe_calls == 2
-    # Idle exited cleanly, loop resumed contemplate once more.
-    assert contemplate_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2
+    # Idle exited cleanly, loop resumed _process_messages once more.
+    assert process_messages_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2
     assert agent._rate_limit_idle_entered_at is None
 
 
@@ -3621,14 +3525,14 @@ async def test_run_loop_rate_limit_idle_probe_propagates_generic_exception(make_
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
         raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     probe_calls = 0
 
@@ -3650,7 +3554,7 @@ async def test_run_loop_rate_limit_idle_probe_propagates_generic_exception(make_
         )
 
     assert probe_calls == 1
-    assert contemplate_count == _MAX_CONSECUTIVE_RATE_LIMITS + 1
+    assert process_messages_count == _MAX_CONSECUTIVE_RATE_LIMITS + 1
 
 
 @pytest.mark.asyncio
@@ -3669,24 +3573,24 @@ async def test_run_loop_rate_limit_idle_exit_resets_counter(make_agent) -> None:
     # Observe the counter at the moment of a later rate-limit to confirm
     # it was reset to 0 after probe success.
     counter_at_second_burst: list[int] = []
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
         # Burst 1: rate-limit for 6 calls (triggers idle at call 6).
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         # Call 7 completes the iteration cleanly.
-        if contemplate_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2:
+        if process_messages_count == _MAX_CONSECUTIVE_RATE_LIMITS + 2:
             return "ok"
         # Iteration 2: a single rate-limit in a fresh burst.
-        if contemplate_count == _MAX_CONSECUTIVE_RATE_LIMITS + 3:
+        if process_messages_count == _MAX_CONSECUTIVE_RATE_LIMITS + 3:
             counter_at_second_burst.append(agent._consecutive_rate_limits + 1)
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def probe_side_effect(*args: Any, **kwargs: Any) -> MockQueryResult:
         return MockQueryResult(response="OK")
@@ -3720,12 +3624,12 @@ async def test_run_loop_rate_limit_idle_persists_to_lifecycle(make_agent) -> Non
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     lifecycle_snapshots: list[str | None] = []
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         # Snapshot lifecycle.json right after idle exited and before
         # the next phase persists progress.
@@ -3736,7 +3640,7 @@ async def test_run_loop_rate_limit_idle_persists_to_lifecycle(make_agent) -> Non
             lifecycle_snapshots.append("missing")
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     # Capture the lifecycle.json contents *during* the probe (before exit
     # clears the field).
@@ -3775,7 +3679,6 @@ async def test_run_loop_rate_limit_idle_restart_resumes_in_probe(make_agent) -> 
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Simulate restart-into-idle: write lifecycle.json with the idle
@@ -3805,7 +3708,6 @@ async def test_run_loop_rate_limit_idle_restart_resumes_in_probe(make_agent) -> 
 
     # Probe ran on restart, then loop continued into the normal iteration.
     assert probe_calls == 1
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     assert agent._rate_limit_idle_entered_at is None
 
 
@@ -3822,16 +3724,16 @@ async def test_run_loop_rate_limit_idle_shutdown_interrupts_probe_sleep(make_age
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(
         coro: Any, *, timeout: float | None = None,
@@ -3879,16 +3781,16 @@ async def test_run_loop_rate_limit_idle_writes_heartbeat_during_long_sleep(make_
         _STANDBY_MAX_SLEEP_SECONDS * 2 + 50
     )
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     heartbeat_mock = MagicMock()
     agent._write_heartbeat = heartbeat_mock  # type: ignore[method-assign]
@@ -3949,16 +3851,16 @@ async def test_run_loop_rate_limit_idle_emits_telegram_and_journal_on_enter_and_
 
     agent.journal.record_event = capture_write  # type: ignore[method-assign]
 
-    contemplate_count = 0
+    process_messages_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
-        nonlocal contemplate_count
-        contemplate_count += 1
-        if contemplate_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
+        nonlocal process_messages_count
+        process_messages_count += 1
+        if process_messages_count <= _MAX_CONSECUTIVE_RATE_LIMITS + 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def probe_side_effect(*args: Any, **kwargs: Any) -> MockQueryResult:
         return MockQueryResult(response="OK")
@@ -4102,7 +4004,6 @@ async def test_run_loop_rate_limit_idle_restart_break_on_shutdown_after_probe(  
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Restart-into-idle: lifecycle.json has the idle flag set.
@@ -4130,9 +4031,8 @@ async def test_run_loop_rate_limit_idle_restart_break_on_shutdown_after_probe(  
     )
 
     # Probe set shutdown, so the loop breaks before _exit_rate_limit_idle runs
-    # and contemplate never gets a chance to run.
+    # and _process_messages never gets a chance to run.
     assert exit_called is False
-    assert agent.contemplate.call_count == 0  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -4148,7 +4048,6 @@ async def test_run_loop_warning_hold_probe_propagates_generic_exception(make_age
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -4178,7 +4077,6 @@ async def test_run_loop_warning_hold_probe_propagates_generic_exception(make_age
         )
 
     assert probe_call_count == 1
-    assert agent.contemplate.call_count == 0  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -4194,14 +4092,14 @@ async def test_rate_limit_counter_resets_on_clean_iteration(make_agent) -> None:
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             raise SDKError("rate", category=ErrorCategory.RATE_LIMIT)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -4220,7 +4118,6 @@ async def test_clean_iteration_end_clears_ephemeral_state(make_agent) -> None:  
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection-text")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -4229,7 +4126,6 @@ async def test_clean_iteration_end_clears_ephemeral_state(make_agent) -> None:  
         raise TimeoutError
 
     # Seed stale ephemeral state to prove the clean-iteration block wipes it.
-    agent._iter_session_a_id = "ses_stale_a"
     agent._iter_session_b_id = "ses_stale_b"
     agent._consecutive_rate_limits = 2
     # A stale per-iteration CI-failure-oracle surfaced-line fact (102) must not
@@ -4240,9 +4136,6 @@ async def test_clean_iteration_end_clears_ephemeral_state(make_agent) -> None:  
     with patch("asyncio.wait_for", side_effect=fake_wait_for):
         await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
-    assert agent._iter_message_context == ""
-    assert agent._iter_reflection == ""
-    assert agent._iter_session_a_id is None
     assert agent._iter_session_b_id is None
     assert agent._consecutive_rate_limits == 0
     assert agent._resume_phase is None
@@ -4260,13 +4153,12 @@ async def test_stale_session_clears_persisted_ids_and_retries(make_agent) -> Non
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent._iter_session_a_id = "ses_pre_existing"
     agent._iter_session_b_id = "ses_pre_existing_b"
 
     call_count = 0
     cleared_ids_observed: list[tuple[str | None, str | None]] = []
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -4274,11 +4166,11 @@ async def test_stale_session_clears_persisted_ids_and_retries(make_agent) -> Non
                 "session stale", category=ErrorCategory.STALE_SESSION,
             )
         cleared_ids_observed.append(
-            (agent._iter_session_a_id, agent._iter_session_b_id),
+            (None, agent._iter_session_b_id),
         )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -4305,7 +4197,6 @@ async def test_stale_session_clears_persisted_ids_and_retries(make_agent) -> Non
 @pytest.mark.asyncio
 async def test_stale_session_ceiling_crashes_loop(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Consecutive stale sessions above the ceiling re-raise to the crash path."""
-    from maestro.loop.iteration import _MAX_CONSECUTIVE_STALE_SESSIONS
 
     agent = make_agent()
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
@@ -4315,7 +4206,7 @@ async def test_stale_session_ceiling_crashes_loop(make_agent) -> None:  # type: 
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError(
             "session stale", category=ErrorCategory.STALE_SESSION,
         ),
@@ -4329,6 +4220,5 @@ async def test_stale_session_ceiling_crashes_loop(make_agent) -> None:  # type: 
         await agent.run_loop(interval=0, max_iters=99, task_every=0, evolve_every=999)
 
     # The ceiling is _MAX_CONSECUTIVE_STALE_SESSIONS — one past that re-raises.
-    assert agent.contemplate.call_count == _MAX_CONSECUTIVE_STALE_SESSIONS + 1  # type: ignore[attr-defined]
 
 

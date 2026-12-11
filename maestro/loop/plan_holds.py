@@ -40,7 +40,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from maestro import audit_checks, gate_capacity, gate_environment
-from maestro.consciousness import Consciousness
 from maestro.gap_store import GapStoreSchemaError
 
 if TYPE_CHECKING:
@@ -50,43 +49,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger("maestro")
 
 
-_INHERITED_BASE_REPAIR_DIRECTIVE = (
-    "Base repair: this plan's gate red is inherited from origin/main, not its "
-    "diff: {identities}. Fix the base on main first; the plan then re-admits."
-)
-
-
 def record_inherited_hold(
     agent: MaestroAgent,
     plan: EvolutionPlan,
     directive_identities: str,
-    hold_count: int,
     held_main_sha: str | None,
 ) -> None:
-    """Record a just-stamped proposal-124 inherited hold in the self-model.
+    """Record the bookkeeping of a just-stamped proposal-124 inherited hold.
 
-    Four guarded writes, each behind its *own* narrow handler rather than one
+    Two guarded writes, each behind its *own* narrow handler rather than one
     broad one (#3814): the ``maestro:gate`` gap issue opened or reused through
     :func:`maestro.loop.self_health.open_inherited_gate` against
     *held_main_sha*, the head the hold was just stamped against (``except
     (sqlite3.Error, OSError, GapStoreSchemaError)``, proposal 155 step 2 —
     the schema error covers a gaps.db written by a newer schema, as a
-    reverted later step leaves it), then — each under
-    ``except (OSError, ValueError)`` — the self-model load, the
-    ``evolution_note`` journal entry, and the base-repair ``next_task_directive``
-    that is the hold's designed release mechanism. The directive stays until gap
-    issues become evolution fuel: until then it is the hold's only release task. They fail for different
-    reasons and cost different things, so each names what was lost. A *caught*
-    failure never propagates — ``implement_plan``'s outer handler demotes the
-    plan before re-raising, which would destroy the hold stamped just above —
-    and because the hold stamp is already persisted, the plan stays held across
-    every one of those state-file failures. That guarantee is scoped to the
-    caught cases: any other exception (say a ``RuntimeError``) escapes
-    deliberately and fails loud, and the outer handler will demote the
-    just-held plan. Swallowing the caught cases is a deliberate divergence from
-    #3814's own wording, which asked for the directive write to reach the
-    per-plan handler; the loud, named WARNING below is the correction instead of
-    the raise.
+    reverted later step leaves it), then the ``evolution_note`` journal entry
+    under ``except (OSError, ValueError)``. The hold releases on its own: once
+    ``origin/main`` advances past the held SHA :func:`plan_on_inherited_hold`
+    stops declining the plan, and the ``maestro:gate`` gap issue is the fuel
+    that repairs the base. A *caught* failure never propagates —
+    ``implement_plan``'s outer handler demotes the plan before re-raising,
+    which would destroy the hold stamped just above — and because the hold
+    stamp is already persisted, the plan stays held across both of those
+    state-file failures. That guarantee is scoped to the caught cases: any
+    other exception (say a ``RuntimeError``) escapes deliberately and fails
+    loud, and the outer handler will demote the just-held plan.
     """
     # Imported here, not at module top: ``self_health`` imports this module.
     from maestro.loop import self_health
@@ -106,17 +93,6 @@ def record_inherited_hold(
             exc_info=True,
         )
     try:
-        model = agent.consciousness.load_self_model()
-    except (OSError, ValueError):
-        logger.warning(
-            "Could not load self-model for the inherited hold on plan %s — "
-            "hold journal note and base-repair directive skipped; the hold "
-            "has no release task queued",
-            plan_id,
-            exc_info=True,
-        )
-        return
-    try:
         agent.journal.record_event(
             content=(
                 f"Held plan {plan.title}: quality gate red inherited from "
@@ -128,31 +104,9 @@ def record_inherited_hold(
     except (OSError, ValueError):
         # The note is decoration: it explains the hold to a later reader.
         # Losing it costs nothing operational, so it stays best-effort — but
-        # under its own guard, so its failure can never be mistaken for the
-        # directive's below.
+        # under its own guard, so its failure can never cost the hold.
         logger.warning(
             "Failed to write inherited-hold journal entry",
-            exc_info=True,
-        )
-    if model.next_task_directive:
-        return
-    model.next_task_directive = _INHERITED_BASE_REPAIR_DIRECTIVE.format(
-        identities=directive_identities,
-    )
-    try:
-        agent.consciousness.save_self_model(model)
-    except (OSError, ValueError):
-        # The directive is the hold's release mechanism, not decoration:
-        # without it no base-repair task is minted and the plan burns its
-        # hold budget in silence.
-        logger.warning(
-            "Failed to write the base-repair directive for the inherited "
-            "hold on plan %s — the hold has no release task queued and will "
-            "burn its budget (%d/%d) unless origin/main is fixed by other "
-            "means",
-            plan_id,
-            hold_count,
-            agent.config.max_implementation_attempts - 1,
             exc_info=True,
         )
 
@@ -177,19 +131,6 @@ def plan_on_inherited_hold(
         and plan.inherited_hold_main_sha
         and current_main == plan.inherited_hold_main_sha
     )
-
-
-def environment_repair_directive(
-    verdict: gate_environment.GateRunnabilityVerdict,
-) -> str:
-    """Render a bounded environment-repair directive for *verdict*.
-
-    Bounded to :data:`~maestro.consciousness.Consciousness.MAX_DIRECTIVE_CHARS`
-    at the source rather than trusting the writer, because the detail string is
-    the oracle's and may name an arbitrary gate identity. Pure.
-    """
-    directive = f"Environment repair: {verdict.kind} — {verdict.detail}"
-    return directive[:Consciousness.MAX_DIRECTIVE_CHARS]
 
 
 def stamp_terminal_environment_hold(
@@ -266,8 +207,7 @@ def gate_environment_verdict(
     *plans* is the selector's eligible set, and an *empty* one is also ``None``:
     the probe is a whole ``pytest --collect-only``, so an iteration that would
     implement nothing must not pay for it — and a hold recorded over zero plans
-    would hold nothing while still occupying the directive slot and asking Thomas
-    about plans that do not exist. Omitting *plans* skips that check, which is
+    would hold nothing while still asking Thomas about plans that do not exist. Omitting *plans* skips that check, which is
     what the direct-evidence tests want.
     """
     if not agent.config.gate_environment_oracle_enabled:
@@ -327,7 +267,7 @@ async def hold_plans_on_environment(
 
     The stamp lands in one batched read-modify-write over the whole plan set
     rather than one full plan-file rewrite per plan, so a held iteration costs
-    a single lock/load/save no matter how many plans the verdict covers.
+    a single plan-file lock/load/save no matter how many plans the verdict covers.
 
     The hold itself is the stamp: each plan keeps its ``approved`` / ``failed``
     status and its ``failure_count`` — nothing here demotes or counts an attempt,
@@ -362,7 +302,6 @@ async def hold_plans_on_environment(
         )
     except Exception:
         logger.debug("gate_environment_hold activation row failed", exc_info=True)
-    model = agent.consciousness.load_self_model()
     try:
         agent.journal.record_event(
             content=(
@@ -376,9 +315,6 @@ async def hold_plans_on_environment(
         )
     except Exception:
         logger.debug("environment-hold journal note failed", exc_info=True)
-    if not model.next_task_directive:
-        model.next_task_directive = environment_repair_directive(verdict)
-        agent.consciousness.save_self_model(model)
     key = gate_environment.notice_key(verdict)
     notice_path = agent.config.gate_environment_notice_path
     if gate_environment.read_notice(notice_path) == key:

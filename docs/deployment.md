@@ -1,8 +1,6 @@
 # Deployment
 
-> **Archived — no active deployment.** Maestro is no longer developed or deployed. This page records how the production host was set up while the experiment ran; read present-tense descriptions of the host as historical.
-
-Maestro ran on a **Hetzner Ubuntu VPS** in Docker containers with host bind mounts.
+Maestro runs on a **Hetzner Ubuntu VPS** in Docker containers with host bind mounts.
 
 ## Environment Prerequisites
 
@@ -37,14 +35,13 @@ Only secrets remain as environment variables. All configuration values have move
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Claude API key (one of this or OAuth token required) | Yes* |
 | `CLAUDE_CODE_OAUTH_TOKEN` | OAuth token from Max/Pro subscription | Yes* |
-| `GITHUB_TOKEN` | GitHub PAT (`contents:write`, `pull_requests:write`, `issues:write`, `repo` — see [Publication Track Deployment Prerequisites](#publication-track-deployment-prerequisites)) | Yes |
+| `GITHUB_TOKEN` | GitHub PAT (`contents:write`, `pull_requests:write`, `issues:write`) | Yes |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token for notifications | No (warn) |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID for notifications | No (warn) |
 | `MAESTRO_DASHBOARD_TOKEN` | Bearer token for dashboard auth | Set it before binding to a non-loopback host (warns if unset there) |
 | `MAESTRO_EMAIL_ADDRESS` | Email sender address (e.g. `operator@example.com`) | No |
 | `MAESTRO_EMAIL_PASSWORD` | Email account password or app password | No |
-| `MAESTRO_EMAIL_THOMAS` | Thomas's email address for direct communication | No |
-| `MAESTRO_ENV` | Environment name for TOML overlay selection | No |
+| `MAESTRO_ENV` | Environment name for TOML overlay selection (`docker compose` defaults it to `docker`) | No |
 
 \* At least one Claude credential is required.
 
@@ -60,7 +57,7 @@ The credential rules above cover the default `[sdk] provider = "anthropic"`. `ch
 | `openai` | `OPENAI_API_KEY` | Warns on a non-`sk-` prefix. Not yet registered — selecting it fails loud at startup until the Phase 3 tool-adapter wiring lands. |
 | `cli_paced` | `claude` on `PATH`, already logged in | Drives the `claude` CLI through a pty (see [CLI-paced provider](sdk-internals.md#cli-paced-provider-sdk-provider--cli_paced-proposal-056)); expects a logged-in CLI rather than an env-var key. Checks PATH presence (`shutil.which`) **and** an active login via a non-mutating `claude auth status --json` dry-probe (proposal 056 Step 13); a present-but-unauthenticated CLI raises a `claude auth login` remediation. |
 
-The `GITHUB_TOKEN` requirement and the Telegram/dashboard/publication checks stay provider-neutral.
+The `GITHUB_TOKEN` requirement and the Telegram/dashboard checks stay provider-neutral.
 
 **Per-phase routing precondition (proposal 067 Step 1).** `check_secrets()` also covers every provider named in the `[sdk] <phase>_provider` override map, with a phase-aware verdict: a provider routed to a phase that must be able to execute (`implementation` / `run_task`, `MUTATING_SDK_PHASE_NAMES` in `maestro/config.py`) gets the same hard startup error as a global selection — for `cli_paced`, the `claude auth login` remediation, with the failing phase named — while a provider routing only non-mutating phases degrades to a warning: the loop starts, and the routed phases fail loud at their first query. A per-phase route to the already-checked global provider is not re-checked.
 
@@ -78,12 +75,12 @@ Capability parity (proposal 061) and the subprocess action-gate (proposal 066) m
 
 ```toml
 [sdk]
-contemplation_provider = "cli_paced"
+messages_provider = "cli_paced"
 ```
 
 Preconditions: a logged-in `claude` CLI on PATH in the loop container, and `maestro preflight` green. With only a non-mutating phase routed, a logged-out CLI is a preflight *warning*, not a blocker (see the per-phase routing precondition above) — fix the login anyway; the canary phase cannot serve a query without it. For the canary's observability signals to mean anything, a marker pack covering the container's CLI version should be configured (`[sdk.cli_paced] marker_pack`, above): without one, session continuity, sidecar metering, the rate-limit/expired error taxonomy, and the slash probe are all in their honest degenerate state — every turn EOFs, every usage row is unmetered, and a rate-limited session reads as a generic stall — so the soak would be observing the degraded path, not the one being promoted. **Registry status:** no pack currently covers the claude 2.1.x TUI (see the layout findings in [sdk-internals](sdk-internals.md#cli-paced-provider-sdk-provider--cli_paced-proposal-056)); until one ships, run the canary with that caveat in mind.
 
-Watch the health signal over a soak of at least a handful of iterations:
+Watch the health signal over a soak of at least a handful of iterations that include inbound messages. The messages phase makes an SDK call only when Thomas sent a reply-worthy message, so send a few during the soak and confirm the app log shows at least one `cli_paced` reply call; a soak with zero canary calls passes the gate below vacuously and does not count:
 
 - **Clean iterations** — the canary phase completes in the app log with no `cli_paced` error-taxonomy crashes and no stream-idle teardowns (`stream_idle_timeout_seconds` + the SIGTERM→SIGKILL ladder bound a wedged child; a teardown firing is a signal, not a recovery).
 - **No `ApprovalRequiredError`** — `maestro_sdk`'s approval handler is deny-by-default: a wedged or unexpectedly-prompting CLI fails loud rather than auto-approving or hanging on a modal. Any occurrence in the log is a no-go.
@@ -95,7 +92,7 @@ Watch the health signal over a soak of at least a handful of iterations:
 
 ```toml
 [sdk]
-contemplation_provider = "cli_paced"
+messages_provider = "cli_paced"
 implementation_provider = "cli_paced"   # or run_task_provider
 ```
 
@@ -105,36 +102,14 @@ Two startup guards now apply on top of the canary preconditions: `validate_actio
 
 ```toml
 [sdk]
-# contemplation_provider = "cli_paced"   # removed (or set to "anthropic")
+# messages_provider = "cli_paced"   # removed (or set to "anthropic")
 ```
 
 Restart the loop container; the next iteration runs entirely on the reverted provider. No state migration: sessions are rebuilt per iteration, and mixed-provider `usage.jsonl` / `cost_samples.jsonl` histories coexist — attribution names which provider produced each row. The same single-line revert applies to a global `[sdk] provider` selection.
 
-## Publication Track Deployment Prerequisites
-
-Required before enabling [proposal 033](proposals/publication/033-publication-execution-pipeline.md) (`Publisher` phase) in production. The deploy PAT must carry the `repo` scope so `gh repo create` succeeds.
-
-**Rotation procedure:**
-
-1. Regenerate the deploy PAT at https://github.com/settings/tokens with scopes:
-   `contents:write`, `pull_requests:write`, `issues:write`, **`repo`**.
-2. Update the Docker secret / `.env` value for `GITHUB_TOKEN`.
-3. Restart the loop container. The dashboard does **not** need restart — it never calls `gh repo create`.
-
-**Verification (in the loop container):**
-
-```bash
-docker exec maestro-loop gh auth status --show-token
-# expect 'repo' listed in the scope summary
-```
-
-**Container credential helper:**
+## GitHub Token and Credential Helper
 
 The entrypoint at `scripts/docker-entrypoint.sh:16-19` runs `gh auth setup-git` on every container start (after `GITHUB_TOKEN` is in env, before the loop process starts). This writes `credential.https://github.com.helper` to `~/.gitconfig` and is idempotent — a base-image refresh cannot silently strip it.
-
-**Startup soft-check:**
-
-When `[publication] enabled = true`, `check_secrets()` runs `gh auth status --show-token` (5s timeout, best-effort) and emits a WARNING if `repo` is not in the output. Non-blocking; swallows on any error. See [proposal 039](proposals/publication/039-github-token-scope-elevation.md).
 
 ## Docker Setup
 
@@ -167,7 +142,7 @@ docker compose stop               # Graceful shutdown (SIGTERM, may wait minutes
 
 **Important:** The `maestro shutdown` and `maestro kill` CLI commands use PID files and only work within the same process namespace. In Docker, use `docker compose stop` for graceful shutdown and `docker compose down` to remove containers. Graceful stop respects the loop's `stop_grace_period` (1800 s) so the in-flight phase + SDK call can finish before the container exits; the wait ends as soon as `run_loop` returns, so a deploy typically blocks for the remainder of the current phase only.
 
-**Graceful stop can take several minutes.** The `loop` service has `stop_grace_period: 1800s` so that an in-flight phase (`contemplate` / `evolve` / `run_task`, routinely 5–10 min) and its SDK call complete naturally before the container exits. `docker compose stop loop` (and `scripts/safe-deploy.sh`, which passes `-t 1800` explicitly) will block until the phase returns. In practice the container exits the moment `run_loop` finishes — the 30 min ceiling only fires if the loop is genuinely stuck.
+**Graceful stop can take several minutes.** The `loop` service has `stop_grace_period: 1800s` so that an in-flight phase (`evolve` / `run_task`, routinely 5–10 min) and its SDK call complete naturally before the container exits. `docker compose stop loop` (and `scripts/safe-deploy.sh`, which passes `-t 1800` explicitly) will block until the phase returns. In practice the container exits the moment `run_loop` finishes — the 30 min ceiling only fires if the loop is genuinely stuck.
 
 ## Restart Policy
 
@@ -198,7 +173,7 @@ The `Dockerfile` bakes a non-editable copy of `maestro/` into `/usr/local/lib/py
 
 **Writable path** (gated by `[ -w /workspace ]` — the loop container):
 1. `pip uninstall -y maestro` to drop the baked copy
-2. Remove stale `/workspace/maestro.egg-info` and `/workspace/maestro_review.egg-info` directories (setuptools' `os.utime` can fail on bind-mounted filesystems with different ownership/mount semantics)
+2. Remove stale `/workspace/maestro.egg-info` and `/workspace/maestro_sdk.egg-info` directories (setuptools' `os.utime` can fail on bind-mounted filesystems with different ownership/mount semantics)
 3. `pip install --quiet --no-cache-dir -e "/workspace[dev,email]" -c /workspace/constraints.txt` — writes a `.pth` file pointing at `/workspace`, so `import maestro` resolves there directly; `-c /workspace/constraints.txt` pins the production dependency set to the same versions the image build and CI resolved so this runtime re-resolve cannot drift; the `email` extra keeps the optional `aiosmtplib`/`aioimaplib` libs installed so the loop container's `MAESTRO_EMAIL_*` surface keeps functioning
 
 **Read-only path** (the dashboard container mounts `.:/workspace:ro`):
@@ -206,10 +181,10 @@ The `Dockerfile` bakes a non-editable copy of `maestro/` into `/usr/local/lib/py
 - Relies on `PYTHONPATH=/workspace` from the Dockerfile to put the bind-mounted workspace ahead of site-packages on `sys.path`
 - `pip uninstall -y maestro` lives *inside* the writable branch because running it on the read-only path would leave the container with no maestro install at all
 
-**Sibling distributions (`maestro_sdk/`, `maestro_review/`)**: both are excluded from maestro's own distribution (`pyproject.toml` `packages.find` exclude), so each must be installed as a *real* distribution in its own right — in two places:
+**Sibling distribution (`maestro_sdk/`)**: it is excluded from maestro's own distribution (`pyproject.toml` `packages.find` exclude), so it must be installed as a *real* distribution in its own right — in two places:
 
-- The `Dockerfile` base stage `COPY`s both trees and runs `pip install --no-cache-dir -e "maestro_sdk/" -e "maestro_review/"` **before** `pip install --no-cache-dir -c constraints.txt ".[dev,email]"`, matching the sibling editable installs `.github/workflows/quality-gates.yml` performs — `maestro_sdk/` in the gates job and `maestro_review/` in the separate sibling-packages job, no single line covering both (pinned across the whole workflow by `tests/test_dockerfile_structure.py::test_sibling_editable_installs_match_ci`).
-- The entrypoint's **writable path** editable-reinstalls both from the bind-mount (`pip install -e "/workspace/maestro_sdk" -e "/workspace/maestro_review"`) ahead of the `maestro` reinstall, and that failure is **fatal** exactly like the `maestro` one — a container that starts with a stale or absent sibling would fail gate collection instead.
+- The `Dockerfile` base stage `COPY`s the tree and runs `pip install --no-cache-dir -e "maestro_sdk/"` **before** `pip install --no-cache-dir -c constraints.txt ".[dev,email]"`, matching the sibling editable install `.github/workflows/quality-gates.yml` performs (pinned across the whole workflow by `tests/test_dockerfile_structure.py::test_sibling_editable_installs_match_ci`).
+- The entrypoint's **writable path** editable-reinstalls it from the bind-mount (`pip install -e "/workspace/maestro_sdk"`) ahead of the `maestro` reinstall, and that failure is **fatal** exactly like the `maestro` one — a container that starts with a stale or absent sibling would fail gate collection instead.
 
 Why a real distribution matters: `PYTHONPATH=/workspace` puts the bind-mounted repo root on `sys.path`, where `maestro_sdk/` is a src-layout directory with no top-level `__init__.py` and so resolves as a half-empty PEP 420 namespace — `import maestro_sdk` succeeds but every submodule import (e.g. `maestro_sdk.mcp_config`, which `maestro/providers/cli_paced.py` needs) raises, aborting in-container gate runs at collection. A regular or static-`.pth` editable install puts the sibling on `sys.path` as a *path entry*, which beats the `/workspace/maestro_sdk` namespace portion; a finder-hook editable install would sit behind `PathFinder` and lose to it.
 
@@ -217,8 +192,8 @@ Why a real distribution matters: `PYTHONPATH=/workspace` puts the bind-mounted r
 
 ```bash
 # 1. The baked base-stage install (the path the read-only and MAESTRO_SKIP_PIP_SYNC
-#    containers run). Exits 0 when both siblings are real distributions.
-docker compose run --rm --entrypoint python loop -c "import maestro_sdk.mcp_config, maestro_review"
+#    containers run). Exits 0 when the sibling is a real distribution.
+docker compose run --rm --entrypoint python loop -c "import maestro_sdk.mcp_config"
 
 # 2. On the running loop container: the bind-mount reinstall won over the namespace
 #    shadow, and gate collection reaches the modules that import the sibling.
@@ -242,12 +217,14 @@ The same root phase also seeds an empty, writable `~/.claude.json` (`/home/maest
 
 ## Continuous Deployment
 
-Production deployment is automated but runs **on the production host**, not on a CI runner. A deploy starts from a `production` GitHub deployment record — the *intent* — which an operator creates by hand (e.g. `gh api repos/<owner>/<repo>/deployments -f ref=main -f environment=production -F auto_merge=false -F 'required_contexts[]'`) or from a deploy workflow of their own after Quality Gates pass on `main`; this repository ships no such workflow. The host-local systemd deploy agent (`scripts/deploy-agent.sh`, installed and enabled out-of-band — see [deploy/systemd/README.md](../deploy/systemd/README.md#the-deploy-agent-executable-units)) polls that record and, when its target sha is `origin/main`'s tip, runs `scripts/safe-deploy.sh` locally for a blue-green rollout with automatic rollback. Running on the host, the agent owns the ≤30-minute graceful-stop window, so no dropped connection can sever a deploy mid-flight.
+Production deployment is automated but runs **on the production host**, not on a CI runner. `deploy.yml` (on the metronome CI pool) only *publishes the intent*: after Quality Gates pass on `main` it creates a `production` GitHub deployment record and stops. The host-local systemd deploy agent (`scripts/deploy-agent.sh`, installed and enabled out-of-band — see [deploy/systemd/README.md](../deploy/systemd/README.md#the-deploy-agent-executable-units)) polls that record and, when its target sha is `origin/main`'s tip, runs `scripts/safe-deploy.sh` locally for a blue-green rollout with automatic rollback. Running on the host, the agent owns the ≤30-minute graceful-stop window, so no dropped connection can sever a deploy mid-flight.
 
-**Trigger:** a `production` deployment record whose target sha is `origin/main`'s tip.
+**Triggers (the deployment record `deploy.yml` publishes):**
+- **Automatic** — after Quality Gates pass on `main`
+- **Manual** — via the Actions tab (`workflow_dispatch`)
 
 **What `safe-deploy.sh` does, once the host agent runs it:**
-1. **Git config allowlist and hardened git** — before its first git command, runs `python3 -I scripts/deploy_git_config_check.py`, which refuses the deploy (exit code 4, nothing changed; persistent, so the deploy agent keeps its attempt marker and does not retry) when `.git/config` holds a key outside `DEPLOY_GIT_CONFIG_ALLOWLIST`, `remote.origin.url` is not the expected origin, `.git/info/attributes` is non-empty, or a `.git/commondir` / `.git/config.worktree` redirects what git reads — and runs the same check again before the fetch (exit 4) and once the loop is stopped, right before `reset --hard` (exit 2, loop left stopped, tree untouched); every git command then runs through a shell `git` function adding `-c safe.bareRepository=explicit -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.sshCommand= -c credential.helper=` plus one fixed inline credential helper, scoped to `https://github.com`, that answers with `MAESTRO_DEPLOY_GIT_TOKEN` (set from `GITHUB_TOKEN`), so no planted config key or inherited helper runs on the host through `safe-deploy.sh`'s own git calls. Residual: `deploy-agent.sh`'s pre-flight `git rev-parse HEAD` / `git ls-remote origin` run unhardened in the same checkout before the check, so a planted transport key can still run there; also until the deploy-clone cutover, the checker and `safe-deploy.sh` themselves run from the agent-writable checkout, so the loop could edit them before the stop; the proposal accepts this until the deploy moves to the deploy clone
+1. **Git config allowlist and hardened git** — before its first git command, runs `python3 -I scripts/deploy_git_config_check.py`, which refuses the deploy (exit code 4, nothing changed; persistent, so the deploy agent keeps its attempt marker and does not retry) when `.git/config` holds a key outside `DEPLOY_GIT_CONFIG_ALLOWLIST`, `remote.origin.url` is not the expected origin (`DEPLOY_EXPECTED_ORIGIN`), `.git/info/attributes` is non-empty, or a `.git/commondir` / `.git/config.worktree` redirects what git reads — and runs the same check again before the fetch (exit 4) and once the loop is stopped, right before `reset --hard` (exit 2, loop left stopped, tree untouched); every git command then runs through a shell `git` function adding `-c safe.bareRepository=explicit -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.sshCommand= -c credential.helper=` plus one fixed inline credential helper, scoped to `https://github.com`, that answers with `MAESTRO_DEPLOY_GIT_TOKEN` (set from `GITHUB_TOKEN`), so no planted config key or inherited helper runs on the host through `safe-deploy.sh`'s own git calls. Residual: `deploy-agent.sh`'s pre-flight `git rev-parse HEAD` / `git ls-remote origin` run unhardened in the same checkout before the check, so a planted transport key can still run there; also until the deploy-clone cutover, the checker and `safe-deploy.sh` themselves run from the agent-writable checkout, so the loop could edit them before the stop; the proposal accepts this until the deploy moves to the deploy clone
 2. Tags the current Docker images as `rollback` for quick restoration
 3. **Fetches and pins the target** — a read-only `git fetch origin main`, pinning `FETCH_HEAD` as the deploy target; the working tree is not touched yet, so source never changes under a running loop
 4. **Pre-deploy disk-space guard** — reads free space on the Docker root and, if it is below `MAESTRO_DEPLOY_MIN_FREE_KB` (default 5 GiB), aborts *before* stopping the loop (exit code 3), leaving the loop running rather than stranded `Exited (0)` on a build that would die on `No space left on device`. Override the threshold with the `MAESTRO_DEPLOY_MIN_FREE_KB` env var.
@@ -257,7 +234,7 @@ Production deployment is automated but runs **on the production host**, not on a
 8. Rebuilds the Docker image only if `pyproject.toml`, `Dockerfile`, `scripts/docker-entrypoint.sh`, or `constraints.txt` changed, or the image's `pyproject.sha256` label no longer matches the workspace
 9. Runs two smoke tests against a throwaway snapshot volume of the memory directory (both containers set `MAESTRO_SKIP_PIP_SYNC=1` so the entrypoint skips its workspace-dependency resolve — the image already matches the current `pyproject.toml`, so the resolve would be a no-op taking several seconds per run):
    - **Preflight** — `maestro preflight` validates imports, config, secrets, schema, and state files
-   - **Single iteration (smoke mode)** — `maestro loop --smoke --max-iters 1` runs the full loop phase dispatch against the snapshot. In smoke mode `contemplate` runs with the same SDK settings as production (effort, model, session reuse, `update_self_model`), so one real end-to-end Claude SDK round-trip catches deploy-time credential, network, and model drift; the phases that do external work or downstream evolution — `respond_to_messages`, `implement_approved_plans`, `check_merged_plans`, `process_rejected_plans`, `generate_task`, `evolve`, and `dream` — are skipped. Phase orchestration, heartbeat, startup notification, and shutdown paths all still execute.
+   - **Single iteration (smoke mode)** — `maestro loop --smoke --max-iters 1` runs the full loop phase dispatch against the snapshot. In smoke mode each iteration makes one tool-free, session-attached `smoke_probe` call (whatever the resume cursor), so one real end-to-end Claude SDK round-trip on the production configuration catches deploy-time credential, network, and model drift; the phases that spend tokens, do external work or downstream evolution — `respond_to_messages`, `implement_approved_plans`, `check_merged_plans`, `process_rejected_plans`, `evolve`, and `dream` — are skipped. Phase orchestration, heartbeat, startup notification, and shutdown paths all still execute. The outcome is classified three ways: exit 0 passes; exit 75 together with the `MAESTRO_SMOKE_OUTCOME=inconclusive reason=rate_limited resets_at=…` stdout marker is *inconclusive* (the Anthropic account is rate-limited, so the new build is untested — neither a pass nor a failure; see exit code 5 below); any other non-zero exit, including 75 without the marker or the 600 s timeout, is a failure.
 10. Starts services with the new build (`docker compose up -d`, then force-recreates the dashboard)
 11. Waits for health checks to pass (up to 5 minutes)
 12. On any failure: **automatically rolls back** to the previous image and code
@@ -266,36 +243,42 @@ Production deployment is automated but runs **on the production host**, not on a
 - Code is reset to the pre-deploy commit via `git reset --hard $ROLLBACK_HEAD`
 - Docker images are restored from the `rollback` tag
 - Services are restarted from the rolled-back state
-- Exit code 1 = rollback succeeded, exit code 2 = rollback itself failed, or a git config was refused after the loop stopped (no reset attempted — on re-exec, before the forward reset, or inside rollback before its reset, where services are explicitly stopped; manual intervention needed), exit code 3 = deploy aborted before any change (e.g. low disk) with the loop left running — nothing was deployed or rolled back, and the agent re-drives it; exit code 4 = git config refused before any change, loop left running, not retried until a human fixes `.git/config`
+- Exit code 1 = rollback succeeded, exit code 2 = rollback itself failed, or a git config was refused after the loop stopped (no reset attempted — on re-exec, before the forward reset, or inside rollback before its reset, where services are explicitly stopped; manual intervention needed), exit code 3 = deploy aborted before any change (e.g. low disk) with the loop left running — nothing was deployed or rolled back, and the agent re-drives it; exit code 4 = git config refused before any change, loop left running, not retried until a human fixes `.git/config`; exit code 5 = smoke inconclusive (account rate-limited): previous version restored as on exit 1; the agent posts a `queued` status and re-drives the same deployment after the reported reset (plus a 120 s margin, clamped to 5 min–6 h; a doubling backoff when the reset is unknown), within a bounded number of deferrals (`MAX_DEFERRALS` in `scripts/deploy_retry.py`), single-flighted under the same `flock`; a spent budget keeps the attempt marker like exit 1. An unreadable deferral record fails open: it is moved aside to `*.bad` with one Telegram alert, and the attempt guard still refuses ids that really failed. Exits 1, 2 and 4 are never retried.
 
-**Failure visibility:** the deploy runs autonomously, so nobody watches for it. A *deploy* failure is the **host agent**'s to surface (guarantees pinned by `tests/test_deploy_agent.py`); a failure to create the record is whoever created it's to surface, since the agent never runs:
-- The agent stamps the `production` GitHub deployment status (`in_progress` → `success`/`failure`/`error`) as it drives the deploy, so a failed deploy is visible on the repo's Environments page without opening a log. Whatever creates the record should write no status itself — the agent owns the lifecycle, so nothing else can stamp a premature "success".
-- On a non-zero `safe-deploy.sh` exit the agent pushes a best-effort Telegram alert using the same `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` vars `config.py` reads, escalating exit code 2 (rollback-also-failed) to a distinct manual-intervention headline and exit code 3 (aborted before any change, loop left running) to a distinct "nothing deployed" headline. Missing creds or a failed send degrade to a warning, never a hard failure.
+**Failure visibility:** the deploy runs autonomously, so nobody watches for it. A *deploy* failure is the **host agent**'s to surface (guarantees pinned by `tests/test_deploy_agent.py`); a *publish* failure — which creates no record, so the agent never runs — is the **workflow**'s to surface (pinned by `tests/test_deploy_failure_alerting.py`):
+- The agent stamps the `production` GitHub deployment status (`in_progress` → `success`/`failure`/`error`, or `queued` for a deferred exit-5 retry) as it drives the deploy, so a failed deploy is visible on the repo's Environments page without opening a log. `deploy.yml` deliberately declares no `environment:` key and writes no status itself — the agent owns the lifecycle, so the job cannot stamp a premature "success".
+- On a non-zero `safe-deploy.sh` exit the agent pushes a best-effort Telegram alert using the same `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` vars `config.py` reads, escalating exit code 2 (rollback-also-failed) to a distinct manual-intervention headline and exit code 3 (aborted before any change, loop left running) to a distinct "nothing deployed" headline; exit code 5 gets a non-alarming "Deploy deferred" headline naming the retry time — it says deferred, never failed. Missing creds or a failed send degrade to a warning, never a hard failure.
+- The status `description` is plain printable ASCII of at most 140 characters (each exit arm sets a `STATUS_DESC` next to its emoji Telegram `HEADLINE`, and `post_status` strips and truncates as a backstop): the one rejected status post on record (`gh: Validation Failed (HTTP 422)`) led with a 4-byte emoji, so the emoji stays in Telegram only. `post_status` logs gh's response body when a post is rejected, so a residual validation error names its field.
+- `deploy.yml`'s publish step carries its own best-effort `if: failure()` Telegram alert, because a failed publish creates no record and the host agent never runs — so the agent's alert would never fire. It uses the `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` repository secrets; if they are unset the alert degrades to a workflow warning, never a hard failure. (Configure these as repo Actions secrets for the alert to actually send from the CI runner.)
 
 **Setup:**
 - Install and enable the host deploy agent (its service + timer) per [deploy/systemd/README.md](../deploy/systemd/README.md#the-deploy-agent-executable-units). Set its `WorkingDirectory=` (or a `DEPLOY_DIR` env var, default `$HOME/maestro`) to the repo clone on the VPS, run it as the deploy user with Docker permissions, and give it a `GITHUB_TOKEN` to poll deployment records and stamp their status.
 - Optional: set the `MAESTRO_DEPLOY_MIN_FREE_KB` env var in the agent's environment to override the pre-deploy disk-space threshold (default `5242880`, i.e. 5 GiB). When free space on the Docker root drops below it, the deploy aborts *before* stopping the loop (exit code 3), leaving the loop running rather than dying mid-deploy on `No space left on device`.
 
-**Concurrency:** the host agent is single-flighted by `flock` so an activation overlapping a still-running deploy is a no-op. No CI job runs on the production host, so nothing contends with the deploy for the box's Docker daemon or working tree.
+**Concurrency:** `deploy.yml` keeps a `concurrency: deploy-production` group so overlapping triggers don't publish racing deployment records, and the host agent is single-flighted by `flock` so an activation overlapping a still-running deploy is a no-op. No CI job runs on the production host, so nothing contends with the deploy for the box's Docker daemon or working tree.
 
 ### Deploy clone (host trust root — first act)
 
 The deploy clone is the host-side checkout the agent cannot write; every later host script a runbook tells Thomas to run comes from it. Create it once, by hand:
 
-1. `sudo install -d -o <thomas-user> -g <thomas-user> -m 0755 /opt/maestro-deploy`
-2. As Thomas: `git clone https://github.com/thomas-sodon/maestro-agent.git /opt/maestro-deploy`. Never copy or clone the loop checkout — its `.git/` is agent-writable.
+1. `sudo install -d -o <thomas-user> -g <thomas-user> -m 0755 /home/maestro/maestro-deploy`
+2. As Thomas: `git clone https://github.com/thomas-sodon/maestro.git /home/maestro/maestro-deploy`. Never copy or clone the loop checkout — its `.git/` is agent-writable.
 3. Verify:
-   - `stat -c %U /opt/maestro-deploy` prints Thomas's user;
-   - `sudo -u maestro test -w /opt/maestro-deploy` fails (non-zero);
-   - `find /opt/maestro-deploy ! -user <thomas-user>` prints nothing;
-   - `python3 -I /opt/maestro-deploy/scripts/deploy_git_config_check.py --repo /opt/maestro-deploy --expected-origin https://github.com/thomas-sodon/maestro-agent.git` exits 0.
-4. These checks do not prove the clone is tamper-proof: when the clone's parent directory belongs to the agent user, the agent can rename or replace `/opt/maestro-deploy` wholesale — a known risk a later owner check closes. No container mounts the clone, and `safe-deploy.sh` does not deploy from it yet; that move is a later increment.
+   - `stat -c %U /home/maestro/maestro-deploy` prints Thomas's user;
+   - `sudo -u maestro test -w /home/maestro/maestro-deploy` fails (non-zero);
+   - `find /home/maestro/maestro-deploy ! -user <thomas-user>` prints nothing;
+   - `python3 -I /home/maestro/maestro-deploy/scripts/deploy_git_config_check.py --repo /home/maestro/maestro-deploy --expected-origin https://github.com/thomas-sodon/maestro.git` exits 0.
+4. These checks do not prove the clone is tamper-proof: `/home/maestro` itself belongs to the agent user, which can rename or replace `/home/maestro/maestro-deploy` wholesale — a known risk a later owner check closes. No container mounts the clone, and `safe-deploy.sh` does not deploy from it yet; that move is a later increment.
 
-**Pre-merge operator check:** before the first deploy that carries the allowlist, run the checker against `$HOME/maestro` (`python3 -I scripts/deploy_git_config_check.py --repo $HOME/maestro --expected-origin https://github.com/thomas-sodon/maestro-agent.git`) and remove any key it names. This check is mandatory, not advisory: the first deploy carrying this change runs the *old*, unchecked `safe-deploy.sh`, which fetches, stops the loop, runs `reset --hard`, then re-execs the new script. A refused config there takes the re-exec branch and exits 2 ("manual intervention required"), leaving the loop stopped and the tree at the new commit. Recovery: fix the keys the checker names (re-run it until it passes), then re-run the deploy, or restart the loop with `docker compose up -d loop`. Once the new script is live, a refused config at start or before the fetch exits 4 (nothing changed, loop left running; the deploy agent keeps its attempt marker on exit 4, so after fixing the config re-run the deploy by hand or create a new deployment record); one refused after the loop stopped, before the reset, exits 2 with the loop left stopped and the tree untouched — fix the config and re-run the deploy. Also confirm the deploy agent's environment carries `GITHUB_TOKEN`: the inherited `credential.helper=store` is now cleared, so the fixed helper is the fetch's only credential source.
+**Pre-merge operator check:** before the first deploy that carries the allowlist, run the checker against `$HOME/maestro` (`python3 -I scripts/deploy_git_config_check.py --repo $HOME/maestro --expected-origin https://github.com/thomas-sodon/maestro.git`) and remove any key it names. This check is mandatory, not advisory: the first deploy carrying this change runs the *old*, unchecked `safe-deploy.sh`, which fetches, stops the loop, runs `reset --hard`, then re-execs the new script. A refused config there takes the re-exec branch and exits 2 ("manual intervention required"), leaving the loop stopped and the tree at the new commit. Recovery: fix the keys the checker names (re-run it until it passes), then re-run the deploy, or restart the loop with `docker compose up -d loop`. Once the new script is live, a refused config at start or before the fetch exits 4 (nothing changed, loop left running; the deploy agent keeps its attempt marker on exit 4, so after fixing the config re-run the deploy by hand or create a new deployment record); one refused after the loop stopped, before the reset, exits 2 with the loop left stopped and the tree untouched — fix the config and re-run the deploy. Also confirm the deploy agent's environment carries `GITHUB_TOKEN`: the inherited `credential.helper=store` is now cleared, so the fixed helper is the fetch's only credential source.
+
+### Repository origin switch
+
+The repository moved back to `thomas-sodon/maestro`. On 2026-11-22 the production remote was switched with `git -C $HOME/maestro remote set-url origin https://github.com/thomas-sodon/maestro.git`, and the deploy check now accepts only that origin. Any host clone still naming the organization (for example `/home/maestro/maestro-deploy`, if it was cloned from the organization URL) fails the check with exit 3 until the same `set-url` is run on it.
 
 ## HTTPS / Reverse Proxy
 
-External access to the dashboard is via `https://maestro.example.com` through an nginx reverse proxy with a Cloudflare origin SSL certificate. The nginx config lives in `nginx/maestro.conf` (symlinked on the server to `/etc/nginx/sites-enabled/`). Base `maestro.toml` binds the dashboard to `127.0.0.1`. Inside the container, `maestro.production.toml` sets `[dashboard] host = "0.0.0.0"` so Docker's port forwarding can reach it, and `docker-compose.yml` publishes that port on the host's `127.0.0.1:8420` only, so it is not exposed externally except through nginx. A container run under any other `MAESTRO_ENV` needs the same `[dashboard] host = "0.0.0.0"` key in its overlay (for example a gitignored `maestro.local.toml`); on the base default the dashboard is unreachable through the published port while its in-container healthcheck still passes.
+External access to the dashboard is via `https://maestro.example.com` through an nginx reverse proxy with a Cloudflare origin SSL certificate. The nginx config lives in `nginx/maestro.conf` (symlinked on the server to `/etc/nginx/sites-enabled/`). Base `maestro.toml` binds the dashboard to `127.0.0.1`. Inside the container, `maestro.production.toml` sets `[dashboard] host = "0.0.0.0"` so Docker's port forwarding can reach it, and `docker-compose.yml` publishes that port on the host's `127.0.0.1:8420` only, so it is not exposed externally except through nginx. `docker-compose.yml` defaults `MAESTRO_ENV` to `docker`, whose neutral `maestro.docker.toml` sets only that bind and names no repository, reviewer or operator login; the production host sets `MAESTRO_ENV=production` in its `.env`. A container run under any other `MAESTRO_ENV` needs the same `[dashboard] host = "0.0.0.0"` key in its overlay (for example a gitignored `maestro.local.toml`); on the base default the dashboard is unreachable through the published port while its in-container healthcheck still passes.
 
 Traffic flow: Client → Cloudflare edge → nginx (port 443, origin cert) → localhost:8420 (dashboard)
 
@@ -335,7 +318,7 @@ toolbelt entry to the Dockerfile's `apt-get install` list.
 
 `maestro preflight` (which `safe-deploy.sh` runs as its smoke test) and every
 command that builds an agent (`_build_agent`: `loop`, `serve`, `run`,
-`resume-task`, `contemplate`, `evolve`, `workspace-counterfactual`) also
+`resume-task`, `evolve`) also
 fold the contract, always offline — a launcher package stays `unverified` and never counts. `[loop] runtime_contract_enforced`
 decides what a required violation does: on, preflight prints a `FAIL:` line
 naming each entry and exits `1`, so safe-deploy rolls the deploy back before the
@@ -368,7 +351,7 @@ Checks performed:
 - Configuration loads and validates (TOML + env vars)
 - Authentication is configured (API key or OAuth token)
 - Memory directory exists and is writable
-- State files load without error (self_model, journal, tasks, plans)
+- State files load without error (self_model, loop_state, journal, tasks, plans); preflight prints the evolution count from `loop_state.json`
 - All core modules import successfully
 
 Used by the safe deploy script as the first smoke test before bringing the new build online.
@@ -382,7 +365,7 @@ When the loop dies without a graceful `shutdown()` (SIGKILL, OOM, unhandled exce
 On detection, Maestro:
 
 1. **Logs a WARNING** ("Crash detected and reported") to the app log so the event is grep-able alongside the rest of the crash context.
-2. **Pings Thomas on Telegram** with the phase and iteration (e.g. `Maestro crashed (phase=contemplate, iter=3). Check app logs for details.`).
+2. **Pings Thomas on Telegram** with the phase and iteration (e.g. `Maestro crashed (phase=evolve, iter=3). Check app logs for details.`).
 3. **Records a journal milestone event** (`triggered_by="crash"`, in `events.jsonl` — operational records never enter the inner-thought journal or a prompt), readable with `maestro journal --events` or the dashboard Journal tab's Events toggle.
 
 Triage relies on the app logs — there is no auto-filed GitHub issue and no LLM-driven root-cause analysis. Crash reporting is best-effort throughout: it will never itself crash the startup path.
@@ -391,7 +374,7 @@ Manual end-to-end verification:
 
 ```bash
 # On a scratch workspace with Telegram secrets set:
-echo '{"iteration": 3, "next_phase": "contemplate"}' > ./data/lifecycle.json
+echo '{"iteration": 3, "next_phase": "evolve"}' > ./data/lifecycle.json
 maestro loop --max-iters 1
 # Expect: a "Crash detected and reported" WARNING in the app log and a
 # Telegram ping naming the phase + iteration. No GitHub issue is created.

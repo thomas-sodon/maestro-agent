@@ -115,15 +115,12 @@ async def test_run_loop_crashes_on_message_processing_failure(make_agent, mem_fs
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent._process_messages = AsyncMock(side_effect=RuntimeError("broken"))  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="broken"):
         await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
-    # The phase raised before contemplate could run, so contemplate was never called.
-    agent.contemplate.assert_not_called()
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -217,7 +214,7 @@ async def test_process_messages_context_bounded(make_agent, mem_fs):  # type: ig
     assert context.endswith(newest)
     kept = context.count("from Thomas]")
     assert context.startswith(f"[{30 - kept} earlier message(s) omitted")
-    requests = agent.consciousness.load_self_model().pending_user_requests
+    requests = agent.loop_state.load().pending_user_requests
     assert len(requests) == 10
     assert store.get_unread() == []
 
@@ -312,7 +309,6 @@ async def test_process_messages_no_store_clears_reply_context(make_agent):  # ty
 
 def test_respond_to_messages_phase_skipped_for_notice_only_batch(make_agent) -> None:  # type: ignore[no-untyped-def]
     agent = make_agent()
-    agent._iter_message_context = "[Info from Thomas] Pre-deploy notice"
     agent._iter_reply_context = ""
     with patch(
         "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=False,
@@ -327,7 +323,6 @@ def test_respond_to_messages_phase_skipped_for_notice_only_batch(make_agent) -> 
 
 def test_respond_to_messages_phase_runs_for_reply_context(make_agent) -> None:  # type: ignore[no-untyped-def]
     agent = make_agent()
-    agent._iter_message_context = "[Info from Thomas] Real note"
     agent._iter_reply_context = "[Info from Thomas] Real note"
     with patch(
         "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=False,
@@ -392,7 +387,7 @@ async def test_respond_to_messages_generates_and_sends(make_agent, mem_fs):  # t
     mock_result = MockQueryResult(response="Got it, Thomas! I'll focus on testing.")
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)):
         await agent._respond_to_messages(
-            "[Instruction from Thomas] Focus on testing.", "I reflected on testing.",
+            "[Instruction from Thomas] Focus on testing.",
         )
 
     msgs = store.get_recent()
@@ -429,7 +424,7 @@ async def test_respond_to_messages_history_omits_pre_deploy_notice(make_agent, m
 
     mock_result = MockQueryResult(response="Ack")
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)) as mock_q:
-        await agent._respond_to_messages("[Info from Thomas] Real note", "r")
+        await agent._respond_to_messages("[Info from Thomas] Real note")
 
     prompt = mock_q.call_args.kwargs["prompt"]
     assert "[Thomas] Real note" in prompt
@@ -450,13 +445,13 @@ async def test_respond_to_messages_passes_chars_complete(make_agent, mem_fs):  #
     mock_result = MockQueryResult(response="Reply from Maestro")
 
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)) as mock_q:
-        await agent._respond_to_messages("ctx", "reflection")
+        await agent._respond_to_messages("ctx")
     assert mock_q.call_args.kwargs.get("complete_on") is chars_complete(200)
 
     with patch(
         "maestro.agent.query_on_session", AsyncMock(return_value=mock_result),
     ) as mock_qos:
-        await agent._respond_to_messages("ctx", "reflection", session=MagicMock())
+        await agent._respond_to_messages("ctx", session=MagicMock())
     assert mock_qos.call_args.kwargs.get("complete_on") is chars_complete(200)
 
 
@@ -469,7 +464,7 @@ async def test_respond_to_messages_sessionless_is_tool_free(make_agent, mem_fs):
 
     mock_result = MockQueryResult(response="Reply from Maestro")
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)) as mock_q:
-        await agent._respond_to_messages("ctx", "reflection")
+        await agent._respond_to_messages("ctx")
     assert mock_q.call_args.kwargs["options"].tools == []
 
 
@@ -490,7 +485,7 @@ async def test_respond_to_messages_prompt_states_configured_max_length(make_agen
 
     mock_result = MockQueryResult(response="Reply from Maestro")
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)) as mock_q:
-        await agent._respond_to_messages("ctx", "reflection")
+        await agent._respond_to_messages("ctx")
 
     prompt = mock_q.call_args.kwargs["prompt"]
     assert "1234" in prompt
@@ -504,7 +499,7 @@ async def test_respond_to_messages_skips_when_no_context(make_agent, mem_fs):  #
     agent.message_store = MessageStore(Path("/fake/agent"))
 
     with patch("maestro.agent.query", AsyncMock()) as mock_query:
-        await agent._respond_to_messages("", "some reflection")
+        await agent._respond_to_messages("")
 
     mock_query.assert_not_called()
 
@@ -516,7 +511,7 @@ async def test_respond_to_messages_skips_when_no_store(make_agent):  # type: ign
     assert agent.message_store is None
 
     with patch("maestro.agent.query", AsyncMock()) as mock_query:
-        await agent._respond_to_messages("some context", "some reflection")
+        await agent._respond_to_messages("some context")
 
     mock_query.assert_not_called()
 
@@ -530,7 +525,7 @@ async def test_respond_to_messages_propagates_query_failure(make_agent, mem_fs):
 
     with patch("maestro.agent.query", AsyncMock(side_effect=RuntimeError("LLM down"))), \
          pytest.raises(RuntimeError, match="LLM down"):
-        await agent._respond_to_messages("some context", "reflection")
+        await agent._respond_to_messages("some context")
 
     # No message was saved because the query failed before save_message was reached.
     assert len(store.get_recent()) == 0
@@ -555,7 +550,7 @@ async def test_respond_to_messages_propagates_notify_failure(make_agent, mem_fs)
         patch("maestro.agent.query", AsyncMock(return_value=mock_result)),
         pytest.raises(RuntimeError, match="Telegram down"),
     ):
-        await agent._respond_to_messages("some context", "reflection")
+        await agent._respond_to_messages("some context")
 
     msgs = store.get_recent()
     assert len(msgs) == 1
@@ -574,7 +569,7 @@ async def test_respond_to_messages_truncates_long_response(make_agent, mem_fs): 
     long_response = "A" * 200
     mock_result = MockQueryResult(response=long_response)
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)):
-        await agent._respond_to_messages("context", "reflection")
+        await agent._respond_to_messages("context")
 
     msgs = store.get_recent()
     assert len(msgs) == 1
@@ -590,13 +585,13 @@ async def test_respond_to_messages_skips_empty_response(make_agent, mem_fs):  # 
 
     mock_result = MockQueryResult(response="   ")
     with patch("maestro.agent.query", AsyncMock(return_value=mock_result)):
-        await agent._respond_to_messages("context", "reflection")
+        await agent._respond_to_messages("context")
 
     assert len(store.get_recent()) == 0
 
 
 @pytest.mark.asyncio
-async def test_run_loop_sends_response_after_contemplate(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+async def test_run_loop_sends_response_to_inbound_message(make_agent, mem_fs):  # type: ignore[no-untyped-def]
     """Integration: messages in store -> loop processes them -> response sent."""
     agent = make_agent()
     store = MessageStore(Path("/fake/agent"))
@@ -613,12 +608,7 @@ async def test_run_loop_sends_response_after_contemplate(make_agent, mem_fs):  #
     ))
 
     mock_text = MockQueryResult(response="Hello Thomas!")
-    # Consciousness's update_self_model now propagates JSON parse failures
-    # (fail-loud, CLAUDE.md → "Fail loud"), so its query path needs valid
-    # JSON; the agent's response-message path keeps plain text.
-    mock_json = MockQueryResult(response="{}")
-    with patch("maestro.consciousness.query", AsyncMock(return_value=mock_json)), \
-         patch("maestro.agent.query", AsyncMock(return_value=mock_text)):
+    with patch("maestro.agent.query", AsyncMock(return_value=mock_text)):
         await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
     # Should have the original message + Maestro's response
@@ -670,7 +660,7 @@ async def test_tool_read_does_not_preempt_instruction_enqueue(make_agent, mem_fs
 
     await agent._process_messages()
 
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert model.pending_user_requests == ["Add a unit test for X"]
     assert store.get_unread() == []
 
@@ -688,7 +678,7 @@ async def test_messaging_tool_read_does_not_preempt_instruction_enqueue(make_age
 
     await agent._process_messages()
 
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert model.pending_user_requests == ["Add a unit test for X"]
     assert store.get_unread() == []
 
@@ -753,7 +743,7 @@ async def test_mis_threaded_reply_logs_info_and_is_not_enqueued(  # type: ignore
         await agent._process_messages()
 
     assert "unmatched question q-gone (answer)" in caplog.text
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []
     assert store.get_unread() == []
 
 
@@ -788,7 +778,6 @@ async def test_run_loop_telegram_reply_readmits_blocked_plan(make_agent) -> None
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -823,7 +812,7 @@ async def test_run_loop_telegram_reply_readmits_blocked_plan(make_agent) -> None
     assert stored is not None
     assert stored.status == "approved"
     assert stored.blocked_answer == "runner fixed, retry it"
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []
 
 
 async def _capture_on_message(agent, **run_kwargs):  # type: ignore[no-untyped-def]
@@ -847,7 +836,6 @@ async def _capture_on_message(agent, **run_kwargs):  # type: ignore[no-untyped-d
     agent._install_signal_handlers = MagicMock()
     agent._write_pid_file = MagicMock()
     agent.contributions.check_for_contributions = MagicMock()
-    agent.contemplate = AsyncMock(return_value="reflection")
     agent._implement_approved_plans = AsyncMock()
     agent.evolve = AsyncMock()
     agent.shutdown = AsyncMock()
@@ -892,7 +880,7 @@ async def test_run_loop_telegram_plan_reply_folds_into_ledger(make_agent) -> Non
     plan = agent.memory.get_plan("pf1")
     assert plan is not None
     assert [f.text for f in plan.reviewer_feedback] == ["drop step 2"]
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []
     assert agent._lifecycle._feedback_pending is None
     notices = [c.args[0] for c in agent.notifier.notify.await_args_list]
     assert notices == [
@@ -917,7 +905,7 @@ async def test_run_loop_telegram_plan_reply_flag_off_enqueues(make_agent) -> Non
     plan = agent.memory.get_plan("pf1")
     assert plan is not None
     assert plan.reviewer_feedback == []
-    assert agent.consciousness.load_self_model().pending_user_requests == [
+    assert agent.loop_state.load().pending_user_requests == [
         "drop step 2",
     ]
 
@@ -948,7 +936,7 @@ async def test_run_loop_telegram_plan_reply_unserviced_enqueues(  # type: ignore
     plan = agent.memory.get_plan("pf1")
     assert plan is not None
     assert plan.reviewer_feedback == []
-    assert agent.consciousness.load_self_model().pending_user_requests == [
+    assert agent.loop_state.load().pending_user_requests == [
         "drop step 2",
     ]
 
@@ -986,7 +974,7 @@ async def test_gap_decision_reply_removes_label_and_is_not_enqueued(  # type: ig
     await agent._process_messages()
 
     agent.issues.remove_label.assert_called_once_with(7, "needs-decision")
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []
     assert store.get_unread() == []
 
 
@@ -1003,7 +991,23 @@ async def test_second_gap_decision_reply_is_ignored(make_agent, mem_fs) -> None:
     await agent._process_messages()
 
     agent.issues.remove_label.assert_not_called()
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []
+
+
+@pytest.mark.asyncio
+async def test_second_gap_decision_reply_after_park_is_ignored(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
+    agent = make_agent()
+    store = MessageStore(agent.config.memory_dir)
+    agent.message_store = store
+    agent.issues = MagicMock()
+    _gap_question(store)
+    _gap_reply(store, "g1", "park")
+    _gap_reply(store, "g2", "build")
+
+    await agent._process_messages()
+
+    agent.issues.remove_label.assert_not_called()
+    assert agent.loop_state.load().pending_user_requests == []
 
 
 @pytest.mark.asyncio
@@ -1021,6 +1025,224 @@ async def test_ordinary_question_reply_still_enqueued(make_agent, mem_fs) -> Non
     await agent._process_messages()
 
     agent.issues.remove_label.assert_not_called()
-    assert agent.consciousness.load_self_model().pending_user_requests == [
+    assert agent.loop_state.load().pending_user_requests == [
         "build the scraper",
     ]
+
+
+# --- queued-instruction ack + task-reply threading ---
+
+
+@pytest.mark.asyncio
+async def test_process_messages_records_instruction_source(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.loop_state import UserRequestSource
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_src"))
+    agent.message_store = store
+    _save_thomas_instruction(store, "Do X")
+    await agent._process_messages()
+    model = agent.loop_state.load()
+    assert model.pending_user_requests == ["Do X"]
+    assert model.user_request_sources == [UserRequestSource("Do X", "t1")]
+
+
+@pytest.mark.asyncio
+async def test_process_messages_redrain_records_no_duplicate_source(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.loop_state import UserRequestSource
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_src2"))
+    agent.message_store = store
+    _save_thomas_instruction(store, "Do X")
+    with patch.object(store, "mark_read_many"):
+        await agent._process_messages()
+    await agent._process_messages()
+    model = agent.loop_state.load()
+    assert model.pending_user_requests == ["Do X"]
+    assert model.user_request_sources == [UserRequestSource("Do X", "t1")]
+
+
+@pytest.mark.asyncio
+async def test_process_messages_tags_queued_instruction_in_reply_context_only(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.prompts.defaults import QUEUED_INSTRUCTION_LABEL
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_tag"))
+    agent.message_store = store
+    _save_thomas_instruction(store, "Do X")
+    context = await agent._process_messages()
+    assert context == "[Instruction from Thomas] Do X"
+    assert agent._iter_reply_context == f"[{QUEUED_INSTRUCTION_LABEL}] Do X"
+
+    # Already-recorded id: no new append or source, but still tagged.
+    agent2 = make_agent()
+    store2 = MessageStore(Path("/fake/agent_tag2"))
+    agent2.message_store = store2
+    agent2.loop_state.mutate(lambda s: s.enqueued_instruction_ids.append("t1"))
+    before = agent2.loop_state.load().user_request_sources
+    _save_thomas_instruction(store2, "Do X")
+    await agent2._process_messages()
+    assert agent2._iter_reply_context == f"[{QUEUED_INSTRUCTION_LABEL}] Do X"
+    assert agent2.loop_state.load().user_request_sources == before
+
+
+@pytest.mark.asyncio
+async def test_process_messages_full_queue_gets_no_queued_tag(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.loop_state import MAX_QUEUE_ITEMS
+    from maestro.prompts.defaults import QUEUED_INSTRUCTION_LABEL
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_full"))
+    agent.message_store = store
+    full = [f"q{i}" for i in range(MAX_QUEUE_ITEMS)]
+    agent.loop_state.mutate(lambda s: s.pending_user_requests.extend(full))
+    _save_thomas_instruction(store, "Do X")
+    await agent._process_messages()
+    model = agent.loop_state.load()
+    assert model.pending_user_requests == full
+    assert model.user_request_sources == []
+    assert model.enqueued_instruction_ids == ["t1"]
+    assert agent._iter_reply_context == "[Instruction from Thomas] Do X"
+    assert QUEUED_INSTRUCTION_LABEL not in agent._iter_reply_context
+
+
+@pytest.mark.asyncio
+async def test_process_messages_full_queue_duplicate_gets_no_queued_tag(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.loop_state import MAX_QUEUE_ITEMS
+    from maestro.prompts.defaults import QUEUED_INSTRUCTION_LABEL
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_full_dup"))
+    agent.message_store = store
+    full = [f"q{i}" for i in range(MAX_QUEUE_ITEMS)]
+    agent.loop_state.mutate(lambda s: s.pending_user_requests.extend(full))
+    for mid in ("t1", "t2"):
+        store.save_message(Message(
+            message_id=mid, timestamp="2026-03-31T00:00:00+00:00",
+            sender="thomas", content="Do X", message_type="instruction",
+        ))
+    await agent._process_messages()
+    model = agent.loop_state.load()
+    assert model.pending_user_requests == full
+    assert model.enqueued_instruction_ids == ["t1", "t2"]
+    assert QUEUED_INSTRUCTION_LABEL not in agent._iter_reply_context
+
+
+@pytest.mark.asyncio
+async def test_process_messages_redrain_of_capped_id_gets_no_queued_tag(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.loop_state import MAX_QUEUE_ITEMS
+    from maestro.prompts.defaults import QUEUED_INSTRUCTION_LABEL
+
+    agent = make_agent()
+    store = MessageStore(Path("/fake/agent_full_redrain"))
+    agent.message_store = store
+    full = [f"q{i}" for i in range(MAX_QUEUE_ITEMS)]
+
+    def _seed(s):  # type: ignore[no-untyped-def]
+        s.pending_user_requests.extend(full)
+        s.enqueued_instruction_ids.append("t1")
+
+    agent.loop_state.mutate(_seed)
+    _save_thomas_instruction(store, "Do X")
+    await agent._process_messages()
+    assert agent.loop_state.load().pending_user_requests == full
+    assert agent._iter_reply_context == "[Instruction from Thomas] Do X"
+    assert QUEUED_INSTRUCTION_LABEL not in agent._iter_reply_context
+
+
+@pytest.mark.asyncio
+async def test_respond_to_messages_bare_label_phrase_adds_no_directive(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.prompts.defaults import (
+        QUEUED_INSTRUCTION_ACK_DIRECTIVE,
+        QUEUED_INSTRUCTION_LABEL,
+    )
+
+    agent = make_agent()
+    agent.message_store = MessageStore(Path("/fake/agent_bare"))
+    agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
+    with patch(
+        "maestro.agent.query", AsyncMock(return_value=MockQueryResult(response="ok")),
+    ) as mock_q:
+        await agent._respond_to_messages(
+            f"[Question from Thomas] what does {QUEUED_INSTRUCTION_LABEL} mean?",
+        )
+    assert QUEUED_INSTRUCTION_ACK_DIRECTIVE not in mock_q.call_args.kwargs["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_respond_to_messages_appends_ack_directive_for_queued_instruction(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.prompts.defaults import (
+        QUEUED_INSTRUCTION_ACK_DIRECTIVE,
+        QUEUED_INSTRUCTION_LABEL,
+    )
+
+    agent = make_agent()
+    agent.message_store = MessageStore(Path("/fake/agent_ack"))
+    agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
+    with patch(
+        "maestro.agent.query", AsyncMock(return_value=MockQueryResult(response="On it")),
+    ) as mock_q:
+        await agent._respond_to_messages(f"[{QUEUED_INSTRUCTION_LABEL}] Do X")
+    prompt = mock_q.call_args.kwargs["prompt"]
+    assert prompt.endswith("\n\n" + QUEUED_INSTRUCTION_ACK_DIRECTIVE)
+
+
+@pytest.mark.parametrize("context", [
+    "[Question from Thomas] Why?",
+    "[Info from Thomas] FYI",
+    "[Plan Feedback from Thomas] tweak it",
+    "[Answer from Thomas] yes, close gap",
+])
+@pytest.mark.asyncio
+async def test_respond_to_messages_non_queued_prompt_byte_identical(make_agent, mem_fs, context):  # type: ignore[no-untyped-def]
+    from maestro.agent import MAX_MESSAGE_CONTEXT_CHARS
+    from maestro.prompts.defaults import MESSAGE_RESPONSE_PROMPT
+
+    agent = make_agent()
+    agent.message_store = MessageStore(Path("/fake/agent_nq"))
+    agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
+    with patch(
+        "maestro.agent.query", AsyncMock(return_value=MockQueryResult(response="ok")),
+    ) as mock_q:
+        await agent._respond_to_messages(context)
+    expected = MESSAGE_RESPONSE_PROMPT.format(
+        messages=context[:MAX_MESSAGE_CONTEXT_CHARS],
+        conversation_context="",
+        max_chars=agent.config.message_max_length,
+    )
+    assert mock_q.call_args.kwargs["prompt"] == expected
+
+
+@pytest.mark.asyncio
+async def test_respond_to_messages_system_byte_identical_with_and_without_queued(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    from maestro.prompts.defaults import QUEUED_INSTRUCTION_LABEL
+
+    agent = make_agent()
+    agent.message_store = MessageStore(Path("/fake/agent_sys"))
+    agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
+    result = MockQueryResult(response="ok")
+    systems: list[str] = []
+    for ctx in ("[Question from Thomas] Why?", f"[{QUEUED_INSTRUCTION_LABEL}] Do X"):
+        with patch("maestro.agent.query", AsyncMock(return_value=result)) as mock_q:
+            await agent._respond_to_messages(ctx)
+        systems.append(mock_q.call_args.kwargs["system"])
+    assert systems[0] == systems[1]
+    assert systems[0] == agent.consciousness.get_identity_prompt()
+
+    created: list[str] = []
+
+    async def _create(*_a, **kw):  # type: ignore[no-untyped-def]
+        created.append(kw.get("system"))
+        return MagicMock()
+
+    agent.config.enable_session_reuse = True
+    agent._iter_reply_context = f"[{QUEUED_INSTRUCTION_LABEL}] Do X"
+    with (
+        patch("maestro.agent.create_session", _create),
+        patch("maestro.agent.query_on_session", AsyncMock(return_value=result)) as qos,
+        patch("maestro.agent.disconnect_session", AsyncMock()),
+    ):
+        await agent._phase_respond_to_messages(iteration=1)
+    assert qos.await_count == 1
+    assert created == [agent.consciousness.get_identity_prompt()]

@@ -9,7 +9,7 @@ Maestro is built around a fail-loud → RCA doctrine (CLAUDE.md →
 A broad/blind ``except`` whose body logs-and-falls-through (or is
 empty/``pass``/bare ``continue``/``break``) violates this doctrine: it converts crash signal into
 a warning, hides defects in working functionality, and starves the RCA
-pathway. This test walks ``maestro/`` and ``maestro_review/`` and fails
+pathway. This test walks ``maestro/`` and fails
 when one is found that is neither in the documented allowlist nor in
 an acceptable shape (re-raise / typed-failure return / narrow
 exception type).
@@ -38,16 +38,16 @@ from pathlib import Path
 
 import pytest
 
-# Repo-relative paths to the packages under test.
+# Repo-relative paths to the package under test. (The in-tree reviewer package
+# that was once a second scanned root retired in favour of the external
+# Answerable tool, which enforces its own rules in its own repository.)
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MAESTRO_ROOT = _REPO_ROOT / "maestro"
-_MAESTRO_REVIEW_ROOT = _REPO_ROOT / "maestro_review"
 
 # Whole-function exemptions: every flagged broad ``except`` inside the
 # named function may bypass the rule. Each entry is
 # ``(repo_relative_path, function_name)`` — path-qualified to prevent
-# basename collisions between ``maestro/`` and ``maestro_review/``
-# (e.g. both packages have a ``cli.py``). The allowlist is reserved
+# basename collisions between modules in different subpackages. The allowlist is reserved
 # for sites whose documented contract IS log-and-fall-through. The
 # intent of this test is to prevent NEW silencer-shape handlers from
 # landing — existing legacy sites are documented here so the fence
@@ -62,9 +62,9 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # must shut down cleanly even if the operator notification fails.
     ("maestro/agent.py", "shutdown"),
     # (Exception, asyncio.CancelledError) at the Telegram polling stop
-    # in ``run_loop``'s finally block — cleanup cannot itself prevent
+    # in ``_run_loop_body``'s finally block — cleanup cannot itself prevent
     # shutdown, but SystemExit/KeyboardInterrupt still propagate (#398).
-    ("maestro/loop/iteration.py", "run_loop"),
+    ("maestro/loop/iteration.py", "_run_loop_body"),
     # Crash reporting cannot itself crash the startup path.
     ("maestro/crash.py", "handle_crash"),
 
@@ -191,7 +191,7 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # sibling module rather than growing it): it retains the one best-effort site
     # the finally carried — the ``contextlib.suppress(Exception)`` wrapping
     # ``disconnect_session(run_session)`` — the same SDK-teardown contract as
-    # ``_disconnect_best_effort`` / ``_phase_implement_approved_plans`` (a teardown
+    # ``_disconnect_best_effort`` (a teardown
     # failure must not crash the completed task). The four teardown VCS ops live in
     # ``_teardown_task_branch`` above and the entry-time reset probe in
     # ``task_setup.prepare_task_branch``, leaving this single suppress as the only
@@ -201,16 +201,6 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # Surfaced by the broad-``contextlib.suppress`` detector.
     ("maestro/loop/lifecycle.py", "teardown_task_run"),
 
-    # ── Background introspection (best-effort by design) ──────────
-    # Distillation / pair-building / resolution recording produce
-    # additional context for the contemplation prompt; if the side
-    # path fails, the prompt simply lacks the extra context.
-    ("maestro/agent.py", "_distill_findings"),
-    # Criteria-anchored outcome assessment is best-effort; on failure
-    # the step-count-based outcome is returned unchanged.
-    ("maestro/loop/implementation.py", "_assess_criteria_outcome"),
-    ("maestro/agent.py", "_build_self_directed_pairs"),
-    ("maestro/agent.py", "_record_question_resolutions"),
     # Inbound-message processing pipeline: per-message failures log
     # and continue so one bad message doesn't kill the queue.
     ("maestro/agent.py", "_process_messages"),
@@ -224,21 +214,17 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # Probe + diagnostic helpers — best-effort observability.
     ("maestro/agent.py", "_probe_rate_limit"),
     ("maestro/diagnostics.py", "build_diagnostic_snapshot"),
-    # Publication callback ack helpers — Telegram-side ack failures
-    # should not roll back the dashboard-side resolution.
-    ("maestro/agent.py", "_on_publication_approve"),
-    ("maestro/agent.py", "_on_publication_reject"),
     # Cross-surface ask-thomas helper — Telegram outage tolerated.
     ("maestro/agent.py", "ask_thomas"),
 
-    # ── Main-phase inner best-effort sites (contemplate / evolve /
+    # ── Main-phase inner best-effort sites (evolve /
     # impl lineage) — there is NO "outer guard" here: each phase
     # method's top-level ``try`` is a bare ``try/finally`` with zero
     # ``except`` handlers, so nothing catches a phase-level failure at
     # this level. Every entry below exempts *inner* best-effort sites
     # whose contract is genuinely log-and-fall-through — prompt-context
-    # side paths and journal writes inside ``contemplate`` (``evolve``'s three
-    # went with reflect, proposal 155 step 4),
+    # side paths (``evolve``'s three went with reflect, proposal 155 step 4;
+    # ``contemplate``'s went with the priced reflection, proposal 169 step 2),
     # and the plan-lifecycle side paths of the implementation lineage
     # (``_implement_approved_plans`` / ``implement_plan`` /
     # ``_demote_plan_to_failed``). ``_implement_approved_plans`` holds two:
@@ -249,7 +235,6 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # ``_teardown_task_branch`` entry above, following the ``task_setup.prepare_task_branch`` / ``task_delivery.commit_task_artifacts``
     # precedent.) Their breadth is pinned by ``_ENTRY_HANDLER_BASELINE``,
     # so the exempt surface can only shrink — see CLAUDE.md → "Fail loud".
-    ("maestro/loop/contemplation.py", "contemplate"),
     ("maestro/loop/implementation.py", "_implement_approved_plans"),
     ("maestro/loop/implementation.py", "implement_plan"),
     ("maestro/loop/implementation.py", "_demote_plan_to_failed"),
@@ -257,19 +242,6 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # ``journal_plan_refusal`` logs loudly (``exc_info=True``) and falls through
     # so a failed reflective note never strands an already-decided refusal.
     ("maestro/loop/plan_refusal.py", "journal_plan_refusal"),
-
-    # ── Artifact-review side paths ────────────────────────────────
-    # The phase method's outer LLM-call / parse-result swallows are
-    # already-documented best-effort: the reviewer skips a cycle
-    # rather than crashing the loop on a single LLM hiccup.
-    ("maestro/artifact_review.py", "review"),
-    # ``_emit_publication_if_eligible``'s remaining broad excepts
-    # cover ``resolve_owner`` and ``repo_exists`` — host-API
-    # tolerated failures (auth lapse / network blip) that demote to
-    # ``improve`` without blocking.
-    ("maestro/artifact_review.py", "_emit_publication_if_eligible"),
-    # Backfill is by definition best-effort retry of missed work.
-    ("maestro/artifact_review.py", "_maybe_backfill_proposals"),
 
     # ── CLI entry points — maestro/ (operator-facing best-effort) ─
     ("maestro/cli.py", "cmd_preflight"),
@@ -284,8 +256,7 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # every dashboard refresh; an unexpected raise while reading
     # operational state must degrade to a safe fallback, not 500 the
     # panel. The failure is logged loud (``warning`` + ``exc_info``) for
-    # RCA while the response keeps a stable shape — mirrors
-    # loop/contemplation.py::contemplate. Extracted to a module-level helper so this
+    # RCA while the response keeps a stable shape. Extracted to a module-level helper so this
     # allowlist entry exempts only this guard, not the whole create_router
     # factory (nested closures resolve to their outer function).
     ("maestro/dashboard/routes.py", "_diagnostics_response"),
@@ -333,17 +304,8 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     ("maestro/notifications/telegram.py", "_handle_callback"),
     ("maestro/notifications/telegram.py", "resolve_plan"),
     ("maestro/notifications/telegram.py", "_retire_plan_message"),
-    ("maestro/notifications/telegram.py", "resolve_publication"),
     ("maestro/notifications/telegram.py", "_update_message_after_action"),
     ("maestro/notifications/telegram.py", "_update_message_already_resolved"),
-    # Publication notify helpers — Telegram outage tolerated.
-    ("maestro/publication.py", "_notify_success"),
-    ("maestro/publication.py", "_notify_failure"),
-    # Cross-surface Telegram-button cleanup — UI hygiene, not a
-    # publication step. A bot-API outage must not break the publish
-    # pipeline (mirror of agent.py's resolve_plan wrappers).
-    ("maestro/publication.py", "_publish"),
-    ("maestro/publication.py", "_resolve_rejected_publications"),
     # ``discard_changes`` cleanup must never raise.
     ("maestro/vcs.py", "discard_changes"),
 
@@ -374,34 +336,6 @@ _FUNCTION_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # transient and within the retry budget.
     ("maestro/sdk.py", "_query_impl"),
     ("maestro/sdk.py", "_query_on_session_impl"),
-    # ``_phase_implement_approved_plans`` ends Session A before per-plan
-    # implementation via ``suppress(Exception): await disconnect_session(...)``
-    # — the same best-effort SDK-teardown contract as ``_disconnect_best_effort``
-    # (the three already-allowlisted ``agent.py`` phase methods —
-    # ``teardown_task_run``, ``implement_plan``, ``run_loop`` — wrap the same
-    # ``disconnect_session`` call). A teardown failure must not crash the phase.
-    ("maestro/agent.py", "_phase_implement_approved_plans"),
-
-    # ── maestro_review/ ───────────────────────────────────────────
-    # CLI entry point is best-effort by contract; a single bad
-    # invocation should not crash the whole batch.
-    ("maestro_review/cli.py", "main"),
-    ("maestro_review/cli.py", "_load_review_defaults"),
-    # The disputed-finding issue is already created when the thread-annotation
-    # reply is attempted; a transient reply failure logs and continues so the
-    # remaining findings in the pass are not dropped.
-    ("maestro_review/review.py", "_handle_disagreements"),
-    # ``_patch_sdk_stderr_drain``'s ``suppress(TimeoutError, Exception)`` guards
-    # the best-effort stderr drain before the primary ``ProcessError`` re-raise
-    # on the very next line. ``TaskHandle.wait()`` re-raises the task's own
-    # exception, so the broad arm keeps a secondary stderr-reader failure from
-    # displacing the primary error signal — narrowing would trade the primary
-    # error for a secondary one, so it is allowlisted, not narrowed.
-    ("maestro_review/sdk.py", "_patch_sdk_stderr_drain"),
-    # ``query``'s retry handler logs captured CLI stderr at ``error`` and falls
-    # through only to retry a transient failure; a non-transient failure or the
-    # final attempt re-raises, so no failure is swallowed (#4165).
-    ("maestro_review/sdk.py", "query"),
 })
 
 
@@ -667,14 +601,14 @@ def _scan_flagged_sites() -> tuple[tuple[str, int, str, _FlaggedNode], ...]:
 
     Returns a tuple of ``(repo_relative_path, lineno, enclosing_function,
     node)`` for each silencer-shape node ``_detect_silencer_handlers``
-    finds under ``maestro/`` and ``maestro_review/`` — broad ``except`` handlers
+    finds under ``maestro/`` — broad ``except`` handlers
     and broad ``contextlib.suppress`` ``with`` blocks alike. Memoized because
     the tree is immutable for the duration of a run and both the fence and the
     allowlist hygiene check consume it — a second independent walk would double
     a scan that already dominates this module's runtime under coverage.
     """
     sites: list[tuple[str, int, str, _FlaggedNode]] = []
-    for root in (_MAESTRO_ROOT, _MAESTRO_REVIEW_ROOT):
+    for root in (_MAESTRO_ROOT,):
         for path in sorted(root.rglob("*.py")):
             rel = str(path.relative_to(_REPO_ROOT))
             source = path.read_text(encoding="utf-8")
@@ -712,7 +646,7 @@ def _stale_allowlist_entries(
 # ``test_allowlist_entry_breadth_is_ratcheted`` fails when the live count of any
 # entry diverges from its pin, so allowlist breadth can only move by a deliberate,
 # reviewed baseline edit — the exempt surface only ever shrinks.
-# The ``run_loop`` / ``implement_plan`` pins each carry one extra handler over
+# The ``_run_loop_body`` / ``implement_plan`` pins each carry one extra handler over
 # the whole-function-extraction baseline: the ``contextlib.suppress(Exception)``
 # around their ``disconnect_session`` call, surfaced by the
 # broad-``contextlib.suppress`` detector and allowlisted as best-effort SDK
@@ -725,10 +659,9 @@ def _stale_allowlist_entries(
 # ``journal_plan_refusal``, lowering this pin from 5 to 4; the inherited-hold
 # arm's self-model bookkeeping then moved to
 # ``loop/plan_holds.py::record_inherited_hold``, where its single broad handler
-# split into three narrow ``except (OSError, ValueError)`` guards — self-model
-# load, journal note, and base-repair directive save, each naming what was lost
-# — lowering this pin again from 4 to 3, since a narrow handler is not exempted
-# machinery at all.)
+# split into narrow guards — now the gap-issue open and the journal note, each
+# naming what was lost — lowering this pin again from 4 to 3, since a narrow
+# handler is not exempted machinery at all.)
 # ``maestro/loop/task_setup.py``'s ``prepare_task_branch`` (pinned at 2) shields
 # no ``disconnect_session`` call;
 # its two handlers are the entry-time ``contextlib.suppress(Exception)`` around
@@ -736,13 +669,14 @@ def _stale_allowlist_entries(
 # dirty-tree probe — both best-effort entry-time working-tree resets that log
 # and fall through.
 _ENTRY_HANDLER_BASELINE: dict[tuple[str, str], int] = {
-    ("maestro/loop/iteration.py", "run_loop"): 11,
-    ("maestro/loop/contemplation.py", "contemplate"): 7,
+    # 11 -> 10 (2026-11-27): the iteration-start status snapshot's handler
+    # left with the status ping.
+    # Re-keyed run_loop -> _run_loop_body (2026-12-08): the body moved
+    # into the helper so run_loop owns the heartbeat sink; count unchanged.
+    ("maestro/loop/iteration.py", "_run_loop_body"): 10,
     ("maestro/cli.py", "cmd_notify_pre_deploy"): 5,
     ("maestro/agent.py", "_teardown_task_branch"): 4,
-    ("maestro/artifact_review.py", "_maybe_backfill_proposals"): 4,
     ("maestro/cli.py", "cmd_preflight"): 4,
-    ("maestro_review/cli.py", "main"): 4,
     ("maestro/loop/task_delivery.py", "apply_push_delivery_reconciliation"): 3,
     ("maestro/loop/implementation.py", "implement_plan"): 3,
     ("maestro/agent.py", "shutdown"): 3,
@@ -751,14 +685,11 @@ _ENTRY_HANDLER_BASELINE: dict[tuple[str, str], int] = {
     ("maestro/loop/task_setup.py", "prepare_task_branch"): 2,
     ("maestro/agent.py", "_on_shutdown_signal"): 2,
     ("maestro/loop/implementation.py", "_snapshot_version"): 2,
-    ("maestro/artifact_review.py", "_emit_publication_if_eligible"): 2,
-    ("maestro/artifact_review.py", "review"): 2,
     ("maestro/contributions.py", "check_for_contributions"): 2,
     ("maestro/crash.py", "handle_crash"): 2,
     ("maestro/evolution_tend.py", "_reconcile_orphan_branches"): 2,
     ("maestro/loop/lifecycle.py", "maybe_notify_maintenance_transition"): 2,
     ("maestro/loop/lifecycle.py", "maybe_notify_peak_throttle_transition"): 2,
-    ("maestro/publication.py", "_notify_success"): 2,
 }
 
 
@@ -931,16 +862,12 @@ def _body_is_debug_swallow(handler: ast.ExceptHandler) -> bool:
 def _scan_debug_swallow_sites() -> tuple[tuple[str, int, str], ...]:
     """Return ``(repo_relative_path, lineno, enclosing_function)`` per carve-out site.
 
-    Walks ``maestro/`` **and** ``maestro_review/`` — exactly the roots
-    ``_scan_flagged_sites`` covers — flagging every broad handler
-    ``_body_is_debug_swallow`` matches. Scanning the narrower tree would leave
-    ``maestro_review/`` free to accrete the very swallows this pin exists to
-    bound; it holds none today, so covering it costs nothing but closes that
-    path. Memoized for the same reason as the fence's scan: the tree is
+    Walks ``maestro/`` — exactly the root ``_scan_flagged_sites`` covers —
+    flagging every broad handler ``_body_is_debug_swallow`` matches. Memoized for the same reason as the fence's scan: the tree is
     immutable for a run.
     """
     sites: list[tuple[str, int, str]] = []
-    for root in (_MAESTRO_ROOT, _MAESTRO_REVIEW_ROOT):
+    for root in (_MAESTRO_ROOT,):
         for path in sorted(root.rglob("*.py")):
             rel = str(path.relative_to(_REPO_ROOT))
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -964,9 +891,14 @@ _DEBUG_SWALLOW_BASELINE: dict[str, int] = {
     # ``maestro/loop/rejection_sessions.py`` with the session pair itself.
     # 5 -> 4 (proposal 149): the doc-proposals session disconnect swallow
     # left with the retired ``propose_task_docs`` phase.
-    "maestro/agent.py": 4,
+    # 4 -> 3 (proposal 169 step 4): the Session D disconnect swallow left with
+    # the retired ``generate_task`` phase.
+    # 3 -> 2 (proposal 169 step 6, 2026-11-20): the artifact_review_session
+    # disconnect swallow left with the retired review_artifacts phase.
+    "maestro/agent.py": 2,
     "maestro/email.py": 3,
-    "maestro/loop/lifecycle.py": 1,
+    # "maestro/loop/lifecycle.py": 1 -> removed (2026-11-27): its only debug
+    # swallow, ``send_status_update``'s cost-rate guard, left with the status ping.
     # Proposal 133: ``hold_plans_on_environment``'s activation-row and journal-note
     # writers. Both are records *about* a hold already stamped on the plans; a
     # ledger or journal that cannot be written must not cost the hold itself,
@@ -988,11 +920,10 @@ _DEBUG_SWALLOW_BASELINE: dict[str, int] = {
     # caller already holds its result; the drain is bounded defensive cleanup,
     # so an unexpected iterator failure just ends it (logged at debug).
     "maestro/sdk.py": 9,
-    "maestro/task_gates.py": 1,
 }
 
 
-# Full-AST scan of every maestro/ + maestro_review/ source file; mocking the
+# Full-AST scan of every maestro/ source file; mocking the
 # dependency is impossible — walking the real AST is the test's purpose. As
 # agent.py grew, this drifted toward the 5s unit cap under coverage; raise to
 # the component budget so it stays green deterministically under suite load.
@@ -1229,8 +1160,8 @@ def test_stale_allowlist_entry_is_reported() -> None:
     # Keying is path-qualified: same function name in a different module is
     # not covered by its sibling.
     assert _stale_allowlist_entries(
-        frozenset({("maestro_review/agent.py", "shutdown")}), covered,
-    ) == ["maestro_review/agent.py::shutdown"]
+        frozenset({("maestro/other/agent.py", "shutdown")}), covered,
+    ) == ["maestro/other/agent.py::shutdown"]
 
 
 def test_overbroad_allowlist_entry_is_reported() -> None:

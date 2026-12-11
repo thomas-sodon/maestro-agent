@@ -7,7 +7,6 @@ import re
 import subprocess
 from collections import deque
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict
 from datetime import UTC, datetime
 from itertools import groupby
 from pathlib import Path
@@ -418,7 +417,7 @@ def read_transcript_detail(
     if filename.endswith(".jsonl"):
         record = transcript.parse(text)
         if record is not None:
-            detail = asdict(record)
+            detail = transcript.to_dict(record)
             detail["legacy"] = False
             return detail
     return {
@@ -429,6 +428,10 @@ def read_transcript_detail(
         "iteration": None,
         "task_id": None,
         "tools_advertised": None,
+        "system_sha256": None,
+        "identity_slab_present": None,
+        "untrusted_input": None,
+        "setting_sources": None,
         "mcp_servers_advertised": None,
         "content": text,
         "legacy": True,
@@ -439,7 +442,8 @@ def _format_transcript_turns(detail: dict[str, Any]) -> str:
     """Render a non-legacy :func:`read_transcript_detail` result as typed turns.
 
     Mirrors the dashboard's ``renderSdkTranscript`` field set: a provenance
-    header (phase / session / iteration / task / ``started_at``) followed by one
+    header (phase / session / iteration / task / ``started_at``, plus the
+    proposal-160 call provenance when measured) followed by one
     block per turn, each labelled by its ``kind`` and ``role`` and carrying its
     full ``content``. A turn whose ``kind`` is not in
     :data:`VALID_TRANSCRIPT_TURN_KINDS` falls back to a generic ``turn`` label
@@ -459,6 +463,19 @@ def _format_transcript_turns(detail: dict[str, Any]) -> str:
         header.append(f"task={detail['task_id']}")
     if detail.get("started_at"):
         header.append(f"started={detail['started_at']}")
+    # Call provenance (proposal 160), each token only when measured.
+    system_sha = detail.get("system_sha256")
+    if system_sha is not None:
+        header.append(f"system_sha={system_sha[:12]}")
+    slab = detail.get("identity_slab_present")
+    if slab is not None:
+        header.append(f"identity_slab={'yes' if slab else 'no'}")
+    untrusted = detail.get("untrusted_input")
+    if untrusted is not None:
+        header.append(f"untrusted={'yes' if untrusted else 'no'}")
+    sources = detail.get("setting_sources")
+    if sources is not None:
+        header.append(f"setting_sources={','.join(sources) or 'none'}")
 
     lines: list[str] = []
     if header:

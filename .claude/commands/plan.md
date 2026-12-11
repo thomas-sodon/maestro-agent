@@ -60,7 +60,7 @@ These are recommendations to the user, not delegations: **never invoke `/bug-fix
 
 The plan must be grounded in code you read first-hand, not in the concern's description of the code. Do not delegate this verification to subagents.
 
-1. **Map nouns to modules.** Grep/Glob each noun from *Read the concern* against `maestro/`, `maestro_review/`, `maestro_sdk/`, `tests/`, `docs/`, and `maestro.toml`. Read the implicated functions **in full, plus their direct callers**. Reading a function without its callers is how a plan proposes a change that breaks three call sites it never saw.
+1. **Map nouns to modules.** Grep/Glob each noun from *Read the concern* against `maestro/`, `maestro_sdk/`, `tests/`, `docs/`, and `maestro.toml`. Read the implicated functions **in full, plus their direct callers**. Reading a function without its callers is how a plan proposes a change that breaks three call sites it never saw.
 2. **Confirm the observable exists.** For a bug-shaped concern, find the specific code path that produces the reported behavior and be able to state it in one sentence. If the behavior is **not** reproducible in today's tree — already fixed, or the cited surface no longer exists — stop with `error=concern_not_reproducible`, cite the current code and the commit that changed it (`git log -S<symbol> --oneline -5`), and let the user decide whether to re-file. Never plan a fix for a bug that is not there.
 3. **Check the invariants.** Read the CLAUDE.md sections covering the implicated subsystem. A concern that asks for something a load-bearing invariant forbids (a broad `except` that silences a failure, a bare `query()` in a main loop phase, an unbounded list entering a prompt, a human-approval bypass) does not get planned around the invariant — the plan either finds the compliant way to get the outcome or the report says the concern collides with an invariant and names it. Also check for AST-enforced tests that would fail (`tests/test_no_silenced_exceptions.py`, `tests/test_structural_guards.py`, `tests/test_no_line_citations_in_docs.py`).
 4. **Find the adjacent tests.** Locate the test file(s) covering the implicated code and read the tests nearest the change site. They reveal the intended contract, supply the fixtures the new test will reuse (`mem_fs`, `SDKMock`), and occasionally assert the very behavior the concern calls wrong — which is decisive information the plan must confront rather than silently break.
@@ -82,6 +82,8 @@ Before writing, cut the work down:
 2. Sort everything else into *needed for the core to be safe and testable* (stays) versus *adjacent improvement the concern makes tempting* (goes to `## Out of scope`). Rename-the-surrounding-module, harden-the-neighbouring-path, and add-a-sensor-while-we-are-here all go.
 3. If the core alone is still too large for one focused PR, plan its first slice and name the rest as forward-looking boundaries. A plan whose `Implementation steps` exceed roughly seven entries is a signal the increment was not cut.
 4. Order the steps so an interrupted run leaves the tree working, and gate any behavior change behind a config flag defaulting to today's behavior when the concern touches the autonomous loop.
+
+**Validity checklist.** Before writing, check the plan against the plan-validity definition V1–V9 (`docs/proposals/core/159-overhaul-valid-plans-on-workflow-core.md`, `## V1–V9`, owned in code by `maestro/prompts/plan_critic.py::VALIDITY_ANCHOR`): apply V3–V8 (V1 and V2 are loop-only; V9 is the human decision (for /plan, the operator's PR review)) and the K1–K3 lenses rendered in `/review-plan`'s rubric block, rather than a private copy.
 
 ### Forbidden remedies
 
@@ -120,7 +122,7 @@ The plan reads as **freshly authored**. It does not say "the concern said", does
    - `python3.14 -m mypy maestro/`
    - `python3.14 -m pytest tests/ -v`
 
-   Name any new test explicitly (`pytest tests/test_<module>.py::<test_name> -v`). Add the browser command when the change touches `maestro/dashboard/` or `tests/browser/`, and the `maestro_review/` or `maestro_sdk/` gate triple when it touches those packages. When the original behavior needed a runtime trigger, add a one-line manual repro naming it.
+   Name any new test explicitly (`pytest tests/test_<module>.py::<test_name> -v`). Add the browser command when the change touches `maestro/dashboard/` or `tests/browser/`, and the `maestro_sdk/` gate triple when it touches that package. When the original behavior needed a runtime trigger, add a one-line manual repro naming it.
 7. **`## Out of scope`** — bullets framing related work this plan does not cover, phrased as forward-looking boundaries ("Reworking the surrounding module is out of scope"), never as deferrals from a draft. Later increments of a large concern are named here as future work, as are the constraints the concern itself ruled out.
 
 ## Record the plan pointer

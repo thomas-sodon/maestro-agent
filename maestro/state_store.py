@@ -36,32 +36,17 @@ from maestro.audit_checks import (
     load_all_impact_review_surfaced,
 )
 from maestro.audit_checks_calibration import (
-    PremiseObservation,
-    _parse_premise_observation_dict,
     load_all_predictions,
-    load_all_premise_observations,
 )
 from maestro.audit_checks_phantom import (
     load_all_orphaned_cure_seen,
-    load_all_unconfirmed_landing_seen,
 )
 from maestro.audit_checks_settlement import (
     SettledVerdictRecord,
     load_all_settled_verdicts,
 )
-from maestro.conscious_workspace import (
-    ConsciousEpisode,
-    _parse_conscious_episode_dict,
-    episode_to_dict,
-    load_all_conscious_episodes,
-)
 from maestro.cost_tracking import COST_BILLINGS, CostBilling, CostSample, _as_utc
 from maestro.deed_ledger import Deed, DeedType, build_deed, load_all_deeds
-from maestro.directive_ledger import (
-    _MAX_ENTRIES,
-    DroppedDirective,
-    load_all_dropped_directives,
-)
 from maestro.escalation_bridge import (
     StanddownRecord,
     _parse_standdown_entry,
@@ -111,11 +96,6 @@ from maestro.settlement_record_reconciler import (
     SettlementReconciliationRecord,
     load_all_settlement_reconciliations,
 )
-from maestro.stats import (
-    BacklogSnapshot,
-    build_backlog_snapshot,
-    load_all_backlog_snapshots,
-)
 from maestro.task_queue import QueuedTask, TaskQueue, normalize_task
 
 logger = logging.getLogger(__name__)
@@ -142,14 +122,12 @@ class StateStoreSchemaError(RuntimeError):
 
 #: DDL for the task-queue table. Columns mirror :class:`QueuedTask` fields plus
 #: an explicit integer ``position`` that preserves insertion / FIFO order
-#: independent of rowid churn. The optional string fields are nullable TEXT and
-#: ``acceptance_criteria`` / ``workspace_item_ids`` are JSON-serialized lists
-#: (or NULL). ``workspace_moment_id`` / ``workspace_item_ids`` carry the
-#: conscious-access citation (proposal 130). This is the one table in the store
-#: whose dataclass maps to per-field typed columns rather than a single JSON
-#: ``data`` blob, so an added field needs a schema step: since
-#: ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, the
-#: ``ALTER TABLE`` back-fill in :meth:`StateStore.__init__` adds every nullable
+#: independent of rowid churn. The optional string fields are nullable TEXT; a
+#: legacy table's ``acceptance_criteria`` column stays on disk, unread. This is the
+#: one table in the store whose dataclass maps to per-field typed columns
+#: rather than a single JSON ``data`` blob, so an added field needs a schema
+#: step: since ``CREATE TABLE IF NOT EXISTS`` never alters an existing table,
+#: the ``ALTER TABLE`` back-fill in :meth:`StateStore.__init__` adds every nullable
 #: column :data:`_TASK_QUEUE_COLUMNS` declares but an older table lacks, and
 #: raises :class:`StateStoreSchemaError` if any declared column — including a
 #: ``NOT NULL`` one, which SQLite cannot add in place — remains missing.
@@ -161,10 +139,7 @@ CREATE TABLE IF NOT EXISTS task_queue (
     linked_question TEXT,
     rationale TEXT,
     created_at TEXT NOT NULL,
-    last_touched_at TEXT NOT NULL,
-    acceptance_criteria TEXT,
-    workspace_moment_id TEXT,
-    workspace_item_ids TEXT
+    last_touched_at TEXT NOT NULL
 )
 """
 
@@ -185,8 +160,6 @@ _TASK_QUEUE_SEEDED_KEY = "task_queue_seeded"
 #: Metadata key stamped once the deed-ledger seed step has run.
 _DEED_LEDGER_SEEDED_KEY = "deed_ledger_seeded"
 
-#: Metadata key stamped once the owned-backlog seed step has run.
-_OWNED_BACKLOG_SEEDED_KEY = "owned_backlog_seeded"
 
 #: Metadata key stamped once the PR-provenance seed step has run.
 _PR_PROVENANCE_SEEDED_KEY = "pr_provenance_seeded"
@@ -200,17 +173,11 @@ _FETCH_TRUTH_SEEDED_KEY = "fetch_truth_seeded"
 #: Metadata key stamped once the preflight-pass seed step has run.
 _PREFLIGHT_PASSES_SEEDED_KEY = "preflight_passes_seeded"
 
-#: Metadata key stamped once the dropped-directive seed step has run.
-_DROPPED_DIRECTIVES_SEEDED_KEY = "dropped_directives_seeded"
-
 #: Metadata key stamped once the settled-verdicts seed step has run.
 _SETTLED_VERDICTS_SEEDED_KEY = "settled_verdicts_seeded"
 
 #: Metadata key stamped once the stand-down-verdict seed step has run.
 _STAND_DOWN_VERDICTS_SEEDED_KEY = "stand_down_verdicts_seeded"
-
-#: Metadata key stamped once the unconfirmed-own-landing seed step has run.
-_UNCONFIRMED_LANDING_SEEDED_KEY = "unconfirmed_landing_seeded"
 
 #: Metadata key stamped once the orphaned-cure seed step has run.
 _ORPHANED_CURE_SEEDED_KEY = "orphaned_cure_seeded"
@@ -242,9 +209,6 @@ _GATE_ACTIVATIONS_SEEDED_KEY = "gate_activations_seeded"
 #: Metadata key stamped once the prediction-ledger seed step has run.
 _PREDICTIONS_SEEDED_KEY = "predictions_seeded"
 
-#: Metadata key stamped once the premise-observation seed step has run.
-_PREMISE_OBSERVATIONS_SEEDED_KEY = "premise_observations_seeded"
-
 #: Metadata key stamped once the version-archive seed step has run.
 _VERSION_ARCHIVE_SEEDED_KEY = "version_archive_seeded"
 
@@ -256,9 +220,6 @@ _REMEDIATION_TRACKER_SEEDED_KEY = "remediation_tracker_seeded"
 
 #: Metadata key stamped once the escalation-standdown seed step has run.
 _ESCALATION_STANDDOWNS_SEEDED_KEY = "escalation_standdowns_seeded"
-
-#: Seed marker for the conscious-episode ledger (proposal 130).
-_CONSCIOUS_EPISODES_SEEDED_KEY = "conscious_episodes_seeded"
 
 #: Metadata key holding the remediation tracker's stored ``schema_version`` —
 #: the wrapper field the JSON sidecar carries inline. Kept out of the per-PR
@@ -273,10 +234,10 @@ _REMEDIATION_TRACKER_VERSION_KEY = "remediation_tracker_schema_version"
 #: the ``_mcp-serve`` subprocess — so lock contention must *wait and retry*
 #: rather than fail fast with "database is locked". Past the timeout the
 #: degradation is no longer uniform: the *observational* readers still absorb it
-#: (``send_status_update`` reports no rate, ``current_burn_rate_usd_per_hour``
-#: reads 0.0) and the writer drops the sample, but the burn-rate throttle
-#: *decision* read — ``LifecycleController.compute_budget_throttle_multiplier``
-#: — deliberately propagates (#3633), crashing the loop into ``handle_crash``
+#: (``current_burn_rate_usd_per_hour`` reads 0.0) and the writer drops the
+#: sample, but the burn-rate throttle *decision* read —
+#: ``LifecycleController.compute_budget_throttle_multiplier`` — deliberately
+#: propagates (#3633), crashing the loop into ``handle_crash``
 #: rather than mapping a measurement fault onto the neutral tuple that would
 #: release an engaged throttle. That is the accepted tradeoff: a sustained
 #: contention stall past 5s is treated as a defect worth surfacing, not as
@@ -299,7 +260,9 @@ _BUSY_TIMEOUT_MS = 5000
 #: :class:`~maestro.cost_tracking.CostSample`: the two bool flags as ``INTEGER``
 #: 0/1 and the optional ``provider``, ``effort`` and ``model`` as nullable
 #: ``TEXT`` (``effort``/``model`` added by proposal 140; an older table gains
-#: them through the additive back-fill in :class:`StateStore`).
+#: them through the additive back-fill in :class:`StateStore`). The proposal
+#: 161 ``run_label``, ``cache_creation_1h_tokens`` and ``output_floor_applied``
+#: columns are nullable too, so a legacy row reads back as their defaults.
 _COST_SAMPLES_DDL = """
 CREATE TABLE IF NOT EXISTS cost_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -317,7 +280,10 @@ CREATE TABLE IF NOT EXISTS cost_samples (
     provider TEXT,
     effort TEXT,
     model TEXT,
-    billing TEXT
+    billing TEXT,
+    run_label TEXT,
+    cache_creation_1h_tokens INTEGER,
+    output_floor_applied INTEGER
 )
 """
 
@@ -413,7 +379,7 @@ CREATE TABLE IF NOT EXISTS lever_attempts (
 #: ``AuditResult`` gains fields over time and carries a nested ``findings`` list,
 #: so a JSON blob round-trips the row exactly and additive fields never force a
 #: table migration. Append-only, no unique key, one row per cycle. Audit cycles
-#: are contemplation-rare — never on a per-SDK-call hot path — so no supporting
+#: are cadence-rare — never on a per-SDK-call hot path — so no supporting
 #: index is added.
 _AUDIT_HISTORY_DDL = """
 CREATE TABLE IF NOT EXISTS audit_history (
@@ -437,12 +403,12 @@ CREATE TABLE IF NOT EXISTS rejection_history (
 """
 
 #: DDL for the question-resolution ledger (proposal 106). One row per
-#: ``(question, finding)`` pair fed to ``update_self_model``, stored as a single
+#: ``(question, finding)`` pair, stored as a single
 #: ``json.dumps(asdict(record))`` blob keyed by an ``AUTOINCREMENT`` ``id`` — so
 #: additive ``QuestionResolution`` fields (e.g. the later ``refined_to``) never
 #: force a table migration, matching the audit- and rejection-history
 #: folds. Append-only, no unique key, one row per resolution. Resolutions are
-#: written once per contemplation-fed pair — never on a per-SDK-call hot path —
+#: written at most once per question (no production writer today) — never on a per-SDK-call hot path —
 #: so no supporting index is added.
 _QUESTION_RESOLUTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS question_resolutions (
@@ -457,7 +423,7 @@ CREATE TABLE IF NOT EXISTS question_resolutions (
 #: additive ``GateActivation`` fields never force a table migration, matching the
 #: audit-, rejection-, and question-resolution-history folds. Append-only,
 #: no unique key, one row per firing: a pure append trace with no keyed-replace or
-#: retraction shape. Firings happen at task-generation / remediation cadence —
+#: retraction shape. Firings happen at remediation cadence —
 #: never on a per-SDK-call hot path — so no supporting index is added.
 _GATE_ACTIVATIONS_DDL = """
 CREATE TABLE IF NOT EXISTS gate_activations (
@@ -468,67 +434,17 @@ CREATE TABLE IF NOT EXISTS gate_activations (
 
 #: DDL for the prediction sensor ledger (proposal 106 Phase B Step 5). One row
 #: per prediction write, stored as a single ``json.dumps(record)`` blob keyed by
-#: an ``AUTOINCREMENT`` ``id`` — the three heterogeneous row shapes (task-outcome
-#: predictions, priced-reflection self-predictions, and their deferred verdicts)
-#: round-trip verbatim, so additive fields never force a table migration. A pure
+#: an ``AUTOINCREMENT`` ``id`` — the heterogeneous row shapes (task-outcome
+#: predictions, their deferred verdicts, and legacy priced-reflection rows
+#: written before proposal 169 step 2) round-trip verbatim, so additive fields never force a table migration. A pure
 #: append trace with no keyed-replace or retraction shape: one row per write,
 #: append-only, ``ORDER BY id ASC`` reproducing the JSONL forward (oldest-first)
-#: order the readers take a tail of. Writes happen at reflection / task cadence —
+#: order the readers take a tail of. Writes happen at task cadence —
 #: never on a per-SDK-call hot path — so no supporting index is added.
 _PREDICTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS predictions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     data TEXT NOT NULL
-)
-"""
-
-#: DDL for the premise-accuracy leading indicator (issue #2304). One row per
-#: accepted task's premise measurement, stored as a single
-#: ``json.dumps(asdict(record))`` blob keyed by an ``AUTOINCREMENT`` ``id`` — so
-#: additive :class:`~maestro.audit_checks_calibration.PremiseObservation` fields never force
-#: a table migration, matching :data:`_GATE_ACTIVATIONS_DDL`. A pure append
-#: trace with no keyed-replace or retraction shape: one row per accept,
-#: append-only, ``ORDER BY id ASC`` reproducing the JSONL forward (oldest-first)
-#: order the CLI reader takes a tail of. Writes happen at task-generation
-#: cadence — never on a per-SDK-call hot path — so no supporting index is added.
-_PREMISE_OBSERVATIONS_DDL = """
-CREATE TABLE IF NOT EXISTS premise_observations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    data TEXT NOT NULL
-)
-"""
-
-#: DDL for the conscious-episode ledger (proposal 130). One row per persisted
-#: :class:`~maestro.conscious_workspace.ConsciousEpisode`, stored as a single
-#: ``json.dumps(episode_to_dict(record))`` blob keyed by an ``AUTOINCREMENT``
-#: ``id`` — so additive episode fields never force a table migration, matching
-#: :data:`_GATE_ACTIVATIONS_DDL`. A pure append trace with no keyed-replace or
-#: retraction shape: one row per moment, append-only, ``ORDER BY id ASC``
-#: reproducing the JSONL forward (oldest-first) order the readers take a tail of.
-#: Writes happen at attend cadence — never on a per-SDK-call hot path — so no
-#: supporting index is added.
-_CONSCIOUS_EPISODES_DDL = """
-CREATE TABLE IF NOT EXISTS conscious_episodes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    data TEXT NOT NULL
-)
-"""
-
-#: DDL for the owned-backlog snapshot ledger (proposal 106 Phase B Step 5). One
-#: row per contemplation cycle recording the owned ``pending_review`` backlog
-#: size, whose signed cycle-over-cycle delta is the metric the backlog sensor
-#: tracks. An ``AUTOINCREMENT`` ``id`` preserves append / FIFO order (so a
-#: newest-first read is ``ORDER BY id DESC``, matching the JSONL reverse read)
-#: and ``timestamp`` is the verbatim ISO string. Unlike the indexed
-#: ``cost_samples`` time-series these snapshots are cycle-rare — written once per
-#: contemplation, read only as the recent-2 delta — so no supporting index is
-#: added: the small recent-N read never touches enough rows to need one.
-_OWNED_BACKLOG_DDL = """
-CREATE TABLE IF NOT EXISTS backlog_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    iteration INTEGER NOT NULL,
-    count INTEGER NOT NULL,
-    timestamp TEXT NOT NULL
 )
 """
 
@@ -614,26 +530,6 @@ CREATE TABLE IF NOT EXISTS preflight_passes (
 )
 """
 
-#: DDL for the dropped-directive replay ledger (proposal 106 Phase B Step 5).
-#: Unlike the append-only marker ledgers and the keyed-replace preflight store,
-#: this is a *bounded read-modify-write*: ``offer`` appends then trims to
-#: :data:`~maestro.directive_ledger._MAX_ENTRIES`, and ``replay`` prunes dead
-#: rows and consumes the oldest live one. ``id INTEGER PRIMARY KEY AUTOINCREMENT``
-#: reproduces the FIFO order the JSONL append order carried; ``pr_numbers`` and
-#: ``shas`` are JSON-encoded lists mirroring the JSONL row. No supporting index
-#: beyond the primary key — every read loads the whole (``_MAX_ENTRIES``-bounded)
-#: table.
-_DROPPED_DIRECTIVES_DDL = """
-CREATE TABLE IF NOT EXISTS dropped_directives (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    text TEXT NOT NULL,
-    source TEXT NOT NULL,
-    pr_numbers TEXT NOT NULL,
-    shas TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
-)
-"""
-
 #: DDL for the settled-verdicts pre-filter (proposal 106 Phase B Step 5). Like
 #: the preflight store this is a per-PR *keyed replace*: ``pr_number`` is the
 #: PRIMARY KEY, so an ``INSERT OR REPLACE`` per record reproduces the JSONL
@@ -662,8 +558,7 @@ CREATE TABLE IF NOT EXISTS settled_verdicts (
 #: last-write-wins scan depends on; ``pr`` is nullable so a corrupt pr-less row is
 #: excluded from the keyed reads exactly as the JSONL scans skip it;
 #: ``branch_ahead_of_origin`` is a nullable 0/1 reachability flag. The reads run
-#: the same Python scan the JSONL adapter does (mirroring
-#: :class:`SqliteDroppedDirectiveLedger`'s policy-in-Python approach), so no
+#: the same Python scan the JSONL adapter does (a policy-in-Python approach), so no
 #: supporting index beyond the primary key is added.
 _STAND_DOWN_VERDICTS_DDL = """
 CREATE TABLE IF NOT EXISTS stand_down_verdicts (
@@ -676,26 +571,13 @@ CREATE TABLE IF NOT EXISTS stand_down_verdicts (
 )
 """
 
-#: DDL for the unconfirmed-own-landing first-seen sidecar (proposal 106 Phase B
-#: Step 5). A keyed ``{sha: first_seen_iteration}`` map: ``sha`` is the PRIMARY
-#: KEY and ``prune_and_touch`` rewrites the whole (SHA-set-bounded) table each
-#: cycle via an atomic ``DELETE`` + ``executemany`` INSERT, mirroring
-#: :meth:`StateStore.replace_task_queue`. No supporting index beyond the primary
-#: key — every read loads the whole table.
-_UNCONFIRMED_LANDING_DDL = """
-CREATE TABLE IF NOT EXISTS unconfirmed_landing_seen (
-    sha TEXT PRIMARY KEY,
-    first_seen_iteration INTEGER NOT NULL
-)
-"""
-
 #: DDL for the orphaned-cure first-seen sidecar (proposal 106 Phase B Step 5).
-#: A keyed ``{plan_id: first_seen_iteration}`` map — the direct analogue of
-#: ``unconfirmed_landing_seen``: ``plan_id`` is the PRIMARY KEY and
-#: ``prune_and_touch`` rewrites the whole (implemented-set-bounded) table each
-#: cycle via an atomic ``DELETE`` + ``executemany`` INSERT. Unlike its sibling,
-#: the map has a second read-only consumer (the retirement sweep), served by a
-#: plain ``load``. No supporting index beyond the primary key — every read loads
+#: A keyed ``{plan_id: first_seen_iteration}`` map: ``plan_id`` is the PRIMARY
+#: KEY and ``prune_and_touch`` rewrites the whole (implemented-set-bounded) table
+#: each cycle via an atomic ``DELETE`` + ``executemany`` INSERT, mirroring
+#: :meth:`StateStore.replace_task_queue`. The map has a second read-only
+#: consumer (the retirement sweep), served by a plain ``load``. No supporting index
+#: beyond the primary key — every read loads
 #: the whole table.
 _ORPHANED_CURE_DDL = """
 CREATE TABLE IF NOT EXISTS orphaned_cure_seen (
@@ -804,7 +686,8 @@ CREATE TABLE IF NOT EXISTS remediation_tracker (
 #: :class:`~maestro.escalation_bridge.StanddownRecord` as a single
 #: ``json.dumps`` blob in ``data``, so the optional ``expires_at`` (and any
 #: additive field) never forces a table migration. The key column is ``number``,
-#: not ``pr_number``: claimed-escalation records (proposal 090) key on plain
+#: not ``pr_number``: legacy claimed-escalation records (proposal 090, no live
+#: writer since proposal 169 step 7) key on plain
 #: issue numbers, so the column names the shared numeric keyspace. Every
 #: mutation is a whole-map atomic replace inside one ``BEGIN IMMEDIATE``
 #: transaction (:meth:`StateStore.mutate_escalation_standdowns`), so no
@@ -834,17 +717,29 @@ _COST_SAMPLE_COLUMNS = (
     "effort",
     "model",
     "billing",
+    "run_label",
+    "cache_creation_1h_tokens",
+    "output_floor_applied",
 )
 
-#: Nullable ``TEXT`` columns added to ``cost_samples`` after it first shipped
-#: (proposal 140; ``billing`` proposal 152). ``StateStore`` back-fills any the
-#: live table lacks.
-_COST_SAMPLE_ADDITIVE_COLUMNS = ("effort", "model", "billing")
+#: Nullable columns added to ``cost_samples`` after it first shipped, with
+#: their SQLite type (proposal 140; ``billing`` proposal 152; the run label and
+#: T0 metering fields proposal 161). ``StateStore`` back-fills any the live
+#: table lacks.
+_COST_SAMPLE_ADDITIVE_COLUMNS = (
+    ("effort", "TEXT"),
+    ("model", "TEXT"),
+    ("billing", "TEXT"),
+    ("run_label", "TEXT"),
+    ("cache_creation_1h_tokens", "INTEGER"),
+    ("output_floor_applied", "INTEGER"),
+)
 
 _COST_SAMPLE_SELECT = (
     "SELECT timestamp, cost_usd, input_tokens, output_tokens, "
     "cache_read_tokens, cache_creation_tokens, caller, duration_ms, "
-    "estimated, unmetered, provider, effort, model, billing FROM cost_samples "
+    "estimated, unmetered, provider, effort, model, billing, run_label, "
+    "cache_creation_1h_tokens, output_floor_applied FROM cost_samples "
 )
 
 #: Column order shared by the SELECT / INSERT statements and ``_task_to_row``.
@@ -855,9 +750,6 @@ _TASK_QUEUE_COLUMNS = (
     "rationale",
     "created_at",
     "last_touched_at",
-    "acceptance_criteria",
-    "workspace_moment_id",
-    "workspace_item_ids",
 )
 
 #: The subset of :data:`_TASK_QUEUE_COLUMNS` that ``_TASK_QUEUE_DDL`` declares
@@ -873,19 +765,6 @@ _TASK_QUEUE_REQUIRED_COLUMNS = frozenset(
 
 def _task_to_row(task: QueuedTask) -> tuple[object, ...]:
     """Serialize a :class:`QueuedTask` into a row tuple (sans ``position``)."""
-    crit = (
-        json.dumps(task.acceptance_criteria)
-        if task.acceptance_criteria is not None
-        else None
-    )
-    # ``workspace_item_ids`` mirrors ``acceptance_criteria``: a JSON list or
-    # NULL. ``[]`` serialises to ``"[]"`` (not NULL) so the ``None``-vs-``[]``
-    # citation distinction (proposal 130) survives the round-trip.
-    item_ids = (
-        json.dumps(task.workspace_item_ids)
-        if task.workspace_item_ids is not None
-        else None
-    )
     return (
         task.task_id,
         task.goal,
@@ -893,18 +772,11 @@ def _task_to_row(task: QueuedTask) -> tuple[object, ...]:
         task.rationale,
         task.created_at,
         task.last_touched_at,
-        crit,
-        task.workspace_moment_id,
-        item_ids,
     )
 
 
 def _row_to_task(row: sqlite3.Row) -> QueuedTask:
     """Deserialize a stored row back into a :class:`QueuedTask`."""
-    raw_crit = row["acceptance_criteria"]
-    criteria = json.loads(raw_crit) if raw_crit is not None else None
-    raw_item_ids = row["workspace_item_ids"]
-    item_ids = json.loads(raw_item_ids) if raw_item_ids is not None else None
     return QueuedTask(
         task_id=row["task_id"],
         goal=row["goal"],
@@ -912,35 +784,6 @@ def _row_to_task(row: sqlite3.Row) -> QueuedTask:
         rationale=row["rationale"],
         created_at=row["created_at"],
         last_touched_at=row["last_touched_at"],
-        acceptance_criteria=criteria,
-        workspace_moment_id=row["workspace_moment_id"],
-        workspace_item_ids=item_ids,
-    )
-
-
-def _dropped_directive_to_row(entry: DroppedDirective) -> tuple[object, ...]:
-    """Serialize a :class:`DroppedDirective` into a row tuple (sans ``id``).
-
-    ``pr_numbers`` and ``shas`` are JSON-encoded lists, mirroring the JSONL row
-    the legacy ledger writes, so the store round-trips the whole entry.
-    """
-    return (
-        entry.text,
-        entry.source,
-        json.dumps(list(entry.pr_numbers)),
-        json.dumps(list(entry.shas)),
-        entry.recorded_at,
-    )
-
-
-def _row_to_dropped_directive(row: sqlite3.Row) -> DroppedDirective:
-    """Deserialize a stored row back into a :class:`DroppedDirective`."""
-    return DroppedDirective(
-        text=row["text"],
-        source=row["source"],
-        pr_numbers=tuple(json.loads(row["pr_numbers"])),
-        shas=tuple(json.loads(row["shas"])),
-        recorded_at=row["recorded_at"],
     )
 
 
@@ -1009,7 +852,7 @@ def _cost_sample_to_row(sample: CostSample) -> tuple[object, ...]:
     windowed reads range-scan a numeric column rather than re-parsing every
     stored string. It goes through :func:`~maestro.cost_tracking._as_utc` so a
     naive stamp yields a UTC epoch rather than a host-local one, keeping this
-    column in the same domain as the JSONL reader's cutoff. The two bool flags
+    column in the same domain as the JSONL reader's cutoff. The three bool flags
     narrow to ``INTEGER`` 0/1.
     """
     return (
@@ -1028,6 +871,9 @@ def _cost_sample_to_row(sample: CostSample) -> tuple[object, ...]:
         sample.effort,
         sample.model,
         sample.billing,
+        sample.run_label,
+        sample.cache_creation_1h_tokens,
+        int(sample.output_floor_applied),
     )
 
 
@@ -1057,6 +903,10 @@ def _row_to_cost_sample(row: sqlite3.Row) -> CostSample:
             cast(CostBilling, row["billing"]) if row["billing"] in COST_BILLINGS
             else "subscription"
         ),
+        # NULL on a row written before proposal 161 reads as the defaults.
+        run_label=row["run_label"],
+        cache_creation_1h_tokens=row["cache_creation_1h_tokens"] or 0,
+        output_floor_applied=bool(row["output_floor_applied"]),
     )
 
 
@@ -1224,17 +1074,18 @@ class StateStore:
         self._conn.execute(_METADATA_DDL)
         self._conn.execute(_COST_SAMPLES_DDL)
         # Same additive back-fill shape as ``task_queue`` above: a store whose
-        # ``cost_samples`` predates the proposal-140 attribution columns gains
-        # them as nullable TEXT (legacy rows read back ``None``), then a
+        # ``cost_samples`` predates the proposal-140 attribution columns (or a
+        # later additive column) gains them nullable (legacy rows read back
+        # ``None``), then a
         # re-read fails loud, named, if any declared column is still missing.
         existing_cost_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(cost_samples)")
         }
-        for col in _COST_SAMPLE_ADDITIVE_COLUMNS:
+        for col, col_type in _COST_SAMPLE_ADDITIVE_COLUMNS:
             if col not in existing_cost_cols:
                 self._conn.execute(
-                    f"ALTER TABLE cost_samples ADD COLUMN {col} TEXT",
+                    f"ALTER TABLE cost_samples ADD COLUMN {col} {col_type}",
                 )
         repaired_cost_cols = {
             row["name"]
@@ -1258,16 +1109,12 @@ class StateStore:
         self._conn.execute(_QUESTION_RESOLUTIONS_DDL)
         self._conn.execute(_GATE_ACTIVATIONS_DDL)
         self._conn.execute(_PREDICTIONS_DDL)
-        self._conn.execute(_PREMISE_OBSERVATIONS_DDL)
-        self._conn.execute(_OWNED_BACKLOG_DDL)
         self._conn.execute(_PR_PROVENANCE_DDL)
         self._conn.execute(_OBLIGATION_FORK_DDL)
         self._conn.execute(_FETCH_TRUTH_DDL)
         self._conn.execute(_PREFLIGHT_PASSES_DDL)
-        self._conn.execute(_DROPPED_DIRECTIVES_DDL)
         self._conn.execute(_SETTLED_VERDICTS_DDL)
         self._conn.execute(_STAND_DOWN_VERDICTS_DDL)
-        self._conn.execute(_UNCONFIRMED_LANDING_DDL)
         self._conn.execute(_ORPHANED_CURE_DDL)
         self._conn.execute(_IMPACT_REVIEW_SURFACED_DDL)
         self._conn.execute(_MERGEABLE_SERVICED_DDL)
@@ -1276,7 +1123,6 @@ class StateStore:
         self._conn.execute(_PR_LEDGER_DDL)
         self._conn.execute(_REMEDIATION_TRACKER_DDL)
         self._conn.execute(_ESCALATION_STANDDOWNS_DDL)
-        self._conn.execute(_CONSCIOUS_EPISODES_DDL)
         self._conn.commit()
 
     # -- metadata ---------------------------------------------------------
@@ -1330,27 +1176,6 @@ class StateStore:
         """Atomically replace the whole queue, numbering positions 0..n-1."""
         with self._conn:
             self._write_task_queue_rows(items)
-
-    def mutate_task_queue(self, fn: Callable[[list[QueuedTask]], T]) -> T:
-        """Apply *fn* to the live queue atomically, then persist it.
-
-        The whole load → *fn* → whole-queue rewrite runs inside one ``BEGIN
-        IMMEDIATE`` transaction, so the read-modify-write is serialised against
-        every other ``state.db`` connection — matching the
-        :func:`~maestro.fileutil.file_lock` span the JSON backend's
-        :meth:`~maestro.task_queue.TaskQueue.mutate` holds, and the one
-        :meth:`pop_task_queue_head` already takes. Without it a curator that
-        loaded the queue, ran a multi-minute SDK call, and then replaced the
-        whole queue would erase any head popped in between, resurrecting an
-        already-dispatched task. *fn* raising rolls the transaction back and
-        re-raises, leaving the queue untouched.
-        """
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            items = self.load_task_queue()
-            result = fn(items)
-            self._write_task_queue_rows(items)
-            return result
 
     def pop_task_queue_head(self) -> QueuedTask | None:
         """Remove and return the lowest-``position`` task, or ``None``.
@@ -2473,8 +2298,7 @@ class StateStore:
         is dropped (not raised) exactly as the JSONL path drops it. A blob that
         is not even valid JSON is dropped by the same contract: the JSONL walk
         warns-and-skips a ``json.JSONDecodeError`` line, so this reader must not
-        instead raise it out of a read its callers treat as storage-level (the
-        audit-stall lineage gate softens only ``OSError``/``sqlite3.Error``).
+        instead raise it out of a read its callers treat as storage-level.
         """
         cur = self._conn.execute(
             "SELECT data FROM question_resolutions ORDER BY id ASC",
@@ -2606,31 +2430,6 @@ class StateStore:
         records.reverse()
         return records
 
-    def load_gate_activations_tail_for_gate(
-        self, gate: str, limit: int,
-    ) -> list[GateActivation]:
-        """Return the newest *limit* rows of *gate* oldest-first (bounded hydration).
-
-        The gate-scoped sibling of :meth:`load_gate_activations_tail`: filters on
-        the blob's ``$.gate`` so other gates' rows in the shared trace do not
-        crowd the window (#4071). No ``gate`` column or index exists, so the
-        ``json_extract`` filter is a scan; firings are low-cadence. ``limit <= 0`` returns ``[]``; a structurally-corrupt blob is
-        dropped, not raised.
-        """
-        if limit <= 0:
-            return []
-        cur = self._conn.execute(
-            "SELECT data FROM gate_activations"
-            " WHERE json_extract(data, '$.gate') = ? ORDER BY id DESC LIMIT ?",
-            (gate, limit),
-        )
-        records: list[GateActivation] = []
-        for row in cur.fetchall():
-            record = _parse_gate_activation_dict(json.loads(row["data"]))
-            if record is not None:
-                records.append(record)
-        records.reverse()
-        return records
 
     def seed_gate_activations_once(
         self, records: list[GateActivation],
@@ -2674,95 +2473,6 @@ class StateStore:
                 "INSERT OR IGNORE INTO store_metadata (key, value) "
                 "VALUES (?, '1')",
                 (_GATE_ACTIVATIONS_SEEDED_KEY,),
-            )
-
-    # -- premise-observation ledger ---------------------------------------
-
-    def is_premise_observations_seeded(self) -> bool:
-        """Return whether the one-time premise-observation seed marker is set."""
-        cur = self._conn.execute(
-            "SELECT 1 FROM store_metadata WHERE key = ?",
-            (_PREMISE_OBSERVATIONS_SEEDED_KEY,),
-        )
-        return cur.fetchone() is not None
-
-    def append_premise_observation(self, record: PremiseObservation) -> None:
-        """Append one premise-measurement row, auto-assigning its FIFO ``id``.
-
-        The whole record stores as a single ``json.dumps(asdict(record))`` blob
-        in ``data``, matching :data:`_PREMISE_OBSERVATIONS_DDL` — so additive
-        :class:`~maestro.audit_checks_calibration.PremiseObservation` fields never force a
-        table migration. Mirrors :meth:`append_gate_activation`.
-        """
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO premise_observations (data) VALUES (?)",
-                (json.dumps(asdict(record)),),
-            )
-
-    def load_premise_observations(self) -> list[PremiseObservation]:
-        """Return every premise-observation row oldest-first (``ORDER BY id``).
-
-        The ``AUTOINCREMENT`` ``id`` preserves append order, so an ascending
-        read reproduces the JSONL forward (oldest-first) order. Each row's
-        ``data`` blob is decoded and hydrated through
-        :func:`~maestro.audit_checks_calibration._parse_premise_observation_dict` — the same
-        core the JSONL reader uses — so a blob written by a newer schema (extra
-        keys) round-trips through the known fields, and any structurally-corrupt
-        blob is dropped (not raised) exactly as the JSONL path drops it.
-        """
-        cur = self._conn.execute(
-            "SELECT data FROM premise_observations ORDER BY id ASC",
-        )
-        records: list[PremiseObservation] = []
-        for row in cur.fetchall():
-            record = _parse_premise_observation_dict(json.loads(row["data"]))
-            if record is not None:
-                records.append(record)
-        return records
-
-    def seed_premise_observations_once(
-        self, records: list[PremiseObservation],
-    ) -> None:
-        """Seed the premise table from *records* exactly once, atomically.
-
-        Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_gate_activations_once`: the ledger only appends (no
-        idempotent replace and no unique key), so two connections racing their
-        first seed over the shared ``state.db`` would each pass a lock-free
-        marker / emptiness check and both ``INSERT``, doubling the trace.
-        Acquiring the write lock up front with ``BEGIN IMMEDIATE`` serialises
-        them: the loser blocks, then re-reads the now-stamped marker inside its
-        own transaction and skips. The insert stays guarded on an empty table so
-        a store populated by a prior run that crashed before stamping the marker
-        is never doubled either.
-
-        *records* is oldest-first (see
-        :func:`~maestro.audit_checks_calibration.load_all_premise_observations`), so the
-        ``AUTOINCREMENT`` ``id`` reproduces the append order and a later
-        ``ORDER BY id ASC`` read matches the JSONL forward order.
-        """
-        rows = [(json.dumps(asdict(r)),) for r in records]
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            already = self._conn.execute(
-                "SELECT 1 FROM store_metadata WHERE key = ?",
-                (_PREMISE_OBSERVATIONS_SEEDED_KEY,),
-            ).fetchone()
-            if already is not None:
-                return
-            count_row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM premise_observations",
-            ).fetchone()
-            if rows and int(count_row["n"]) == 0:
-                self._conn.executemany(
-                    "INSERT INTO premise_observations (data) VALUES (?)",
-                    rows,
-                )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO store_metadata (key, value) "
-                "VALUES (?, '1')",
-                (_PREMISE_OBSERVATIONS_SEEDED_KEY,),
             )
 
     # -- prediction sensor ledger -----------------------------------------
@@ -2852,94 +2562,6 @@ class StateStore:
                 (_PREDICTIONS_SEEDED_KEY,),
             )
 
-    # -- owned-backlog ledger ---------------------------------------------
-
-    def is_owned_backlog_seeded(self) -> bool:
-        """Return whether the one-time owned-backlog seed marker is stamped."""
-        cur = self._conn.execute(
-            "SELECT 1 FROM store_metadata WHERE key = ?",
-            (_OWNED_BACKLOG_SEEDED_KEY,),
-        )
-        return cur.fetchone() is not None
-
-    def append_backlog_snapshot(self, snapshot: BacklogSnapshot) -> None:
-        """Append one snapshot row, auto-assigning its FIFO ``id``."""
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO backlog_snapshots "
-                "(iteration, count, timestamp) VALUES (?, ?, ?)",
-                (snapshot.iteration, snapshot.count, snapshot.timestamp),
-            )
-
-    def seed_backlog_snapshots_once(
-        self, snapshots: list[BacklogSnapshot],
-    ) -> None:
-        """Seed the snapshot table from *snapshots* exactly once, atomically.
-
-        Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_deeds_once`: the ledger only appends (no idempotent
-        replace), so two connections racing their first seed over the shared
-        ``state.db`` (see :data:`_BUSY_TIMEOUT_MS`) would each pass a lock-free
-        marker / emptiness check and both ``INSERT``, doubling the
-        cycle-over-cycle history. Acquiring the write lock up front with
-        ``BEGIN IMMEDIATE`` serializes them: the loser blocks on ``busy_timeout``,
-        then re-reads the now-stamped marker inside its own transaction and skips.
-        The insert stays guarded on an empty table so a store populated by a
-        prior run that crashed before stamping the marker is never doubled
-        either.
-
-        *snapshots* is oldest-first (see
-        :func:`~maestro.stats.load_all_backlog_snapshots`), so the
-        ``AUTOINCREMENT`` ``id`` reproduces the append order and a later
-        ``ORDER BY id DESC`` read is newest-first, matching the JSONL reverse
-        read.
-        """
-        rows = [(s.iteration, s.count, s.timestamp) for s in snapshots]
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            already = self._conn.execute(
-                "SELECT 1 FROM store_metadata WHERE key = ?",
-                (_OWNED_BACKLOG_SEEDED_KEY,),
-            ).fetchone()
-            if already is not None:
-                return
-            count_row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM backlog_snapshots",
-            ).fetchone()
-            if rows and int(count_row["n"]) == 0:
-                self._conn.executemany(
-                    "INSERT INTO backlog_snapshots "
-                    "(iteration, count, timestamp) VALUES (?, ?, ?)",
-                    rows,
-                )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO store_metadata (key, value) "
-                "VALUES (?, '1')",
-                (_OWNED_BACKLOG_SEEDED_KEY,),
-            )
-
-    def recent_backlog_snapshots(self, limit: int) -> list[BacklogSnapshot]:
-        """Return the most recent *limit* snapshots, newest-first.
-
-        Selects the highest-``id`` rows (``ORDER BY id DESC``), matching the JSONL
-        reverse read. A non-positive *limit* returns an empty list — SQLite
-        treats a negative ``LIMIT`` as unbounded, so the guard is load-bearing.
-        """
-        if limit <= 0:
-            return []
-        cur = self._conn.execute(
-            "SELECT iteration, count, timestamp FROM backlog_snapshots "
-            "ORDER BY id DESC LIMIT ?",
-            (limit,),
-        )
-        return [
-            BacklogSnapshot(
-                iteration=row["iteration"],
-                count=row["count"],
-                timestamp=row["timestamp"],
-            )
-            for row in cur.fetchall()
-        ]
 
     # -- pr-provenance ledger ---------------------------------------------
 
@@ -3464,142 +3086,6 @@ class StateStore:
                 (_PREFLIGHT_PASSES_SEEDED_KEY,),
             )
 
-    # -- dropped-directive ledger -----------------------------------------
-
-    def is_dropped_directives_seeded(self) -> bool:
-        """Return whether the one-time dropped-directive seed marker is stamped."""
-        cur = self._conn.execute(
-            "SELECT 1 FROM store_metadata WHERE key = ?",
-            (_DROPPED_DIRECTIVES_SEEDED_KEY,),
-        )
-        return cur.fetchone() is not None
-
-    def offer_dropped_directive(self, entry: DroppedDirective) -> None:
-        """Append *entry*, then bound the table to ``_MAX_ENTRIES`` — one txn.
-
-        The SQLite analogue of
-        :meth:`~maestro.directive_ledger.JsonlDroppedDirectiveLedger.offer`: an
-        ``INSERT`` (the ``AUTOINCREMENT`` ``id`` preserving FIFO order) followed
-        by a trim that deletes every row outside the newest ``_MAX_ENTRIES`` by
-        ``id``, dropping the oldest surplus exactly as the JSONL body slices
-        ``entries[-_MAX_ENTRIES:]``. Both statements run inside one transaction so
-        a reader never observes the transient over-cap state; ``BEGIN IMMEDIATE``
-        takes the write lock before the dedupe read. Idempotent: a row
-        already matching *entry* on ``text``, ``pr_numbers`` and ``shas`` (compared
-        on the canonical JSON encoding) short-circuits both statements, keeping
-        the original row and its ``recorded_at``.
-        """
-        row = _dropped_directive_to_row(entry)
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            if self._conn.execute(
-                "SELECT 1 FROM dropped_directives "
-                "WHERE text = ? AND pr_numbers = ? AND shas = ? LIMIT 1",
-                (row[0], row[2], row[3]),
-            ).fetchone() is not None:
-                return
-            self._conn.execute(
-                "INSERT INTO dropped_directives "
-                "(text, source, pr_numbers, shas, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                row,
-            )
-            self._conn.execute(
-                "DELETE FROM dropped_directives WHERE id NOT IN ("
-                "SELECT id FROM dropped_directives ORDER BY id DESC LIMIT ?"
-                ")",
-                (_MAX_ENTRIES,),
-            )
-
-    def replay_dropped_directive(
-        self, is_dead: Callable[[DroppedDirective], bool],
-    ) -> str | None:
-        """Prune dead rows, consume + return the oldest live entry — one txn.
-
-        The SQLite analogue of
-        :meth:`~maestro.directive_ledger.JsonlDroppedDirectiveLedger.replay`:
-        load every row oldest-first, partition via *is_dead* (evaluated in Python
-        so the module keeps the git / age-out policy), delete the dead rows
-        **and** the oldest live one, and return that entry's ``text`` — or
-        ``None`` when nothing lives (the dead rows are still pruned). The load and
-        the deletes run inside one ``BEGIN IMMEDIATE`` transaction — the write
-        lock is taken before the read, so a concurrent consumer blocks on
-        ``busy_timeout`` until this commit rather than replaying the same
-        banked directive twice.
-        """
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            cur = self._conn.execute(
-                "SELECT id, text, source, pr_numbers, shas, recorded_at "
-                "FROM dropped_directives ORDER BY id ASC",
-            )
-            rows = cur.fetchall()
-            if not rows:
-                return None
-            live: list[sqlite3.Row] = []
-            dead_ids: list[int] = []
-            for row in rows:
-                if is_dead(_row_to_dropped_directive(row)):
-                    dead_ids.append(row["id"])
-                else:
-                    live.append(row)
-            if not live:
-                self._conn.execute("DELETE FROM dropped_directives")
-                return None
-            offered = live[0]
-            offered_text: str = offered["text"]
-            remove_ids = [*dead_ids, offered["id"]]
-            self._conn.executemany(
-                "DELETE FROM dropped_directives WHERE id = ?",
-                [(rid,) for rid in remove_ids],
-            )
-            return offered_text
-
-    def seed_dropped_directives_once(
-        self, records: list[DroppedDirective],
-    ) -> None:
-        """Seed the dropped-directive table from *records* once, atomically.
-
-        Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_fetch_truth_once`: two connections racing their first seed
-        over the shared ``state.db`` (see :data:`_BUSY_TIMEOUT_MS`) would each
-        pass a lock-free marker / emptiness check and both ``INSERT``. Acquiring
-        the write lock up front serializes them: the loser blocks on
-        ``busy_timeout``, then re-reads the now-stamped marker inside its own
-        transaction and skips. The insert stays guarded on an empty table so a
-        store populated by a prior run that crashed before stamping the marker is
-        never doubled either.
-
-        *records* is oldest-first (see
-        :func:`~maestro.directive_ledger.load_all_dropped_directives`), so the
-        ``AUTOINCREMENT`` ``id`` reproduces the JSONL append order — a later
-        ``ORDER BY id ASC`` replay walk then matches the JSONL oldest-first read.
-        """
-        rows = [_dropped_directive_to_row(r) for r in records]
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            already = self._conn.execute(
-                "SELECT 1 FROM store_metadata WHERE key = ?",
-                (_DROPPED_DIRECTIVES_SEEDED_KEY,),
-            ).fetchone()
-            if already is not None:
-                return
-            count_row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM dropped_directives",
-            ).fetchone()
-            if rows and int(count_row["n"]) == 0:
-                self._conn.executemany(
-                    "INSERT INTO dropped_directives "
-                    "(text, source, pr_numbers, shas, recorded_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    rows,
-                )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO store_metadata (key, value) "
-                "VALUES (?, '1')",
-                (_DROPPED_DIRECTIVES_SEEDED_KEY,),
-            )
-
     # -- settled-verdicts pre-filter --------------------------------------
 
     def is_settled_verdicts_seeded(self) -> bool:
@@ -3739,8 +3225,7 @@ class StateStore:
         """Return the release-aware last-write-wins ``(pr, head_sha)`` verdict.
 
         Loads *pr*'s rows in ``id`` (append) order and runs the same scan the
-        JSONL adapter does (mirroring :meth:`replay_dropped_directive`'s
-        policy-in-Python approach): a verdict row (non-NULL ``head_sha`` +
+        JSONL adapter does (a policy-in-Python approach): a verdict row (non-NULL ``head_sha`` +
         ``recorded_at``) whose head matches sets the running match; a release row
         (non-NULL ``released_at``) voids any earlier match for the PR. The last
         surviving match wins.
@@ -3793,15 +3278,6 @@ class StateStore:
             "ORDER BY id ASC",
         )
         return [_row_to_stand_down_row(row) for row in cur.fetchall()]
-
-    def stand_down_written_count(self) -> int:
-        """Return the all-time count of verdict rows (release rows excluded)."""
-        cur = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM stand_down_verdicts "
-            "WHERE pr IS NOT NULL AND head_sha IS NOT NULL "
-            "AND recorded_at IS NOT NULL",
-        )
-        return int(cur.fetchone()["n"])
 
     def stand_down_recorded_timestamps(self) -> list[str]:
         """Return the non-empty ``recorded_at`` of every row carrying one."""
@@ -3871,96 +3347,6 @@ class StateStore:
                 (_STAND_DOWN_VERDICTS_SEEDED_KEY,),
             )
 
-    # -- unconfirmed-own-landing sidecar ----------------------------------
-
-    def is_unconfirmed_landing_seeded(self) -> bool:
-        """Return whether the one-time unconfirmed-landing seed marker is stamped."""
-        cur = self._conn.execute(
-            "SELECT 1 FROM store_metadata WHERE key = ?",
-            (_UNCONFIRMED_LANDING_SEEDED_KEY,),
-        )
-        return cur.fetchone() is not None
-
-    def load_unconfirmed_landing_seen(self) -> dict[str, int]:
-        """Return the stored ``{sha: first_seen_iteration}`` map."""
-        cur = self._conn.execute(
-            "SELECT sha, first_seen_iteration FROM unconfirmed_landing_seen",
-        )
-        return {
-            row["sha"]: row["first_seen_iteration"] for row in cur.fetchall()
-        }
-
-    def prune_and_touch_unconfirmed_landing(
-        self, observed: list[str], iteration: int,
-    ) -> dict[str, int]:
-        """Prune the first-seen map to *observed*, touching new SHAs — one txn.
-
-        The SQLite analogue of the JSON adapter's ``file_lock``-guarded
-        load-prune-write, and the direct parity of the other bounded-RMW ledger
-        :meth:`replay_dropped_directive`: inside **one** ``BEGIN IMMEDIATE``
-        transaction, load the stored ``{sha: first_seen}`` map, recompute
-        ``{sha: current.get(sha, iteration) for sha in observed}`` — dropping every
-        SHA no longer observed (it landed or settled) and stamping a first-seen of
-        *iteration* on any newly-seen SHA — replace the whole table with the result
-        (a ``DELETE`` of every row followed by an ``executemany`` INSERT of the
-        survivors, mirroring :meth:`replace_task_queue`), and return the map for the
-        rule's findings loop. Owning the read *and* the write in one method under
-        one transaction — rather than composing a separate load then replace at the
-        adapter, and taking the write lock up front rather than letting the read
-        run in autocommit — keeps a concurrent writer from interleaving between
-        them: it blocks on ``busy_timeout`` until this commit. An empty
-        *observed* clears the table (the prune dropped every SHA), reproducing the
-        JSON adapter's ``{}`` write.
-        """
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            current = self.load_unconfirmed_landing_seen()
-            updated = {sha: current.get(sha, iteration) for sha in observed}
-            self._conn.execute("DELETE FROM unconfirmed_landing_seen")
-            self._conn.executemany(
-                "INSERT INTO unconfirmed_landing_seen "
-                "(sha, first_seen_iteration) VALUES (?, ?)",
-                list(updated.items()),
-            )
-        return updated
-
-    def seed_unconfirmed_landing_once(self, mapping: dict[str, int]) -> None:
-        """Seed the first-seen table from *mapping* once, atomically.
-
-        Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_dropped_directives_once`: two connections racing their first
-        seed over the shared ``state.db`` (see :data:`_BUSY_TIMEOUT_MS`) would each
-        pass a lock-free marker / emptiness check and both ``INSERT``. Acquiring
-        the write lock up front serializes them: the loser blocks on
-        ``busy_timeout``, then re-reads the now-stamped marker inside its own
-        transaction and skips. The insert stays guarded on an empty table so a
-        store populated by a prior run that crashed before stamping the marker is
-        never doubled either.
-        """
-        rows = list(mapping.items())
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            already = self._conn.execute(
-                "SELECT 1 FROM store_metadata WHERE key = ?",
-                (_UNCONFIRMED_LANDING_SEEDED_KEY,),
-            ).fetchone()
-            if already is not None:
-                return
-            count_row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM unconfirmed_landing_seen",
-            ).fetchone()
-            if rows and int(count_row["n"]) == 0:
-                self._conn.executemany(
-                    "INSERT INTO unconfirmed_landing_seen "
-                    "(sha, first_seen_iteration) VALUES (?, ?)",
-                    rows,
-                )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO store_metadata (key, value) "
-                "VALUES (?, '1')",
-                (_UNCONFIRMED_LANDING_SEEDED_KEY,),
-            )
-
     # -- orphaned-cure sidecar --------------------------------------------
 
     def is_orphaned_cure_seeded(self) -> bool:
@@ -3986,8 +3372,7 @@ class StateStore:
         """Prune the first-seen map to *observed*, touching new plan ids — one txn.
 
         The SQLite analogue of the JSON adapter's ``file_lock``-guarded
-        load-prune-write, and the direct parity of
-        :meth:`prune_and_touch_unconfirmed_landing`: inside **one** ``BEGIN
+        load-prune-write: inside **one** ``BEGIN
         IMMEDIATE`` transaction, load the stored ``{plan_id: first_seen}`` map,
         recompute ``{pid: current.get(pid, iteration) for pid in observed}`` —
         dropping every plan id no longer observed (it left ``implemented``) and
@@ -4017,7 +3402,7 @@ class StateStore:
         """Seed the first-seen table from *mapping* once, atomically.
 
         Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_unconfirmed_landing_once`: two connections racing their first
+        :meth:`seed_preflight_passes_once`: two connections racing their first
         seed over the shared ``state.db`` (see :data:`_BUSY_TIMEOUT_MS`) would
         each pass a lock-free marker / emptiness check and both ``INSERT``.
         Acquiring the write lock up front serializes them: the loser blocks on
@@ -4198,125 +3583,6 @@ class StateStore:
                 (_MERGEABLE_SERVICED_SEEDED_KEY,),
             )
 
-    # -- conscious-episode ledger -----------------------------------------
-
-    def is_conscious_episodes_seeded(self) -> bool:
-        """Return whether the one-time conscious-episode seed marker is stamped."""
-        cur = self._conn.execute(
-            "SELECT 1 FROM store_metadata WHERE key = ?",
-            (_CONSCIOUS_EPISODES_SEEDED_KEY,),
-        )
-        return cur.fetchone() is not None
-
-    def append_conscious_episode(self, record: ConsciousEpisode) -> None:
-        """Append one conscious-episode row, auto-assigning its FIFO ``id``.
-
-        The whole record stores as a single
-        ``json.dumps(episode_to_dict(record))`` blob in ``data``, matching
-        :data:`_CONSCIOUS_EPISODES_DDL` — so additive
-        :class:`~maestro.conscious_workspace.ConsciousEpisode` fields never force
-        a table migration. The explicit
-        :func:`~maestro.conscious_workspace.episode_to_dict` serializer (not
-        ``asdict``) is shared with the JSONL adapter so the on-disk shape can
-        never drift between the two substrates.
-        """
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO conscious_episodes (data) VALUES (?)",
-                (json.dumps(episode_to_dict(record)),),
-            )
-
-    def load_conscious_episodes(self) -> list[ConsciousEpisode]:
-        """Return every conscious-episode row oldest-first (``ORDER BY id ASC``).
-
-        The ``AUTOINCREMENT`` ``id`` preserves append order, so an ascending read
-        reproduces the JSONL forward (oldest-first) order. Each row's ``data``
-        blob is decoded and hydrated through
-        :func:`~maestro.conscious_workspace._parse_conscious_episode_dict` — the
-        same core the JSONL reader uses — so a blob written by a newer schema
-        (extra keys) round-trips through the known fields, and any
-        structurally-corrupt blob is dropped (not raised) exactly as the JSONL
-        path drops it.
-        """
-        cur = self._conn.execute(
-            "SELECT data FROM conscious_episodes ORDER BY id ASC",
-        )
-        records: list[ConsciousEpisode] = []
-        for row in cur.fetchall():
-            record = _parse_conscious_episode_dict(json.loads(row["data"]))
-            if record is not None:
-                records.append(record)
-        return records
-
-    def load_conscious_episodes_tail(self, limit: int) -> list[ConsciousEpisode]:
-        """Return the newest *limit* episode rows oldest-first (bounded read).
-
-        ``ORDER BY id DESC LIMIT ?`` reads at most *limit* rows from the tail,
-        then reverses into the oldest-first order
-        :meth:`load_conscious_episodes` returns, so a caller needing only a short
-        tail pays O(limit), not O(history). ``limit <= 0`` returns ``[]``. Each
-        blob hydrates through the same
-        :func:`~maestro.conscious_workspace._parse_conscious_episode_dict` core,
-        so a structurally-corrupt blob is dropped (not raised).
-        """
-        if limit <= 0:
-            return []
-        cur = self._conn.execute(
-            "SELECT data FROM conscious_episodes ORDER BY id DESC LIMIT ?",
-            (limit,),
-        )
-        records: list[ConsciousEpisode] = []
-        for row in cur.fetchall():
-            record = _parse_conscious_episode_dict(json.loads(row["data"]))
-            if record is not None:
-                records.append(record)
-        records.reverse()
-        return records
-
-    def seed_conscious_episodes_once(
-        self, records: list[ConsciousEpisode],
-    ) -> None:
-        """Seed the conscious-episode table from *records* exactly once, atomically.
-
-        Copies the ``BEGIN IMMEDIATE`` seed-once race guard from
-        :meth:`seed_gate_activations_once`: the ledger only appends (no idempotent
-        replace and no unique key), so two connections racing their first seed
-        over the shared ``state.db`` would each pass a lock-free marker / emptiness
-        check and both ``INSERT``, doubling the persisted trace. Acquiring the
-        write lock up front with ``BEGIN IMMEDIATE`` serialises them: the loser
-        blocks on ``busy_timeout``, then re-reads the now-stamped marker inside its
-        own transaction and skips. The insert stays guarded on an empty table so a
-        store populated by a prior run that crashed before stamping the marker is
-        never doubled either.
-
-        *records* is oldest-first (see
-        :func:`~maestro.conscious_workspace.load_all_conscious_episodes`), so the
-        ``AUTOINCREMENT`` ``id`` reproduces the append order and a later
-        ``ORDER BY id ASC`` read matches the JSONL forward order.
-        """
-        rows = [(json.dumps(episode_to_dict(r)),) for r in records]
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            already = self._conn.execute(
-                "SELECT 1 FROM store_metadata WHERE key = ?",
-                (_CONSCIOUS_EPISODES_SEEDED_KEY,),
-            ).fetchone()
-            if already is not None:
-                return
-            count_row = self._conn.execute(
-                "SELECT COUNT(*) AS n FROM conscious_episodes",
-            ).fetchone()
-            if rows and int(count_row["n"]) == 0:
-                self._conn.executemany(
-                    "INSERT INTO conscious_episodes (data) VALUES (?)",
-                    rows,
-                )
-            self._conn.execute(
-                "INSERT OR IGNORE INTO store_metadata (key, value) "
-                "VALUES (?, '1')",
-                (_CONSCIOUS_EPISODES_SEEDED_KEY,),
-            )
-
     # -- eager whole-fleet migration ---------------------------------------
 
     @staticmethod
@@ -4365,8 +3631,7 @@ class StateStore:
 
         One entry per seedable store, listed explicitly rather than derived by
         reflection because the seed method names diverge from their predicates
-        (``seed_backlog_snapshots_once`` ↔ ``is_owned_backlog_seeded``) and the
-        seed argument types are heterogeneous. The two non-``seed_*_once`` shapes
+        and the seed argument types are heterogeneous. The two non-``seed_*_once`` shapes
         — the task queue and the remediation tracker — carry bespoke closures.
         Cost samples are deliberately absent (no seed by design). Every ``seed``
         closure defers its ``load_all_*`` read until invoked, so an
@@ -4455,27 +3720,11 @@ class StateStore:
                 ),
             ),
             _MigrationEntry(
-                "premise_observations",
-                self.is_premise_observations_seeded,
-                lambda: self._seed_sized(
-                    load_all_premise_observations(memory_dir),
-                    self.seed_premise_observations_once,
-                ),
-            ),
-            _MigrationEntry(
                 "predictions",
                 self.is_predictions_seeded,
                 lambda: self._seed_sized(
                     load_all_predictions(memory_dir),
                     self.seed_predictions_once,
-                ),
-            ),
-            _MigrationEntry(
-                "owned_backlog",
-                self.is_owned_backlog_seeded,
-                lambda: self._seed_sized(
-                    load_all_backlog_snapshots(memory_dir),
-                    self.seed_backlog_snapshots_once,
                 ),
             ),
             _MigrationEntry(
@@ -4519,14 +3768,6 @@ class StateStore:
                 ),
             ),
             _MigrationEntry(
-                "dropped_directives",
-                self.is_dropped_directives_seeded,
-                lambda: self._seed_sized(
-                    load_all_dropped_directives(memory_dir),
-                    self.seed_dropped_directives_once,
-                ),
-            ),
-            _MigrationEntry(
                 "settled_verdicts",
                 self.is_settled_verdicts_seeded,
                 lambda: self._seed_sized(
@@ -4540,14 +3781,6 @@ class StateStore:
                 lambda: self._seed_sized(
                     load_all_stand_down_records(memory_dir),
                     self.seed_stand_down_verdicts_once,
-                ),
-            ),
-            _MigrationEntry(
-                "unconfirmed_landing",
-                self.is_unconfirmed_landing_seeded,
-                lambda: self._seed_sized(
-                    load_all_unconfirmed_landing_seen(memory_dir),
-                    self.seed_unconfirmed_landing_once,
                 ),
             ),
             _MigrationEntry(
@@ -4572,14 +3805,6 @@ class StateStore:
                 lambda: self._seed_sized(
                     load_all_serviced_merge_requests(memory_dir),
                     self.seed_mergeable_serviced_once,
-                ),
-            ),
-            _MigrationEntry(
-                "conscious_episodes",
-                self.is_conscious_episodes_seeded,
-                lambda: self._seed_sized(
-                    load_all_conscious_episodes(memory_dir),
-                    self.seed_conscious_episodes_once,
                 ),
             ),
         ]
@@ -4689,28 +3914,6 @@ class SqliteTaskQueue:
     def pop_head(self) -> QueuedTask | None:
         self._maybe_seed()
         return self._store.pop_task_queue_head()
-
-    def mutate(self, fn: Callable[[list[QueuedTask]], T]) -> T:
-        """Serialised whole-queue read-modify-write (see
-        :meth:`StateStore.mutate_task_queue`).
-
-        The clean-on-write step :meth:`save` applies is applied here too, over
-        the list *fn* leaves behind, so the mutate path cannot slip a dirty row
-        past the substrate-parity guarantee.
-        """
-        self._maybe_seed()
-
-        def _clean_then_apply(items: list[QueuedTask]) -> T:
-            result = fn(items)
-            cleaned = [
-                task
-                for task in (normalize_task(item) for item in items)
-                if task is not None
-            ]
-            items[:] = cleaned
-            return result
-
-        return self._store.mutate_task_queue(_clean_then_apply)
 
 
 class SqliteCostSampleStore:
@@ -5403,135 +4606,6 @@ class SqliteGateActivationLedger:
         self._maybe_seed()
         return self._store.load_gate_activations_tail(limit)
 
-    def read_gate_tail(self, gate: str, limit: int) -> list[GateActivation]:
-        self._maybe_seed()
-        return self._store.load_gate_activations_tail_for_gate(gate, limit)
-
-
-class SqliteConsciousEpisodeLedger:
-    """SQLite-backed :class:`~maestro.conscious_workspace.ConsciousEpisodeBackend`.
-
-    Wraps a :class:`StateStore`, delegating the three backend methods to the
-    store's conscious-episode operations, mirroring
-    :class:`SqliteGateActivationLedger`. On first access, if the store has never
-    been seeded and a legacy ``conscious_episodes.jsonl`` exists, it seeds the
-    store once from
-    :func:`~maestro.conscious_workspace.load_all_conscious_episodes` so enabling
-    the flag preserves the accumulated trace. The seed fires at most once per DB
-    lifetime — a *durable* marker (``is_conscious_episodes_seeded``), not a
-    transient "store is empty" check, guards it, so a trace that legitimately
-    drains and restarts is never re-seeded from the frozen legacy JSONL. Seed
-    first, then mark: a crash between the two leaves the store populated, so the
-    next start's "already populated" check skips the re-seed before stamping the
-    marker.
-
-    The seed path is load-bearing even though nothing writes an episode yet
-    (proposal 130 lands the schema first): JSONL is the flag-off default, so an
-    operator who later enables ``[paths] sqlite_state_enabled`` must not lose the
-    accumulated trace.
-    """
-
-    def __init__(
-        self,
-        store: StateStore,
-        *,
-        legacy_jsonl_dir: Path | None = None,
-    ) -> None:
-        self._store = store
-        self._legacy_jsonl_dir = legacy_jsonl_dir
-        self._seed_checked = False
-
-    def _maybe_seed(self) -> None:
-        if self._seed_checked:
-            return
-        self._seed_checked = True
-        # Durable, per-DB-lifetime guard (see the class docstring): a persisted
-        # marker fires the seed at most once ever, so a drained trace is never
-        # re-seeded from the frozen legacy JSONL. This lock-free read is only a
-        # fast path for the common already-seeded start;
-        # ``seed_conscious_episodes_once`` re-checks the marker while holding the
-        # ``BEGIN IMMEDIATE`` write lock, so two processes racing their very first
-        # seed over the shared ``state.db`` cannot both insert.
-        if self._store.is_conscious_episodes_seeded():
-            return
-        legacy = (
-            load_all_conscious_episodes(self._legacy_jsonl_dir)
-            if self._legacy_jsonl_dir is not None
-            else []
-        )
-        self._store.seed_conscious_episodes_once(legacy)
-
-    def append(self, episode: ConsciousEpisode) -> None:
-        self._maybe_seed()
-        self._store.append_conscious_episode(episode)
-
-    def read_recent(self, n: int) -> list[ConsciousEpisode]:
-        self._maybe_seed()
-        # The store tail is oldest-first; the backend contract is newest-first
-        # (matching the JSONL adapter), so reverse it.
-        return list(reversed(self._store.load_conscious_episodes_tail(n)))
-
-    def read_all(self) -> list[ConsciousEpisode]:
-        self._maybe_seed()
-        return self._store.load_conscious_episodes()
-
-
-class SqlitePremiseLedger:
-    """SQLite-backed :class:`~maestro.audit_checks_calibration.PremiseBackend`.
-
-    Wraps a :class:`StateStore`, delegating the two backend methods to the
-    store's premise-observation operations, mirroring
-    :class:`SqliteGateActivationLedger`. On first access, if the store has never
-    been seeded and a legacy ``premise_observations.jsonl`` exists, it seeds the
-    store once from
-    :func:`~maestro.audit_checks_calibration.load_all_premise_observations` so enabling the
-    flag preserves the all-time trace the ``measure-premise-accuracy`` CLI reads.
-    The seed fires at most once per DB lifetime — a *durable* marker
-    (``is_premise_observations_seeded``), not a transient "store is empty" check,
-    guards it, so a trace that legitimately drains and restarts is never
-    re-seeded from the frozen legacy JSONL. Seed first, then mark: a crash
-    between the two leaves the store populated, so the next start's "already
-    populated" check skips the re-seed before stamping the marker.
-    """
-
-    def __init__(
-        self,
-        store: StateStore,
-        *,
-        legacy_jsonl_dir: Path | None = None,
-    ) -> None:
-        self._store = store
-        self._legacy_jsonl_dir = legacy_jsonl_dir
-        self._seed_checked = False
-
-    def _maybe_seed(self) -> None:
-        if self._seed_checked:
-            return
-        self._seed_checked = True
-        # Durable, per-DB-lifetime guard (see the class docstring): a persisted
-        # marker fires the seed at most once ever, so a drained trace is never
-        # re-seeded from the frozen legacy JSONL. This lock-free read is only a
-        # fast path for the common already-seeded start;
-        # ``seed_premise_observations_once`` re-checks the marker while holding
-        # the ``BEGIN IMMEDIATE`` write lock, so two processes racing their very
-        # first seed over the shared ``state.db`` cannot both insert.
-        if self._store.is_premise_observations_seeded():
-            return
-        legacy = (
-            load_all_premise_observations(self._legacy_jsonl_dir)
-            if self._legacy_jsonl_dir is not None
-            else []
-        )
-        self._store.seed_premise_observations_once(legacy)
-
-    def append(self, record: PremiseObservation) -> None:
-        self._maybe_seed()
-        self._store.append_premise_observation(record)
-
-    def read_all(self) -> list[PremiseObservation]:
-        self._maybe_seed()
-        return self._store.load_premise_observations()
-
 
 class SqlitePredictionLedger:
     """SQLite-backed :class:`~maestro.audit_checks_calibration.PredictionBackend`.
@@ -5541,8 +4615,8 @@ class SqlitePredictionLedger:
     On first access, if the store has never been seeded and a legacy
     ``predictions.jsonl`` exists, it seeds the store once from
     :func:`~maestro.audit_checks_calibration.load_all_predictions` so enabling the flag
-    preserves the all-time trace the prediction-accuracy / fork-authorship
-    sensors read. The seed fires at most once per DB lifetime — a *durable*
+    preserves the all-time trace (write-only since proposal 169 deleted the
+    prediction-accuracy and fork-authorship sensors that read it). The seed fires at most once per DB lifetime — a *durable*
     marker (``is_predictions_seeded``), not a transient "store is empty" check,
     guards it, so a trace that legitimately drains and restarts is never
     re-seeded from the frozen legacy JSONL. Seed first, then mark: a crash
@@ -5591,71 +4665,6 @@ class SqlitePredictionLedger:
     def read_all(self) -> list[dict[str, object]]:
         self._maybe_seed()
         return self._store.load_predictions()
-
-
-class SqliteOwnedBacklogLedger:
-    """SQLite-backed :class:`~maestro.stats.OwnedBacklogLedgerBackend`.
-
-    Wraps a :class:`StateStore`, delegating the two backend methods to the
-    store's snapshot operations, mirroring :class:`SqliteDeedLedger`. On first
-    access, if the store has never been seeded and a legacy
-    ``owned_backlog_ledger.jsonl`` exists, it seeds the store once from
-    :func:`~maestro.stats.load_all_backlog_snapshots` so enabling the flag
-    preserves the cycle-over-cycle history — and the first post-flip delta still
-    has a prior point to subtract from. The seed fires at most once per DB
-    lifetime — a *durable* marker (``is_owned_backlog_seeded``), not a transient
-    "store is empty" check, guards it, so a ledger that legitimately drains and
-    restarts is never re-seeded from the frozen legacy JSONL. Seed first, then
-    mark: a crash between the two leaves the store populated, so the next start's
-    "already populated" check skips the re-seed before stamping the marker.
-    """
-
-    def __init__(
-        self,
-        store: StateStore,
-        *,
-        legacy_jsonl_dir: Path | None = None,
-    ) -> None:
-        self._store = store
-        self._legacy_jsonl_dir = legacy_jsonl_dir
-        self._seed_checked = False
-
-    def _maybe_seed(self) -> None:
-        if self._seed_checked:
-            return
-        self._seed_checked = True
-        # Durable, per-DB-lifetime guard (see the class docstring): a persisted
-        # marker fires the seed at most once ever, so a drained ledger is never
-        # re-seeded from the frozen legacy JSONL. This lock-free read is only a
-        # fast path for the common already-seeded start; ``seed_backlog_snapshots
-        # _once`` re-checks the marker while holding the ``BEGIN IMMEDIATE`` write
-        # lock, so two processes racing their very first seed over the shared
-        # ``state.db`` cannot both insert (which would double the history). Seed
-        # first, then mark — both inside that one atomic transaction.
-        if self._store.is_owned_backlog_seeded():
-            return
-        legacy = (
-            load_all_backlog_snapshots(self._legacy_jsonl_dir)
-            if self._legacy_jsonl_dir is not None
-            else []
-        )
-        self._store.seed_backlog_snapshots_once(legacy)
-
-    def record(
-        self,
-        iteration: int,
-        count: int,
-        *,
-        now: str | None = None,
-    ) -> BacklogSnapshot:
-        self._maybe_seed()
-        snapshot = build_backlog_snapshot(iteration, count, now=now)
-        self._store.append_backlog_snapshot(snapshot)
-        return snapshot
-
-    def recent(self, n: int) -> list[BacklogSnapshot]:
-        self._maybe_seed()
-        return self._store.recent_backlog_snapshots(n)
 
 
 class SqlitePrProvenanceLedger:
@@ -5990,64 +4999,6 @@ class SqlitePreflightPassStore:
         return self._store.should_skip_preflight(pr_number, head_sha)
 
 
-class SqliteDroppedDirectiveLedger:
-    """SQLite-backed :class:`~maestro.directive_ledger.DroppedDirectiveBackend`.
-
-    Wraps a :class:`StateStore`, delegating ``offer`` / ``replay`` to the store's
-    dropped-directive operations, mirroring :class:`SqliteFetchTruthLedger`. On
-    first access, if the store has never been seeded and a legacy
-    ``dropped_directives.jsonl`` exists, it seeds the store once from
-    :func:`~maestro.directive_ledger.load_all_dropped_directives` so enabling the
-    flag preserves the in-flight dropped directives across the flip. The seed
-    fires at most once per DB lifetime — a *durable* marker
-    (``is_dropped_directives_seeded``), not a transient "store is empty" check,
-    guards it, so entries that legitimately drain (replayed, pruned, or aged out)
-    are never re-seeded from the frozen legacy JSONL. Seed first, then mark: a
-    crash between the two leaves the store populated, so the next start's "already
-    populated" check skips the re-seed before stamping the marker.
-    """
-
-    def __init__(
-        self,
-        store: StateStore,
-        *,
-        legacy_jsonl_dir: Path | None = None,
-    ) -> None:
-        self._store = store
-        self._legacy_jsonl_dir = legacy_jsonl_dir
-        self._seed_checked = False
-
-    def _maybe_seed(self) -> None:
-        if self._seed_checked:
-            return
-        self._seed_checked = True
-        # Durable, per-DB-lifetime guard (see the class docstring): a persisted
-        # marker fires the seed at most once ever. This lock-free read is only a
-        # fast path for the common already-seeded start;
-        # ``seed_dropped_directives_once`` re-checks the marker while holding the
-        # ``BEGIN IMMEDIATE`` write lock, so two processes racing their very first
-        # seed over the shared ``state.db`` cannot both insert. Seed first, then
-        # mark — both inside that one atomic transaction.
-        if self._store.is_dropped_directives_seeded():
-            return
-        legacy = (
-            load_all_dropped_directives(self._legacy_jsonl_dir)
-            if self._legacy_jsonl_dir is not None
-            else []
-        )
-        self._store.seed_dropped_directives_once(legacy)
-
-    def offer(self, entry: DroppedDirective) -> None:
-        self._maybe_seed()
-        self._store.offer_dropped_directive(entry)
-
-    def replay(
-        self, is_dead: Callable[[DroppedDirective], bool],
-    ) -> str | None:
-        self._maybe_seed()
-        return self._store.replay_dropped_directive(is_dead)
-
-
 class SqliteSettledVerdictsLedger:
     """SQLite-backed :class:`~maestro.audit_checks_settlement.SettledVerdictsBackend`.
 
@@ -6112,7 +5063,7 @@ class SqliteSettledVerdictsLedger:
 class SqliteStandDownVerdictLedger:
     """SQLite-backed :class:`~maestro.remediation_tracker.StandDownVerdictBackend`.
 
-    Wraps a :class:`StateStore`, delegating the nine backend methods to the
+    Wraps a :class:`StateStore`, delegating the eight backend methods to the
     store's stand-down operations, mirroring :class:`SqliteFetchTruthLedger` (the
     other append-only, no-unique-key ledger). On first access, if the store has
     never been seeded and a legacy ``stand_down_verdicts.jsonl`` exists, it seeds
@@ -6178,10 +5129,6 @@ class SqliteStandDownVerdictLedger:
         self._maybe_seed()
         return self._store.stand_down_verdict_rows()
 
-    def written_count(self) -> int:
-        self._maybe_seed()
-        return self._store.stand_down_written_count()
-
     def recorded_timestamps(self) -> list[str]:
         self._maybe_seed()
         return self._store.stand_down_recorded_timestamps()
@@ -6195,76 +5142,13 @@ class SqliteStandDownVerdictLedger:
         return self._store.stand_down_verdict_count_for_pr(pr)
 
 
-class SqliteUnconfirmedOwnLandingStore:
-    """SQLite-backed :class:`~maestro.audit_checks_phantom.UnconfirmedOwnLandingBackend`.
-
-    Wraps a :class:`StateStore`, delegating the single ``prune_and_touch``
-    read-modify-write to the store's one-transaction
-    :meth:`StateStore.prune_and_touch_unconfirmed_landing`, mirroring how
-    :class:`SqliteDroppedDirectiveLedger` (the other bounded RMW ledger) delegates
-    to :meth:`StateStore.replay_dropped_directive`. On first
-    access, if the store has never been seeded and a legacy
-    ``unconfirmed_landing_first_seen.json`` exists, it seeds the store once from
-    :func:`~maestro.audit_checks_phantom.load_all_unconfirmed_landing_seen` so enabling the
-    flag preserves the in-flight first-seen ages across the flip. The seed fires at
-    most once per DB lifetime — a *durable* marker
-    (``is_unconfirmed_landing_seeded``), not a transient "store is empty" check,
-    guards it, so a SHA whose first-seen legitimately drops out (it landed or
-    settled, so the next prune omits it) is never re-seeded from the frozen legacy
-    JSON. Seed first, then mark: a crash between the two leaves the store
-    populated, so the next start's "already populated" check skips the re-seed
-    before stamping the marker.
-    """
-
-    def __init__(
-        self,
-        store: StateStore,
-        *,
-        legacy_jsonl_dir: Path | None = None,
-    ) -> None:
-        self._store = store
-        self._legacy_jsonl_dir = legacy_jsonl_dir
-        self._seed_checked = False
-
-    def _maybe_seed(self) -> None:
-        if self._seed_checked:
-            return
-        self._seed_checked = True
-        # Durable, per-DB-lifetime guard (see the class docstring): a persisted
-        # marker fires the seed at most once ever. This lock-free read is only a
-        # fast path for the common already-seeded start;
-        # ``seed_unconfirmed_landing_once`` re-checks the marker while holding the
-        # ``BEGIN IMMEDIATE`` write lock, so two processes racing their very first
-        # seed over the shared ``state.db`` cannot both insert. Seed first, then
-        # mark — both inside that one atomic transaction.
-        if self._store.is_unconfirmed_landing_seeded():
-            return
-        legacy = (
-            load_all_unconfirmed_landing_seen(self._legacy_jsonl_dir)
-            if self._legacy_jsonl_dir is not None
-            else {}
-        )
-        self._store.seed_unconfirmed_landing_once(legacy)
-
-    def prune_and_touch(
-        self, observed: list[str], iteration: int,
-    ) -> dict[str, int]:
-        self._maybe_seed()
-        # The store owns the whole load-prune-write inside one transaction
-        # (mirroring SqliteDroppedDirectiveLedger.replay → replay_dropped_directive),
-        # so the read and the atomic swap never straddle a concurrent writer.
-        return self._store.prune_and_touch_unconfirmed_landing(observed, iteration)
-
-
 class SqliteOrphanedCureStore:
     """SQLite-backed :class:`~maestro.audit_checks_phantom.OrphanedCureBackend`.
 
     Wraps a :class:`StateStore`, delegating the atomic ``prune_and_touch``
     read-modify-write to the store's one-transaction
-    :meth:`StateStore.prune_and_touch_orphaned_cure` (mirroring how
-    :class:`SqliteUnconfirmedOwnLandingStore` delegates) and the read-only
-    ``load`` — the second consumer this map has, unlike its single-consumer
-    sibling — to :meth:`StateStore.load_orphaned_cure_seen`. On first access, if
+    :meth:`StateStore.prune_and_touch_orphaned_cure` and the read-only
+    ``load`` — the second consumer this map has — to :meth:`StateStore.load_orphaned_cure_seen`. On first access, if
     the store has never been seeded and a legacy ``orphaned_cure_first_seen.json``
     exists, it seeds the store once from
     :func:`~maestro.audit_checks_phantom.load_all_orphaned_cure_seen` so enabling the flag

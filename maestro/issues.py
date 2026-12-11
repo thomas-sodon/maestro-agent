@@ -21,6 +21,16 @@ class Issue:
     labels: list[str]
     body: str
     created_at: str
+    author: str = ""
+
+
+def _author_login(item: dict[str, Any]) -> str:
+    """The issue author's login, or ``""`` for any missing or malformed shape."""
+    author = item.get("author")
+    if not isinstance(author, dict):
+        return ""
+    login = author.get("login")
+    return login if isinstance(login, str) else ""
 
 
 class IssueTracker:
@@ -119,6 +129,7 @@ class IssueTracker:
                     labels=issue_labels,
                     body=item.get("body") or "",
                     created_at=item.get("createdAt") or "",
+                    author=_author_login(item),
                 ))
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue

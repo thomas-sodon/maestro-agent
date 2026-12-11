@@ -10,6 +10,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from maestro.inproc_mcp import create_inproc_mcp_server, tool
+from maestro.plan_review_message import (
+    PLAN_COSTUME_REFUSAL,
+    mimics_plan_review_message,
+)
 
 if TYPE_CHECKING:
     from maestro.email import EmailClient
@@ -92,6 +96,8 @@ async def _handle_send(client: EmailClient, args: dict[str, Any]) -> dict[str, A
     subject = args["subject"]
     body = args["body"]
     reply_to = args.get("reply_to_message_id")
+    if mimics_plan_review_message(f"{subject}\n{body}"):
+        return {"type": "text", "text": PLAN_COSTUME_REFUSAL, "is_error": True}
     message_id = await client.send(to, subject, body, reply_to_message_id=reply_to)
     return {"type": "text", "text": f"Email sent to {to}. Message-ID: {message_id}"}
 

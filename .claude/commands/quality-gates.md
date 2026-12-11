@@ -3,22 +3,24 @@ Run the full set of quality gates for the Maestro project — plus any failure c
 The four command groups documented under "Quality Gates" in `CLAUDE.md` live in one place — `scripts/quality-gates.sh` — which this command, `/merge-main`, and the `quality-gate-hook.sh` Stop hook all call so the gate definitions never drift. Run it with a scope:
 
 ```
-scripts/quality-gates.sh <scope>   # all | maestro | review | sdk | browser | unit | changed
+scripts/quality-gates.sh <scope>   # all | maestro | sdk | browser | unit | changed
 ```
 
 It streams each group's tool output, then prints one `GATE <name>: PASS|FAIL(<stage>)` line per group and a final `OVERALL: PASS|FAIL`, exiting non-zero if any in-scope group failed.
 
-This command differs from the opt-in Stop hook in four ways: it runs on demand (not just at agent stop), it includes the browser tests (the hook's `changed` scope never runs browser), with the `all` scope it runs every group regardless of which files have changed, and — unlike the purely local hook — it reconciles against the current PR's live CI, folding the gate group behind any failing CI check into the run so a class the requested scope skipped (or that only fails on the runner) still gets addressed. The three CI check jobs map onto the local groups: `quality` → `maestro`, `browser-tests` → `browser`, and the merged `package-quality` → `review` + `sdk` (that one job runs both sibling gate sets); a red CI check that is *not* one of these (the `AI Code Review` workflow, `deploy`) is out of scope here.
+This command differs from the Stop hook in four ways: it runs on demand (not just at agent stop), it includes the browser tests (the hook's `changed` scope never runs browser), with the `all` scope it runs every group regardless of which files have changed, and — unlike the purely local hook — it reconciles against the current PR's live CI, folding the gate group behind any failing CI check into the run so a class the requested scope skipped (or that only fails on the runner) still gets addressed. The three CI check jobs map onto the local groups: `quality` → `maestro`, `browser-tests` → `browser`, and `package-quality` → `sdk`; a red CI check that is *not* one of these (the `AI Code Review` workflow, `deploy`) is out of scope here.
 
 `$ARGUMENTS` is a space-separated list of tokens. Recognized tokens (anything else: warn and treat as `all` for scope, `fix` for mode):
 
+Trailer token:
+- `--trailers-file=<path>` — a file whose lines are the commit/PR trailers to end with (e.g. a `Co-Authored-By:` line). Without it, use trailer lines given in the invoking prompt, else the session's attribution; never invent a trailer.
+
 Scope tokens:
-- *(empty or `all`)* — all four groups
+- *(empty or `all`)* — all three groups
 - `maestro` — only the `maestro/` package gates
-- `review` — only the `maestro_review/` package gates
 - `sdk` — only the `maestro_sdk/` package gates
 - `browser` — only the browser tests
-- `unit` — `maestro` + `review` + `sdk` (skip browser; fastest full-coverage signal)
+- `unit` — `maestro` + `sdk` (skip browser; fastest full-coverage signal)
 
 Mode tokens:
 - *(empty or `fix`)* — run gates, fix any failures by editing source or tests, then commit and push the fixes once the in-scope set is green (default)
@@ -26,9 +28,15 @@ Mode tokens:
 - `no-commit` — modifier for fix mode: fix failures but stop short of committing or pushing, leaving the changes in the working tree
 - `no-ci` — modifier: skip the current-PR CI inspection entirely and run only the requested local scope. Use when offline, when the branch has no PR, or when a local-only pass is what you want.
 
+Report-only tokens (proposal 160 evidence; each adds a section to the report and never affects `OVERALL`, never triggers a fix, and never commits):
+- `plan-eval` — replay the plan corpus offline against the live loop's ledgers and report the accept-rate figures (step 5b).
+- `live:<tier>` — `<tier>` is `S`, `B`, `A` or `all`. Compare the newest live-suite report already on disk with the recorded baselines (step 5c). It **never runs the live suite**: `scripts/live-check.sh` is human-run only, and an agent never runs it, exports `MAESTRO_LIVE_LLM`, or asks to.
+
+Both report-only tokens are **refused under CI**: when `CI` or `GITHUB_ACTIONS` is set, stop with `error=refused_under_ci` before running anything, because they read host-local ledgers and artifacts that a runner does not have. A report-only token given alone means no gate scope was requested: run only the report-only steps (skip steps 3–7) unless a scope token is also present.
+
 ## Steps
 
-1. **Parse $ARGUMENTS.** Apply scope and mode tokens as above.
+1. **Parse $ARGUMENTS.** Apply scope, mode and report-only tokens as above. If a report-only token is present and `CI` or `GITHUB_ACTIONS` is set, stop with `error=refused_under_ci`. A `live:` token whose tier is not `S`, `B`, `A` or `all` is unrecognized: warn and drop it.
 
 2. **Locate the repo root.** `cd "$(git rev-parse --show-toplevel)"`. Stop and surface the error if this fails.
 
@@ -41,20 +49,33 @@ Mode tokens:
      |---|---|---|
      | `quality` | Quality Gates | `maestro` |
      | `browser-tests` | Quality Gates | `browser` |
-     | `package-quality` | Quality Gates | `review` + `sdk` |
+     | `package-quality` | Quality Gates | `sdk` |
 
-     The merged `package-quality` job runs both sibling gate sets, so a failure there could be in either — union in **both** `review` and `sdk` (the script dedups, and running an already-green scope is cheap). Disambiguate with the `workflow` field — the `AI Code Review` workflow's check is also named `review`, but it is **not** the `package-quality` gate (whose `Quality Gates` workflow runs the `review` + `sdk` scopes). A failing check that is not one of the three gate jobs above — the `AI Code Review` workflow (which now also runs the advisory reply-coverage audit as a `continue-on-error` step, so on new pushes an unreplied-finding audit surfaces here rather than as its own check), a legacy `Reply Coverage` check on an older PR whose head predates the fold (not a required check, often red), `deploy`, or anything else — is **out of this command's scope**: record it for the report and point the user at `/process-comments` (for AI review findings) rather than trying to fix it here.
+     Disambiguate with the `workflow` field: the `AI Code Review` workflow's checks are named `review` and `replies`, and neither is a local gate group. A failing check that is not one of the three gate jobs above — the `AI Code Review` workflow's `review` (a newly posted finding) or `replies` (a finding still unanswered), a legacy `Reply Coverage` check on an older PR whose head predates the fold (not a required check, often red), `deploy`, or anything else — is **out of this command's scope**: record it for the report and point the user at `/process-comments` (for AI review findings) rather than trying to fix it here.
    - **Set the in-scope set** to the union of the requested scope tokens and the derived gate classes, and record each failing check's `link` for step 6. The gate script takes multiple scope tokens and dedups them, so pass them all at once (e.g. `scripts/quality-gates.sh unit browser`). Announce the resulting scope and why each extra class was added, e.g. `In-scope set: unit + browser (CI check browser-tests is failing)`.
 
-4. **Confirm tooling.** Verify `python3.14 --version`, `python3.14 -m ruff --version`, `python3.14 -m mypy --version`, `python3.14 -m pytest --version`. If the in-scope set from step 3 includes `browser` or `all` (whether requested or folded in from a failing `browser-tests` CI check), also verify `python3.14 -m playwright --version` and that chromium is installed. If any required tool is missing, stop and tell the user to run the install commands from `CLAUDE.md`'s "Environment Prerequisites" section.
+4. **Confirm tooling.** Verify `python3.14 --version`, `python3.14 -m ruff --version`, `python3.14 -m mypy --version`, `python3.14 -m pytest --version`. If the in-scope set from step 3 includes `browser` or `all` (whether requested or folded in from a failing `browser-tests` CI check), also verify `python3.14 -m playwright --version` and that chromium is installed. If any required tool is missing, stop and tell the user to run the install commands from the environment prerequisites in `docs/deployment.md`.
 
 5. **Run the in-scope gates.** Map the in-scope set from step 3 (requested ∪ CI-derived) onto the script's scope tokens and run:
    ```
-   scripts/quality-gates.sh <scope...>   # all | maestro | review | sdk | browser | unit (one or more, space-separated)
+   ${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh <scope...>   # all | maestro | sdk | browser | unit (one or more, space-separated)
    ```
-   **Run this in the foreground.** Invoke the script as a normal foreground `Bash` call with an explicit `timeout` of `600000` (the 10-minute max) — never pass `run_in_background: true`. A backgrounded gate run is reaped when the turn yields, so the suite dies silently and the work stalls with nothing continued. If the `all` scope (which includes the browser tests) would run past ten minutes, invoke one `scripts/quality-gates.sh <group>` call per group instead so each fits the ceiling. If a run is ever backgrounded anyway, poll it with `BashOutput` until the shell exits before doing anything else, and never end your turn while a gate run is still pending.
+   **Run gates through the gate semaphore, in the background.** Invoke it from the checkout root through the wrapper shown (ruff and mypy cover `maestro/ tests/ scripts/` and `maestro/ scripts/`); every re-run below goes through the same wrapper. Start it with `run_in_background: true`, output redirected to a log in your scratch dir, and monitor that log until the run exits — no fixed `timeout`, and never end your turn while a gate run is pending. Exit 75 means every slot is busy: re-run the same command. Exit 125 (with a `gate-slot:` line on stderr) or 127 means the wrapper cannot run: report it, never bypass the wrapper. Any other exit code is the gated command's own result.
 
    The script runs each in-scope group independently — a failure in one group does not skip later groups, so you get a complete picture in one run (within a group the ruff→mypy→pytest chain still short-circuits). Read the per-group `GATE <name>: PASS|FAIL(<stage>)` lines plus the streamed tool output to capture which stage (ruff / mypy / pytest / coverage) failed in each group.
+
+5b. **`plan-eval` (report-only).** Run, from the repo root:
+   ```
+   python3.14 scripts/ledger_read.py plan-eval --split baseline --json
+   python3.14 scripts/ledger_read.py plan-validity --since 2026-09-01 --json
+   ```
+   `scripts/ledger_read.py` runs this checkout's CLI with `memory_dir` pinned to the live loop's data directory (`$MAESTRO_DATA_DIR`, else `/home/maestro/maestro/data`; pass `--data-dir <dir>` first to override). It admits only the read-only report subcommands, refuses `--record` (abbreviated or not), and refuses the SQLite posture (`[paths] sqlite_state_enabled` on in either checkout, or a `state.db` in the data directory), because the SQLite backends write on open. Nothing is written to the data directory. Report, per split, the kept counts, the accept rate with its Wilson 80% interval, and `refined_after_cutoff`; then `plan-validity`'s `accept_rate` and interval as the reference. The G-A reference is 11.7% ±2 points on the `reviewed_at` cut-off (the default) from September on, which is the `baseline` split. Exit 2 is a refusal (including the SQLite posture) or a missing data directory: report the message as `SKIP`, never retry with other flags.
+
+5c. **`live:<tier>` (report-only).** Find the newest *finished* report with `ls -1 artifacts/live/*/report.json | tail -1` (an interrupted run leaves a stamp directory with sidecars but no `report.json`; skip it) and run:
+   ```
+   python3.14 scripts/live_compare.py artifacts/live/<stamp>/report.json --tier <tier>
+   ```
+   It checks the report against its `report.json.sha256` sidecar, prints one line per scenario of the tier (`MATCH`, `DEGRADED`, `REGRESSED`, `MISSING`, `NEW`, `NEW-FAILED`) and any run-context drift (model, CLI version, billing, config fingerprint, dirty tree, production cost), and ends with `LIVE <tier>: MATCH|DEGRADED|INCOMPLETE|REGRESSED`. Exit 0 is `MATCH`, 1 any other verdict, and 2 a usage or read error, which is reported as `SKIP` with its message, never as a verdict. Quote the report's stamp and git sha so the reader can tell how old it is. No `report.json` under `artifacts/live/` means `SKIP` with the note that a human runs `scripts/live-check.sh` to produce one; do not run it.
 
 6. **Fix failures (default mode).** Skip this step in `check` mode. Otherwise, for each failing gate, follow the discipline below — diagnose, fix, re-run that gate (`scripts/quality-gates.sh <that-group>`). Iterate per gate up to **3 fix rounds**; if still red, stop and surface the remaining failures to the user. Apply fixes in this order so upstream noise doesn't mask downstream signal: **ruff → mypy → pytest → coverage → browser**. After all targeted fixes land, re-run the **full** in-scope set (`scripts/quality-gates.sh <scope...>`) once to catch regressions before reporting.
    - **CI-derived classes that do not reproduce locally.** A class folded in from a failing CI check (step 3) is fixed exactly like any other gate once it reproduces under the local run. If the local gate for that class comes up *green* while CI is red, do not declare victory — pull the failing run's log for the concrete error using the `link` recorded in step 3: derive the run id from the check URL and run `scripts/with-env.sh gh run view <run-id> --log-failed`. The usual cause is main-drift (CI ran against a tree that includes commits your branch lacks); the upstream merge in step 7 often resolves it, so proceed to commit/push and let the fresh CI run confirm. If it is a genuine runner-only failure you cannot reproduce or fix locally, surface it in the report rather than silently pushing over it.
@@ -62,7 +83,7 @@ Mode tokens:
 7. **Commit and push the fixes (default fix mode only).** Skip this step entirely in `check` mode, in `no-commit` mode, or when no files were modified during the fix rounds. Otherwise proceed only when the final full in-scope re-run from step 6 is completely green — never commit code with a failing gate. Then commit and push by following the `/commit-push` command's flow, reusing its scripts so the logic never drifts:
    - Run `scripts/preflight.sh github-token not-main dirty-tree` first. If it fails (e.g. on `main`, missing `GITHUB_TOKEN`, or nothing to commit), surface the one-line diagnostic and skip the commit instead of working around it.
    - Stage only the files changed during the fix rounds, by explicit name — never `git add -A`, never stage `.env` or secrets.
-   - Write a commit message explaining *why* the fix was needed (per CLAUDE.md), ending with the `Co-Authored-By: Claude <noreply@anthropic.com>` trailer.
+   - Write a commit message explaining *why* the fix was needed (per CLAUDE.md), ending with the trailer lines from `--trailers-file=<path>` or given in the invoking prompt, else the session's attribution; never invent a trailer.
    - Merge any upstream commits and resolve conflicts before pushing. If the merge brought in new upstream commits (a fast-forward, a merge commit, or a resolved conflict — i.e. the working tree changed), re-run the in-scope gate set (`scripts/quality-gates.sh <scope...>`, the same requested ∪ CI-derived scope from step 3) over the merged tree before pushing — the merge may have introduced code that no longer passes; if it is no longer green, treat it as a push failure and abort the push, surfacing the failure to the user rather than landing a still-failing tree. When the merge was a no-op (already up to date, or no upstream), the step-6 gates already cover the tree and need not re-run. Then push through `scripts/git-push-tracked.sh`, the shared helper `/commit-push` and `/merge-main` use, which sets upstream tracking on the first push and never force-pushes; branch on its exit code following `/merge-main` step 7's recovery cycle (not `/commit-push` step 7, which never runs gates): exit 0 pushed; exit 3 non-fast-forward, so re-integrate the advanced remote branch (fetch + merge, resolving conflicts), re-run the in-scope gate set over the re-merged tree, and re-push only when it is green — abort and surface the failure if it is not, since this recovery merge can break the tree exactly like the first; any other non-zero, stop and surface the error.
    - After pushing, capture the PR URL via `scripts/with-env.sh gh pr view --json url --jq .url` if one exists. The push re-triggers the PR's CI; this command does **not** wait for that fresh run to finish — it reports the branch/PR and lets CI verify the fix remotely.
 
@@ -77,7 +98,9 @@ Mode tokens:
    - For each fix: the gate that triggered it, whether it was requested-scope or CI-folded, the diagnosis (source bug / test bug / coverage gap / lint), and a one-line description of the change.
    - The commit/push result: the commit subject and branch pushed (plus PR URL if found), and a note that the push re-triggered CI; or the reason commit/push was skipped (check/no-commit mode, on `main`, nothing to commit, or a still-failing gate).
 
-   End with a one-line overall verdict: `OVERALL: PASS` or `OVERALL: FAIL (groups: …)`.
+   - **Report-only sections** (when requested): the `plan-eval` figures from step 5b and the `LIVE <tier>` lines from step 5c, each labelled report-only.
+
+   End with a one-line overall verdict: `OVERALL: PASS` or `OVERALL: FAIL (groups: …)`. The report-only sections never change it; when only report-only tokens were given, end with `OVERALL: REPORT-ONLY` instead.
 
 9. **Suggest next action.** If anything is still failing after the fix budget is exhausted, point at the most upstream remaining failure and explain what's blocking the auto-fix. If a CI-red class could not be reproduced or fixed locally, name it and say whether the upstream merge/push is expected to clear it or whether it needs a look on the runner. If an out-of-scope CI check (e.g. `AI Code Review`) is failing, point at `/process-comments`. If everything is green and the fixes were committed and pushed, report the branch and the PR URL if found (and that CI will re-verify remotely); if commit/push was skipped, say why.
 
@@ -99,7 +122,7 @@ Apply these rules in fix mode. The goal is to make the gate genuinely pass, not 
 
 ### pytest failures (test failures)
 - For each failing test: read the test, then read the production code under test. Decide which is the source of truth:
-  - **Production code is buggy**: follow CLAUDE.md rule 11 — confirm there's a test that captures the correct behavior (the existing failing test usually is one), then fix the production code.
+  - **Production code is buggy**: follow CLAUDE.md's Evolution Protocol (failing test first) — confirm there's a test that captures the correct behavior (the existing failing test usually is one), then fix the production code.
   - **Test is wrong/outdated**: update the test to match the correct behavior. Understand *why* the test was written before changing it — don't just delete a guard.
 - Never use `pytest.skip`, `xfail`, or marker filters to bypass a failing test.
 - Never delete a failing test without an equivalent or stronger test in its place.
@@ -117,7 +140,7 @@ Apply these rules in fix mode. The goal is to make the gate genuinely pass, not 
 - The browser fixture must use the production `create_router()` per `CLAUDE.md`'s "Testing Principles" — don't reimplement the server.
 
 ### CI-reported failures (from the PR check rollup)
-- A CI check maps to a gate class (`quality`→`maestro`, `browser-tests`→`browser`, `package-quality`→`review` + `sdk`); once folded into the scope (step 3) it runs locally and its stage-specific failure (ruff / mypy / pytest / coverage / browser) is fixed by the discipline above — there is no separate "CI fix", just the local gate reproducing the CI red.
+- A CI check maps to a gate class (`quality`→`maestro`, `browser-tests`→`browser`, `package-quality`→`sdk`); once folded into the scope (step 3) it runs locally and its stage-specific failure (ruff / mypy / pytest / coverage / browser) is fixed by the discipline above — there is no separate "CI fix", just the local gate reproducing the CI red.
 - Read the CI failure at the stage granularity: `scripts/with-env.sh gh run view <run-id> --log-failed` names the failing step, which tells you which of the sections above applies.
 - When the local gate is green but CI is red, the tree the two ran against differs. The usual cause is main-drift — CI included commits your branch lacks — which the upstream merge in the commit/push step resolves; commit, push, and let the fresh run confirm. Do not silence a CI failure you cannot reproduce; surface it.
 - The `AI Code Review` check, `deploy`, and any non-gate check are **not** fixed here — they are not local gate groups. Route AI review findings to `/process-comments`; surface other check failures to the user.
@@ -131,7 +154,8 @@ Apply these rules in fix mode. The goal is to make the gate genuinely pass, not 
 ## What this command does NOT do
 
 - Does not commit or push in `check` or `no-commit` mode, and never commits while a gate is failing or while on `main`.
-- Does not run anything outside the four documented groups plus the CI inspection and the final commit/push (no smoke iteration, no `maestro preflight`, no maestro CLI).
+- Does not run anything outside the four documented groups plus the CI inspection, the report-only reads (`scripts/ledger_read.py`, `scripts/live_compare.py`) and the final commit/push (no smoke iteration, no `maestro preflight`, no other maestro CLI).
+- Never runs the live suite (`scripts/live-check.sh` is human-run only), and runs no report-only token under CI.
 - Does not bypass gates by skipping tests, lowering coverage, or globally disabling lints.
 - Does not modify files in `check` mode — pure verification.
 - Does not fix non-gate CI checks (the `AI Code Review` workflow, `deploy`, etc.) — those are out of scope; it names them and points at `/process-comments` or the user.
@@ -146,4 +170,4 @@ Apply these rules in fix mode. The goal is to make the gate genuinely pass, not 
 - The PR CI inspection is **read-only**: it only reads the check rollup and run logs via `gh`. It never re-runs, cancels, or restarts CI, never edits the PR, and never posts a comment.
 - Only commit and push after the in-scope gates (requested ∪ CI-derived) are green — never push a still-failing tree.
 - Each gate has a 3-round fix budget; surface remaining failures to the user rather than looping indefinitely.
-- CI enforces the gates on the PR and is the safety net that catches anything missed. `.claude/quality-gate-hook.sh` is an opt-in Stop hook you can register in `.claude/settings.local.json` to re-run scoped gates when the agent stops.
+- The Stop hook will re-run scoped gates after this command — it is the safety net that catches anything missed.

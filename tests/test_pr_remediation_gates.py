@@ -365,7 +365,7 @@ class TestMergeBlockGateExemptsCommentGoals:
     """Comment/review-driven goals must NOT be merge-block-skipped (#2738).
 
     Applying or declining an AI bug/suggestion/nit finding, answering a human
-    thread, and posting the ``<!-- maestro:overflow-ack -->`` acknowledgement
+    thread, and posting the ``<!-- answerable:overflow-ack -->`` acknowledgement
     are LLM-only work that Tend PR's mechanical forward-merge never does. Because
     CLAUDE.md is touched by nearly every merge, an open PR branch is almost
     always BEHIND_MAIN — so without this exemption a routed comment/overflow

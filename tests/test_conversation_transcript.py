@@ -34,12 +34,14 @@ from claude_agent_sdk.types import (
 
 from maestro import transcript
 from maestro.sdk import (
+    QueryOptions,
     SessionLogger,
     _consume_messages,
     _process_content_blocks,
     _safe_caller,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER
 
 # Repo-relative path to the package the AST guard walks.
 _MAESTRO_ROOT = Path(__file__).resolve().parent.parent / "maestro"
@@ -553,7 +555,7 @@ async def test_prompt_turn_captured_with_user_role_through_query(
         yield result_msg
 
     with patch("maestro.sdk._query", side_effect=gen):
-        await query(prompt="hello world")
+        await query(prompt="hello world", options=QueryOptions(caller=SEAM_CALLER))
 
     _, sidecar = _find_sidecar(mem_fs)
     record = transcript.parse(sidecar)

@@ -166,7 +166,6 @@ class TelegramNotifier(Notifier):
         self._chat_id = chat_id
         self._max_length = max(1, max_message_length)
         self._plan_messages: dict[str, int] = {}
-        self._publication_messages: dict[str, int] = {}
         self._polling = False
         self._poll_task: asyncio.Task[None] | None = None
         # A non-cancellation exception that killed the fire-and-forget poll
@@ -176,8 +175,6 @@ class TelegramNotifier(Notifier):
         self.poll_failure: BaseException | None = None
         self._poll_offset: int = 0
         self._on_message: InboundMessageHandler | None = None
-        self._on_publication_approve: Callable[[str], Awaitable[str]] | None = None
-        self._on_publication_reject: Callable[[str], Awaitable[str]] | None = None
         self._conflict_backoff: float = self._CONFLICT_BACKOFF_INITIAL
 
     def _truncate(self, message: str) -> str:
@@ -212,7 +209,7 @@ class TelegramNotifier(Notifier):
             # Catch it *before* the transport arm so it propagates unchanged
             # for RCA rather than being mistranslated into a
             # ``NotifierTransportError`` and absorbed by the best-effort
-            # status ping.
+            # notification path.
             logger.exception(
                 "Failed to send Telegram notification (bad request)",
             )
@@ -398,87 +395,16 @@ class TelegramNotifier(Notifier):
                 exc_info=True,
             )
 
-    async def notify_publication_for_review(
-        self, proposal_id: str, message: str,
-    ) -> None:
-        """Send a publication-proposal notification with Approve/Reject buttons.
-
-        Uses the ``pub_approve:`` / ``pub_reject:`` callback prefixes so the
-        router can tell publication presses apart from evolution-plan presses.
-        """
-        if not message or not message.strip():
-            logger.warning(
-                "Skipping empty Telegram publication review message",
-            )
-            return
-        message = self._truncate(message)
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "Approve",
-                    callback_data=f"pub_approve:{proposal_id}",
-                ),
-                InlineKeyboardButton(
-                    "Reject",
-                    callback_data=f"pub_reject:{proposal_id}",
-                ),
-            ],
-        ])
-        try:
-            result = await self._bot.send_message(
-                chat_id=self._chat_id,
-                text=message,
-                parse_mode=None,
-                reply_markup=keyboard,
-            )
-            self._publication_messages[proposal_id] = result.message_id
-        except Exception:
-            logger.exception(
-                "Failed to send Telegram publication review notification",
-            )
-            raise
-
-    async def resolve_publication(
-        self, proposal_id: str, label: str,
-    ) -> None:
-        """Edit the Telegram publication message to show external resolution."""
-        message_id = self._publication_messages.pop(proposal_id, None)
-        if message_id is None:
-            return
-        try:
-            await self._bot.edit_message_text(
-                chat_id=self._chat_id,
-                message_id=message_id,
-                text=self._truncate(f"--- {label} ---"),
-            )
-        except Exception:
-            logger.warning(
-                "Failed to update Telegram message after resolving "
-                "publication %s",
-                proposal_id,
-                exc_info=True,
-            )
-
     async def start_approval_polling(
         self,
         on_approve: PlanDecisionHandler,
         on_reject: PlanDecisionHandler,
         on_message: InboundMessageHandler | None = None,
-        *,
-        on_publication_approve: Callable[[str], Awaitable[str]] | None = None,
-        on_publication_reject: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
-        """Start polling for Telegram callback queries and text messages.
-
-        The publication callbacks are keyword-only so existing callers
-        with the 3-positional-argument signature (on_approve, on_reject,
-        on_message) continue to work unchanged.
-        """
+        """Start polling for Telegram callback queries and text messages."""
         if self._poll_task is not None:
             await self.stop_approval_polling()
         self._on_message = on_message
-        self._on_publication_approve = on_publication_approve
-        self._on_publication_reject = on_publication_reject
         self._polling = True
         # Start from a clean failure slate — a stored failure from a prior
         # session must not be re-read as this one's.
@@ -725,9 +651,6 @@ class TelegramNotifier(Notifier):
             ``reject:{plan_id}[:{hash_prefix}]`` — evolution plans; the
             optional hash prefix is the snapshot the button was rendered
             against (absent on legacy buttons).
-          - ``pub_approve:{proposal_id}`` / ``pub_reject:{proposal_id}`` —
-            publication proposals (routed to the keyword-only callbacks
-            registered via :meth:`start_approval_polling`).
         Unknown prefixes log a warning and are ignored.
         """
         data = callback_query.data or ""
@@ -743,30 +666,14 @@ class TelegramNotifier(Notifier):
         if not entity_id.strip():
             return
 
-        handler: Callable[[str], Awaitable[str]] | None
+        handler: Callable[[str], Awaitable[str]]
         if action == "approve":
             handler = functools.partial(on_approve, rendered_hash=hash_prefix)
-            kind = "plan"
         elif action == "reject":
             handler = functools.partial(on_reject, rendered_hash=hash_prefix)
-            kind = "plan"
-        elif action == "pub_approve":
-            handler = self._on_publication_approve
-            kind = "publication"
-        elif action == "pub_reject":
-            handler = self._on_publication_reject
-            kind = "publication"
         else:
             logger.warning(
                 "Telegram callback: unknown action prefix %r", action,
-            )
-            return
-
-        if handler is None:
-            # Publication callbacks weren't wired on this notifier.
-            logger.warning(
-                "Telegram callback %s ignored — no handler registered",
-                action,
             )
             return
 
@@ -791,8 +698,8 @@ class TelegramNotifier(Notifier):
             # Routine for any superseded message: tell the human the plan
             # changed rather than reporting a failure.
             logger.warning(
-                "Telegram callback %s refused for stale %s %s message",
-                action, kind, entity_id,
+                "Telegram callback %s refused for stale plan %s message",
+                action, entity_id,
             )
             if callback_query.message is not None:
                 await self._update_message_already_resolved(
@@ -804,14 +711,14 @@ class TelegramNotifier(Notifier):
                 )
         except Exception:
             logger.exception(
-                "Telegram callback %s failed for %s %s",
-                action, kind, entity_id,
+                "Telegram callback %s failed for plan %s",
+                action, entity_id,
             )
             if callback_query.message is not None:
                 try:
                     error_text = (
                         f"{callback_query.message.text or ''}\n\n"
-                        f"--- Failed to {action} {kind} ---"
+                        f"--- Failed to {action} plan ---"
                     )
                     await self._bot.edit_message_text(
                         chat_id=self._chat_id,
@@ -827,8 +734,6 @@ class TelegramNotifier(Notifier):
     _ACTION_LABELS: ClassVar[dict[str, str]] = {
         "approve": "Approved",
         "reject": "Rejected",
-        "pub_approve": "Approved",
-        "pub_reject": "Rejected",
     }
 
     async def _update_message_after_action(
@@ -839,10 +744,9 @@ class TelegramNotifier(Notifier):
     ) -> None:
         """Edit the original Telegram message to show result and remove buttons.
 
-        ``action`` is one of the four prefixes recognised by
-        :meth:`_handle_callback` and controls which message-id dict gets
-        cleaned up (``_plan_messages`` for ``approve``/``reject``,
-        ``_publication_messages`` for the ``pub_*`` variants).
+        ``action`` is one of the two plan prefixes recognised by
+        :meth:`_handle_callback`; the plan's ``_plan_messages`` entry is
+        cleaned up afterwards.
         """
         if message is None:
             return
@@ -861,10 +765,7 @@ class TelegramNotifier(Notifier):
                 "Failed to update Telegram message after %s", action,
                 exc_info=True,
             )
-        if action in ("approve", "reject"):
-            self._plan_messages.pop(entity_id, None)
-        elif action.startswith("pub_"):
-            self._publication_messages.pop(entity_id, None)
+        self._plan_messages.pop(entity_id, None)
 
     async def _update_message_already_resolved(
         self,

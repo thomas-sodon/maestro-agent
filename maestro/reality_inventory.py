@@ -8,14 +8,14 @@ rather than from a new registry or sensor. Zero SDK cost.
 :func:`build_reality_inventory` is pure; :func:`collect_inventory_sources` is
 the one I/O seam; :func:`load_reality_inventory` composes the two. The module
 is import-light so :mod:`maestro.evolution` can import it: it never imports
-``evolution``, and reaches :mod:`maestro.task_gates` (which pulls in
-``maestro.loop``) only through a function-local import.
+``evolution``, and reaches the dequeue gate table in
+:mod:`maestro.loop.pr_remediation` (which pulls in ``maestro.loop``) only
+through a function-local import.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +34,7 @@ from maestro.flag_lifecycle import (
     flag_graduation_grounding_verdict as flag_graduation_grounding_verdict,
 )
 from maestro.lexicon import extract_sensor_tags, load_lexicon, render_sensor_tag_map
-from maestro.memory import AuditResult, RejectionRecord, SensorReading
+from maestro.memory import AuditResult, RejectionRecord
 
 if TYPE_CHECKING:
     from maestro.config import Config
@@ -42,8 +42,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ProblemSource = Literal["audit", "sensor", "rejection"]
-ClearanceReason = Literal["duplicate", "unmeasured-problem"]
+ProblemSource = Literal["audit", "rejection"]
 
 # Load-bearing caps (context-bloat invariant): a later increment injects this
 # inventory into a prompt, so every problem list is bounded here, at its owner.
@@ -53,18 +52,10 @@ ClearanceReason = Literal["duplicate", "unmeasured-problem"]
 MAX_PROBLEMS_PER_SOURCE = 20
 MAX_PROBLEM_SUMMARY_CHARS = 160
 
-# Sensor tags whose favourable move is negative (a shrinking owned backlog), so
-# only a positive reading is a problem; every other crossed tag is a problem.
-_NEGATIVE_IS_FAVOURABLE: frozenset[str] = frozenset({"OWNED-NET-DELTA"})
 
-# Clearance caps: only the first ``MAX_CLEARANCE_NAMES`` declared names are
-# tested, and the echoed ``offending`` value is bounded so the downstream
-# obsolete reason stays well under ``mark_plan_obsolete``'s 280-char ceiling.
-MAX_CLEARANCE_NAMES = 10
 #: Render cap on one kind's shipped names in :func:`render_reality_inventory` —
 #: the set itself stays uncapped for membership checks.
 MAX_RENDERED_CAPABILITIES = 200
-MAX_OFFENDING_CHARS = 120
 
 # The kind prefixes ``build_reality_inventory`` stamps on shipped capabilities.
 _CAPABILITY_PREFIXES: tuple[str, ...] = (
@@ -72,7 +63,7 @@ _CAPABILITY_PREFIXES: tuple[str, ...] = (
 )
 
 # Ordering of problem sources in the built inventory.
-_SOURCE_ORDER: tuple[ProblemSource, ...] = ("audit", "sensor", "rejection")
+_SOURCE_ORDER: tuple[ProblemSource, ...] = ("audit", "rejection")
 
 
 @dataclass(frozen=True)
@@ -91,24 +82,6 @@ class RealityInventory:
 
     shipped_capabilities: frozenset[str]
     measured_problems: tuple[Problem, ...]
-    #: Every measured problem id, uncapped — :func:`clear_mint` clears against
-    #: this so a problem ranked past :data:`MAX_PROBLEMS_PER_SOURCE` (a prompt
-    #: cap) is still measured. Empty falls back to ``measured_problems``' ids.
-    measured_problem_ids: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True)
-class MintClearance:
-    """The door verdict on a plan's declared problem and new capability names.
-
-    ``reason`` is ``None`` when cleared; otherwise ``"duplicate"`` (a declared
-    name already ships) or ``"unmeasured-problem"`` (the declared problem is not
-    measured). ``offending`` is the bounded name or problem id that refused.
-    """
-
-    cleared: bool
-    reason: ClearanceReason | None
-    offending: str | None
 
 
 @dataclass(frozen=True)
@@ -121,7 +94,6 @@ class InventorySources:
     sensor_tags: frozenset[str] = frozenset()
     flag_names: frozenset[str] = frozenset()
     latest_audit: AuditResult | None = None
-    sensor_readings: tuple[SensorReading, ...] = ()
     rejections: tuple[RejectionRecord, ...] = ()
 
 
@@ -186,33 +158,6 @@ def _audit_problems(audit: AuditResult | None) -> list[Problem]:
     ]
 
 
-def _sensor_problems(readings: tuple[SensorReading, ...]) -> list[Problem]:
-    """One ``sensor:<TAG>`` per tag crossed unfavourably at the latest timestamp.
-
-    A tag in :data:`_NEGATIVE_IS_FAVOURABLE` crossed with a non-positive value
-    moved the good way and is not a problem.
-    """
-    if not readings:
-        return []
-    latest = max(reading.timestamp for reading in readings)
-    crossed: dict[str, float] = {}
-    for reading in readings:
-        if reading.timestamp != latest or not reading.crossed:
-            continue
-        if reading.tag in _NEGATIVE_IS_FAVOURABLE and reading.value <= 0:
-            continue
-        crossed[reading.tag] = reading.value
-    return [
-        Problem(
-            id=f"sensor:{tag}",
-            source="sensor",
-            summary=_truncate(f"{tag} reads {value:g} at {latest}"),
-            weight=max(1, int(value)),
-        )
-        for tag, value in crossed.items()
-    ]
-
-
 def _rejection_problems(rejections: tuple[RejectionRecord, ...]) -> list[Problem]:
     """One ``rejection:<category>`` per non-``other`` category, weight = count."""
     counts: dict[str, int] = {}
@@ -250,21 +195,15 @@ def build_reality_inventory(sources: InventorySources) -> RealityInventory:
     )
     by_source: dict[ProblemSource, list[Problem]] = {
         "audit": _audit_problems(sources.latest_audit),
-        "sensor": _sensor_problems(sources.sensor_readings),
         "rejection": _rejection_problems(sources.rejections),
     }
     problems: list[Problem] = []
-    all_ids = frozenset(
-        problem.id for source_problems in by_source.values()
-        for problem in source_problems
-    )
     for source in _SOURCE_ORDER:
         ranked = sorted(by_source[source], key=lambda p: (-p.weight, p.id))
         problems.extend(ranked[:MAX_PROBLEMS_PER_SOURCE])
     return RealityInventory(
         shipped_capabilities=frozenset(capabilities),
         measured_problems=tuple(problems),
-        measured_problem_ids=all_ids,
     )
 
 
@@ -273,14 +212,13 @@ def collect_inventory_sources(
     memory: Memory,
     *,
     rejection_window: int,
-    sensor_window: int,
 ) -> InventorySources:
     """Gather :class:`InventorySources` from the owning registries and ledgers.
 
     The one I/O seam. Read-only: it writes no state and reaches no SDK. A
     missing ``docs/lexicon.md`` yields an empty sensor-tag set.
     """
-    from maestro.task_gates import gate_order
+    from maestro.loop.pr_remediation import gate_order
 
     subcommands, _flags_by_sub, _global_flags = read_shipped_cli_surface()
     lexicon_path = config.workspace / "docs" / "lexicon.md"
@@ -290,7 +228,7 @@ def collect_inventory_sources(
         sensor_tags = frozenset(extract_sensor_tags(render_sensor_tag_map(entries)))
     return InventorySources(
         cli_subcommands=frozenset(subcommands),
-        gate_names=frozenset(name for name, _kind in gate_order()),
+        gate_names=frozenset(gate_order()),
         audit_rules=frozenset(RULE_AUTHORITY),
         sensor_tags=sensor_tags,
         flag_names=frozenset(
@@ -298,14 +236,12 @@ def collect_inventory_sources(
             + [flag.flag for flag in CUTOVER_FLAGS]
         ),
         latest_audit=memory.get_most_recent_audit(),
-        sensor_readings=tuple(memory.get_recent_sensor_readings(sensor_window)),
         rejections=tuple(memory.get_recent_rejections(rejection_window)),
     )
 
 
 #: Default ledger windows for :func:`load_reality_inventory`.
 DEFAULT_REJECTION_WINDOW = 50
-DEFAULT_SENSOR_WINDOW = 500
 
 
 def load_reality_inventory(config: Config, memory: Memory) -> RealityInventory:
@@ -315,96 +251,8 @@ def load_reality_inventory(config: Config, memory: Memory) -> RealityInventory:
             config,
             memory,
             rejection_window=DEFAULT_REJECTION_WINDOW,
-            sensor_window=DEFAULT_SENSOR_WINDOW,
         )
     )
-
-
-def _ships(inventory: RealityInventory, name: str, corpus_text: str) -> bool:
-    """Return ``True`` when the declared capability *name* already ships.
-
-    A kind-prefixed name is an exact membership test; a bare name ships when a
-    shipped id's suffix equals it, or when the corpus already defines it at
-    module level (:func:`_defined_at_module_level`). Dotted and dunder names
-    (``Cls.method``, ``__init__``) are never module-level capabilities, so they
-    are not tested — a new class's methods must not collide with every other
-    class's same-named method.
-    """
-    if name.startswith(_CAPABILITY_PREFIXES):
-        return name in inventory.shipped_capabilities
-    if any(
-        cap.split(":", 1)[1] == name for cap in inventory.shipped_capabilities
-    ):
-        return True
-    if "." in name or (name.startswith("__") and name.endswith("__")):
-        return False
-    return _defined_at_module_level(corpus_text, name)
-
-
-def _defined_at_module_level(text: str, name: str) -> bool:
-    """Return ``True`` when *text* defines *name* at column zero.
-
-    A narrower sibling of :func:`maestro.plan_grounding._has_definition`: only
-    an unindented ``def`` / ``async def`` / ``class`` or a module-level
-    ``<name> =`` / ``<name>:`` counts, so a method or keyword argument of the
-    same name elsewhere in ``maestro/**`` never refuses a declared capability.
-    """
-    escaped = re.escape(name)
-    patterns = (
-        rf"^(?:async[ \t]+)?def[ \t]+{escaped}\b",
-        rf"^class[ \t]+{escaped}\b",
-        rf"^{escaped}[ \t]*[:=]",
-    )
-    return any(re.search(p, text, re.MULTILINE) for p in patterns)
-
-
-def declares_cli_capability(names: list[str] | None) -> bool:
-    """True iff a name :func:`clear_mint` tests declares a ``cli:`` capability.
-
-    Applies the same strip-and-cap rule as :func:`clear_mint`, so a ``cli:``
-    entry past :data:`MAX_CLEARANCE_NAMES` (never cleared) does not count. A
-    degenerate ``cli:`` whose suffix is empty or holds whitespace names no
-    subcommand, so it does not count either.
-    """
-    return any(
-        re.fullmatch(r"cli:\S+", raw.strip()) is not None
-        for raw in (names or [])[:MAX_CLEARANCE_NAMES]
-    )
-
-
-def clear_mint(
-    inventory: RealityInventory,
-    *,
-    problem_ref: str | None,
-    new_capability_names: list[str] | None,
-    corpus_text: str,
-) -> MintClearance:
-    """Clear a plan's declarations against *inventory* — pure, zero I/O.
-
-    Rules, in order: a declared name that already ships refuses ``duplicate``;
-    a non-``None`` *problem_ref* absent from the measured problems refuses
-    ``unmeasured-problem``; otherwise cleared. Neither field declared clears
-    unconditionally (the open-ended escape hatch). Only the first
-    :data:`MAX_CLEARANCE_NAMES` names are tested.
-    """
-    for raw in (new_capability_names or [])[:MAX_CLEARANCE_NAMES]:
-        name = raw.strip()
-        if name and _ships(inventory, name, corpus_text):
-            return MintClearance(
-                cleared=False,
-                reason="duplicate",
-                offending=name[:MAX_OFFENDING_CHARS],
-            )
-    measured = inventory.measured_problem_ids | {
-        problem.id for problem in inventory.measured_problems
-    }
-    if problem_ref is not None and problem_ref not in measured:
-        return MintClearance(
-            cleared=False,
-            reason="unmeasured-problem",
-            offending=problem_ref[:MAX_OFFENDING_CHARS],
-        )
-    return MintClearance(cleared=True, reason=None, offending=None)
 
 
 def _capability_kinds() -> list[str]:
@@ -433,7 +281,7 @@ def render_reality_inventory(inventory: RealityInventory, kind: str | None) -> s
             )
             lines.append(f"{name}: {count}")
         lines.append(f"list one kind's names with kind = one of: {', '.join(kinds)}")
-        lines.append("measured problems (cite one id as problem_ref):")
+        lines.append("measured problems:")
         lines.extend(
             f"{problem.id} (weight {problem.weight}): {problem.summary}"
             for problem in inventory.measured_problems
@@ -465,7 +313,7 @@ def make_inventory_reader(
     The inventory loads lazily on the first call and is memoised for the
     reader's lifetime (one session), so repeated calls pay one load. An
     ``OSError`` from the load renders as a ``refused:`` text (logged at INFO)
-    and is retried on the next call, mirroring the door's fail-open read.
+    and is retried on the next call: the tool fails open on ``OSError`` itself.
     """
     loaded: list[RealityInventory] = []
 

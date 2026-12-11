@@ -19,7 +19,7 @@ session:
 * The tool phases are derived from the ``CALL_POLICIES`` surfaces (proposal
   142), never hand-listed: a phase whose callers' *effective* surfaces attach
   MCP servers (:func:`~maestro.tool_surface.mcp_attaching_phases`, so
-  ``contemplation`` only while ``grounded_reflection_enabled`` is on) needs
+  ``evolution`` only while ``grounded_planning_enabled`` is on) needs
   ``in_process_tools``, plus ``remote_mcp`` when a surface there attaches the
   external servers (:func:`~maestro.tool_surface.external_mcp_phases`) and any
   is configured.
@@ -55,7 +55,9 @@ if TYPE_CHECKING:
 #: enforcement path that carries it. This is a *trust* declaration,
 #: deliberately separate from the :class:`Capabilities` flags (proposal 061
 #: drew exactly that boundary: "the eight flags describe capability, not
-#: trust"). ``anthropic`` forwards ``QueryOptions.hooks`` into the in-process
+#: trust"). ``setting_sources``, added later, is likewise never a phase
+#: requirement, since its absence degrades to the CLI-default sources.
+#: ``anthropic`` forwards ``QueryOptions.hooks`` into the in-process
 #: ``PreToolUse`` callback; ``cli_paced`` replicates the same
 #: ``evaluate_bash_command`` core into the spawned ``claude`` via an injected
 #: ``--settings`` hook (proposal 066). A provider absent here must never be
@@ -80,12 +82,9 @@ def required_capabilities_for_phase(phase: str, config: Config) -> frozenset[str
     """
     required: set[str] = set()
     # Grounded planning (proposal 143) grounds the evolution phase's ``tree``
-    # surface; grounded reflection (proposal 132) grounds every other phase.
-    grounded = (
-        config.grounded_planning_enabled
-        if phase == "evolution"
-        else config.grounded_reflection_enabled
-    )
+    # surface — the only runtime grounding left (proposal 169 step 2 retired
+    # grounded reflection).
+    grounded = phase == "evolution" and config.grounded_planning_enabled
     if phase in mcp_attaching_phases(grounded=grounded):
         required.add("in_process_tools")
     if phase in external_mcp_phases(grounded=grounded) and (

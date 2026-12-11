@@ -26,6 +26,8 @@ _PLAN_PROPOSAL_DOC = (
     / "plan-proposal.md"
 )
 
+_SYNC_MAIN_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sync-main.sh"
+
 
 def _section_between(text: str, start_header: str, end_header: str) -> str:
     start = text.index(start_header)
@@ -39,7 +41,9 @@ def test_merged_branch_switch_fast_forwards_local_main() -> None:
     section = _section_between(
         doc, "## Switch to main if on a merged branch", "## Resolve the proposal"
     )
-    assert "git merge --ff-only origin/main" in section, (
+    assert "scripts/sync-main.sh" in section
+    script = _SYNC_MAIN_SCRIPT.read_text(encoding="utf-8")
+    assert "git merge --ff-only origin/main" in script, (
         "The merged-branch switch must fast-forward local `main` to "
         "`origin/main` after `git switch main`, or the picker and "
         "verification read a stale local `main` the fetch never advanced. "
@@ -62,6 +66,9 @@ def test_merged_branch_switch_has_switch_failure_fallback() -> None:
     section = _section_between(
         doc, "## Switch to main if on a merged branch", "## Resolve the proposal"
     )
+    assert "scripts/sync-main.sh" in section
+    script = _SYNC_MAIN_SCRIPT.read_text(encoding="utf-8")
+    assert "stayed:switch-failed" in script
     assert "already checked out" in section, (
         "The exit-0 switch path must name the sibling-worktree failure mode "
         "(`git switch main` aborts when `main` is already checked out "
@@ -355,3 +362,10 @@ def test_burn_in_criteria_are_not_restated() -> None:
     assert_no_restated_substate_criterion(
         _PLAN_PROPOSAL_DOC.read_text(encoding="utf-8"), "plan-proposal.md"
     )
+
+
+def test_lane_mode_requires_lane_header_line() -> None:
+    """Lane plans must carry the `Lane:` line /merge-main uses to trust them."""
+    text = _PLAN_PROPOSAL_DOC.read_text(encoding="utf-8")
+    assert "The plan may carry one `Lane:" not in text
+    assert "The plan carries exactly one `Lane:" in text

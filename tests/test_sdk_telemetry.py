@@ -37,6 +37,7 @@ from maestro.sdk import (
     configure_sdk_transcripts,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 from tests.test_sdk import (
     _result_msg,
 )
@@ -70,10 +71,10 @@ class TestSdkTelemetry:
 
         with patch("maestro.sdk._query", side_effect=gen):
             result = await query(
-                prompt="test", options=QueryOptions(caller="contemplate"),
+                prompt="test", options=QueryOptions(caller=SEAM_CALLER),
             )
 
-        assert result.usage.caller == "contemplate"
+        assert result.usage.caller == SEAM_CALLER
 
     @pytest.mark.asyncio
     async def test_caller_default_none(self) -> None:
@@ -84,7 +85,7 @@ class TestSdkTelemetry:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test", options=QueryOptions())
+            result = await sdk_module._query_impl(prompt="test", options=QueryOptions())
 
         assert result.usage.caller is None
 
@@ -98,7 +99,7 @@ class TestSdkTelemetry:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(caller="reflect"))
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # The SDK options object should not carry a 'caller' attr.
         opts = captured.get("options")
@@ -131,7 +132,7 @@ class TestSdkTelemetry:
             yield result_msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query("test")
+            result = await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.usage.input_tokens == 200
         assert result.usage.output_tokens == 300
@@ -147,7 +148,7 @@ class TestSdkTelemetry:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query("test")
+            result = await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.usage.input_tokens == 0
         assert result.usage.output_tokens == 0
@@ -191,7 +192,7 @@ class TestSdkTelemetry:
             )
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query("test")
+            result = await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.usage.input_tokens == 100
         assert result.usage.cache_read_tokens == 100
@@ -253,7 +254,7 @@ class TestSdkTelemetry:
             )
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query("test")
+            result = await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         # Last snapshot wins (plain assignment), not per-key accumulation.
         # The four per-key captures are guarded and are what a ``+=`` regression
@@ -292,12 +293,12 @@ class TestSdkTelemetry:
 
         with caplog.at_level(logging.INFO, logger="maestro"), \
              patch("maestro.sdk._query", side_effect=gen):
-            await query("test", options=QueryOptions(caller="contemplate"))
+            await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         sdk_lines = [r for r in caplog.records if r.message.startswith("SDK call:")]
         assert len(sdk_lines) == 1
         text = sdk_lines[0].getMessage()
-        assert "caller=contemplate" in text
+        assert f"caller={SEAM_CALLER}" in text
         assert "tokens_in=30" in text
         assert "tokens_out=20" in text
         assert "cache_read=70" in text
@@ -316,11 +317,11 @@ class TestSdkTelemetry:
 
         with caplog.at_level(logging.INFO, logger="maestro"), \
              patch("maestro.sdk._query", side_effect=gen):
-            await query("test", options=QueryOptions(caller="distill_findings"))
+            await query("test", options=QueryOptions(caller="rejection_classifier"))
 
         sdk_lines = [r for r in caplog.records if r.message.startswith("SDK call:")]
         assert len(sdk_lines) == 1
-        assert "caller=distill_findings" in sdk_lines[0].getMessage()
+        assert "caller=rejection_classifier" in sdk_lines[0].getMessage()
 
     @pytest.mark.asyncio
     async def test_rate_limit_structured_log(
@@ -342,7 +343,7 @@ class TestSdkTelemetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("time.time", return_value=9999999980.0), \
              pytest.raises(SDKError):
-            await query("test", options=QueryOptions(caller="reflect"))
+            await query("test", options=QueryOptions(caller=SEAM_CALLER))
 
         rl_lines = [
             r for r in caplog.records
@@ -350,7 +351,7 @@ class TestSdkTelemetry:
         ]
         assert len(rl_lines) >= 1
         text = rl_lines[0].getMessage()
-        assert "caller=reflect" in text
+        assert f"caller={SEAM_CALLER}" in text
         assert "attempt=1" in text
         assert "resets_in_s=" in text
 
@@ -496,8 +497,8 @@ class TestConcurrencySemaphore:
 
         with patch("maestro.sdk._query", side_effect=slow_query):
             await asyncio.gather(
-                query(prompt="a"),
-                query(prompt="b"),
+                query(prompt="a", options=QueryOptions(caller=SEAM_CALLER)),
+                query(prompt="b", options=QueryOptions(caller=SEAM_CALLER)),
             )
 
         # With semaphore=1 the second query cannot start until the first
@@ -515,7 +516,7 @@ class TestConcurrencySemaphore:
 
         with patch("maestro.sdk._query", side_effect=failing_query), \
              pytest.raises(SDKError):
-            await query(prompt="fail")
+            await query(prompt="fail", options=QueryOptions(caller=SEAM_CALLER))
 
         # Semaphore must be available for the next call.
         import maestro.sdk as _sdk
@@ -543,8 +544,8 @@ class TestConcurrencySemaphore:
 
         with patch("maestro.sdk._query", side_effect=fast_query):
             await asyncio.gather(
-                query(prompt="a"),
-                query(prompt="b"),
+                query(prompt="a", options=QueryOptions(caller=SEAM_CALLER)),
+                query(prompt="b", options=QueryOptions(caller=SEAM_CALLER)),
             )
 
         # Without a semaphore both should start before either finishes.
@@ -579,7 +580,7 @@ class TestConcurrencySemaphoreLocalCapture:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=rebind_mid_flight):
-            await query(prompt="rebind")
+            await query(prompt="rebind", options=QueryOptions(caller=SEAM_CALLER))
 
         sem_b = _sdk._concurrency_semaphore
         assert sem_b is not None
@@ -611,7 +612,7 @@ class TestConcurrencySemaphoreLocalCapture:
 
         mock_client.receive_messages = receive_rebind_mid_flight
 
-        await query_on_session(mock_client, "rebind", caller="t")
+        await query_on_session(tag_session(mock_client), "rebind", caller=SEAM_CALLER)
 
         sem_b = _sdk._concurrency_semaphore
         assert sem_b is not None
@@ -635,7 +636,7 @@ class TestNativeEffort:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(effort=effort))
+            await sdk_module._query_impl(prompt="test", options=QueryOptions(effort=effort, caller=SEAM_CALLER))
 
         opts = captured_kwargs["options"]
         assert opts.effort == effort
@@ -651,7 +652,7 @@ class TestNativeEffort:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(effort="high"))
+            await query(prompt="test", options=QueryOptions(effort="high", caller=SEAM_CALLER))
 
         opts = captured_kwargs["options"]
         assert opts.thinking == {"type": "adaptive"}
@@ -667,7 +668,7 @@ class TestNativeEffort:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await sdk_module._query_impl(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         opts = captured_kwargs["options"]
         assert opts.thinking is None
@@ -687,7 +688,7 @@ class TestNativeEffort:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello", options=QueryOptions(effort="medium"))
+            await create_session("hello", options=QueryOptions(effort="medium", caller=SEAM_CALLER))
 
         assert len(captured_opts) == 1
         assert captured_opts[0].thinking == {"type": "adaptive"}
@@ -707,7 +708,7 @@ class TestFallbackModel:
 
         configure_sdk_fallback_model("claude-sonnet-4-6")
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(effort="high"))
+            await query(prompt="test", options=QueryOptions(effort="high", caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].fallback_model == "claude-sonnet-4-6"
 
@@ -723,7 +724,7 @@ class TestFallbackModel:
         with patch("maestro.sdk._query", side_effect=gen):
             await query(
                 prompt="test",
-                options=QueryOptions(fallback_model="claude-haiku-4-5"),
+                options=QueryOptions(fallback_model="claude-haiku-4-5", caller=SEAM_CALLER),
             )
 
         assert captured_kwargs["options"].fallback_model == "claude-haiku-4-5"
@@ -737,7 +738,7 @@ class TestFallbackModel:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].fallback_model is None
 
@@ -751,7 +752,7 @@ class TestFallbackModel:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].fallback_model is None
 
@@ -769,7 +770,7 @@ class TestTaskBudget:
 
         configure_sdk_task_budget(50000)
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].task_budget == {"total": 50000}
 
@@ -785,7 +786,7 @@ class TestTaskBudget:
         with patch("maestro.sdk._query", side_effect=gen):
             await query(
                 prompt="test",
-                options=QueryOptions(task_budget_tokens=30000),
+                options=QueryOptions(task_budget_tokens=30000, caller=SEAM_CALLER),
             )
 
         assert captured_kwargs["options"].task_budget == {"total": 30000}
@@ -801,7 +802,7 @@ class TestTaskBudget:
 
         configure_sdk_task_budget(0)
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].task_budget is None
 
@@ -815,7 +816,7 @@ class TestTaskBudget:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(task_budget_tokens=None))
+            await query(prompt="test", options=QueryOptions(task_budget_tokens=None, caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].task_budget is None
 
@@ -836,7 +837,7 @@ class TestTaskBudget:
 
         configure_sdk_task_budget(0)
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(task_budget_tokens=-1))
+            await query(prompt="test", options=QueryOptions(task_budget_tokens=-1, caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].task_budget is None
 
@@ -1253,7 +1254,7 @@ class TestConsumeMessages:
 
         with pytest.raises(RuntimeError, match="session log is wedged"):
             await _consume_messages(
-                gen(), "introspect", sl,
+                gen(), "planner", sl,
                 stream_idle_timeout_seconds=0.2,
             )
 
@@ -1278,7 +1279,7 @@ class TestConsumeMessages:
             # terminal stall are both written by the code under test.
             with pytest.raises(SDKError):
                 await _consume_messages(
-                    gen(), "introspect", sl,
+                    gen(), "planner", sl,
                     stream_idle_timeout_seconds=0.2,
                 )
         finally:
@@ -1287,7 +1288,7 @@ class TestConsumeMessages:
         assert "Heartbeat: idle 0.1s" in log_content
         assert "last_message=assistant_text" in log_content
         assert "STREAM STALL" in log_content
-        assert "caller=introspect" in log_content
+        assert "caller=planner" in log_content
 
     @pytest.mark.asyncio
     async def test_timeout_error_propagates_when_idle_timeout_disabled(
@@ -1345,7 +1346,7 @@ class TestConsumeMessages:
                 yield _result_msg("never")
 
             cr = await _consume_messages(
-                gen(), "introspect", sl,
+                gen(), "planner", sl,
                 complete_on=lambda _m, buf: len(buf) >= 100,
             )
             assert cr.early_exit is True
@@ -1369,7 +1370,7 @@ class TestConsumeMessages:
         # 0.1s budget, so the consumer's own idle guard fires.
         with patch("maestro.sdk._query", side_effect=gen), \
              pytest.raises(SDKError) as ei:
-            await query(prompt="x", stream_idle_timeout_seconds=0.1)
+            await query(prompt="x", stream_idle_timeout_seconds=0.1, options=QueryOptions(caller=SEAM_CALLER))
         assert ei.value.category is ErrorCategory.STREAM_STALL
 
     @pytest.mark.asyncio
@@ -1573,7 +1574,7 @@ class TestConsumeMessages:
 
         with pytest.raises(SDKError) as ei:
             await query_on_session(
-                mock_client, "follow up", caller="execute_step",
+                tag_session(mock_client), "follow up", caller=SEAM_CALLER,
             )
         assert ei.value.category is ErrorCategory.STREAM_STALL
 
@@ -1596,10 +1597,10 @@ class TestConsumeMessages:
 
         with pytest.raises(SDKError) as ei:
             await _consume_messages(
-                gen(), "update_self_model", None, break_on_result=True,
+                gen(), "replan", None, break_on_result=True,
             )
         assert ei.value.category is ErrorCategory.STREAM_STALL
-        assert ei.value.caller == "update_self_model"
+        assert ei.value.caller == "replan"
         assert "without ResultMessage" in str(ei.value)
         assert ei.value.session_reusable is False
 
@@ -1728,7 +1729,7 @@ class TestConsumeMessages:
         # Predicate fires immediately on the first AssistantMessage, breaking
         # the loop before the ResultMessage arrives.
         cr = await _consume_messages(
-            gen(), "introspect", None,
+            gen(), "planner", None,
             complete_on=lambda _msg, _buf: True,
         )
         assert cr.early_exit is True
@@ -1809,7 +1810,7 @@ class TestConsumeMessages:
         caplog.set_level(logging.WARNING, logger="maestro")
         with pytest.raises(SDKError) as ei:
             await _consume_messages(
-                gen(), "introspect", None,
+                gen(), "planner", None,
                 stream_idle_timeout_seconds=0.2,
             )
         assert ei.value.category is ErrorCategory.STREAM_STALL
@@ -1823,7 +1824,7 @@ class TestConsumeMessages:
         msg = heartbeat_logs[-1].getMessage()
         assert "last_message=none" in msg
         assert "pending_tools=0" in msg
-        assert "caller=introspect" in msg
+        assert "caller=planner" in msg
 
     @pytest.mark.asyncio
     async def test_rate_limit_ghost_completion_raises_rate_limit(self) -> None:
@@ -1843,9 +1844,9 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.RATE_LIMIT
-        assert ei.value.caller == "update_self_model"
+        assert ei.value.caller == "replan"
         assert "rate-limit ghost completion" in str(ei.value)
 
     @pytest.mark.asyncio
@@ -1866,7 +1867,7 @@ class TestConsumeMessages:
                 total_cost_usd=0.01,
             )
 
-        cr = await _consume_messages(gen(), "update_self_model", None)
+        cr = await _consume_messages(gen(), "replan", None)
         assert cr.last is not None
         assert cr.last.result.startswith("As an aside")
 
@@ -1897,9 +1898,9 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.RATE_LIMIT
-        assert ei.value.caller == "update_self_model"
+        assert ei.value.caller == "replan"
         assert "terminal error result" in str(ei.value)
 
     @pytest.mark.asyncio
@@ -1925,9 +1926,9 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.RATE_LIMIT
-        assert ei.value.caller == "update_self_model"
+        assert ei.value.caller == "replan"
         assert "terminal error result" in str(ei.value)
 
     @pytest.mark.asyncio
@@ -1950,7 +1951,7 @@ class TestConsumeMessages:
                 total_cost_usd=0.01,
             )
 
-        cr = await _consume_messages(gen(), "update_self_model", None)
+        cr = await _consume_messages(gen(), "replan", None)
         assert cr.last is not None
         assert cr.last.result.startswith("As an aside")
 
@@ -1977,7 +1978,7 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         # UNKNOWN is deliberately absent from ``_TRANSIENT_SDK_CATEGORIES``
         # (maestro.agent), so the loop dies hard rather than resuming in place.
         assert ei.value.category is ErrorCategory.UNKNOWN
@@ -2004,7 +2005,7 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.UNKNOWN
         assert "terminal error result" in str(ei.value)
 
@@ -2126,7 +2127,7 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.RATE_LIMIT
         assert "terminal error result" in str(ei.value)
 
@@ -2152,7 +2153,7 @@ class TestConsumeMessages:
             )
 
         with pytest.raises(SDKError) as ei:
-            await _consume_messages(gen(), "update_self_model", None)
+            await _consume_messages(gen(), "replan", None)
         assert ei.value.category is ErrorCategory.RATE_LIMIT
         assert "terminal error result" in str(ei.value)
 
@@ -2181,7 +2182,7 @@ class TestConsumeMessages:
                 total_cost_usd=0.0,
             )
 
-        cr = await _consume_messages(gen(), "update_self_model", None)
+        cr = await _consume_messages(gen(), "replan", None)
         assert cr.rejected_resets_at == 1743890400
         assert cr.last is not None
 
@@ -2204,7 +2205,7 @@ class TestConsumeMessages:
                 )
 
             with pytest.raises(SDKError):
-                await _consume_messages(gen(), "update_self_model", sl)
+                await _consume_messages(gen(), "replan", sl)
         finally:
             sl.close()
         log_content = mem_fs[next(iter(mem_fs))]
@@ -2214,7 +2215,7 @@ class TestConsumeMessages:
         assert "RATE_LIMIT: empty completion" in log_content
         assert "STREAM_STALL" not in log_content
         assert "reason=rate-limit ghost completion" in log_content
-        assert "caller=update_self_model" in log_content
+        assert "caller=replan" in log_content
 
     @pytest.mark.asyncio
     async def test_query_on_session_propagates_ghost_completion_rate_limit(
@@ -2241,7 +2242,7 @@ class TestConsumeMessages:
 
         with pytest.raises(SDKError) as ei:
             await query_on_session(
-                mock_client, "follow up", caller="update_self_model",
+                tag_session(mock_client), "follow up", caller="replan",
             )
         assert ei.value.category is ErrorCategory.RATE_LIMIT
 

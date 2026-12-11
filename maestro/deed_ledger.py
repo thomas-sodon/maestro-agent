@@ -10,10 +10,8 @@ abstraction rather than a watched fact.
 This module is the missing column. :func:`record_deed` appends one durable row
 per fired terminal act to ``deed_ledger.jsonl`` (UTF-8, append-only, atomic under
 :func:`~maestro.fileutil.file_lock`); :func:`count_deeds` and
-:func:`recent_deeds` read it back. The contemplation-facing
-:func:`format_terminal_deeds_summary` surfaces a ``TERMINAL-DEEDS: N fired vs M
-laps`` tag so the count of terminal acts is measured against the count of laps it
-should be replacing.
+:func:`recent_deeds` read it back, so the count of terminal acts can be
+measured against the count of laps it should be replacing.
 
 Reads mirror :meth:`maestro.memory.Memory.get_recent_tasks`: the ledger is walked
 newest-first via :func:`~maestro.fileutil.iter_jsonl_reverse` and corrupted
@@ -82,8 +80,7 @@ class DeedLedgerBackend(Protocol):
     """The deed-ledger persistence surface (proposal 106).
 
     Three writers in the agent loop (the delivered handoff, the ``gh pr close``
-    disposal, the owned prune) and two readers (the ``TERMINAL-DEEDS``
-    contemplation tag and the ``deed-ledger`` CLI) go through this seam, so the
+    disposal, the owned prune) and one reader (the ``deed-ledger`` CLI) go through this seam, so the
     ledger can live in ``deed_ledger.jsonl`` or in ``state.db`` behind ``[paths]
     sqlite_state_enabled`` with no call-site branching. Mirrors the
     :class:`~maestro.cost_tracking.CostSampleBackend` idiom;
@@ -263,22 +260,6 @@ def recent_deeds(data_dir: Path, n: int = 20) -> list[Deed]:
         if len(deeds) >= n:
             break
     return deeds
-
-
-def format_terminal_deeds_summary(deed_count: int, lap_count: int) -> str:
-    """Return the ``TERMINAL-DEEDS`` contemplation tag, or ``""`` when empty.
-
-    Surfaces ``TERMINAL-DEEDS: {deed_count} fired vs {lap_count} laps`` so the
-    count of terminal acts fired is watched against the count of remediation
-    laps they should be replacing. Both counts must cover the same window — the
-    trailing ``_UNLANDED_REMEDIATION_CYCLES`` task records the lap measure reads
-    — or a stale all-time deed total masks laps piling up. Self-suppresses
-    (returns ``""``) only when both counts are zero — an empty window has
-    nothing to report.
-    """
-    if deed_count == 0 and lap_count == 0:
-        return ""
-    return f"TERMINAL-DEEDS: {deed_count} fired vs {lap_count} laps"
 
 
 def load_all_deeds(data_dir: Path) -> list[Deed]:

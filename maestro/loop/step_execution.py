@@ -192,9 +192,6 @@ async def execute_step_groups(
     task_id: str,
     source: TaskSource,
     linked_question: str | None,
-    acceptance_criteria: list[str] | None,
-    workspace_moment_id: str | None,
-    workspace_item_ids: list[str] | None,
     allowed_push_remotes: frozenset[str] | None = None,
 ) -> tuple[list[PlanStep], list[str], list[str], list[str], int]:
     """Drive the plan to completion — ``run``'s ``# 3.`` block (extracted).
@@ -270,13 +267,6 @@ async def execute_step_groups(
                 replans=replans,
                 timestamp=datetime.now(UTC).isoformat(),
                 linked_question=linked_question,
-                acceptance_criteria=list(acceptance_criteria or []),
-                workspace_moment_id=workspace_moment_id,
-                workspace_item_ids=(
-                    list(workspace_item_ids)
-                    if workspace_item_ids is not None
-                    else None
-                ),
             )
         )
 

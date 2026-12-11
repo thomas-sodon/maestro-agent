@@ -18,9 +18,7 @@ from pathlib import Path
 from maestro.escalation_bridge import (
     JsonEscalationLedger,
     UnlandedCureHandoff,
-    clear_standdown,
     deliver_handoff,
-    detect_unlanded_cure_handoff,
     has_standdown,
     prune_resolved_standdowns,
 )
@@ -135,49 +133,3 @@ def test_below_budget_no_handoff_and_admits(mem_fs: dict[str, str]) -> None:
     assert has_standdown(_BE, pr) is False
 
 
-def test_reknock_after_clear_when_still_open(mem_fs: dict[str, str]) -> None:
-    """The re-knock guard: a cleared standdown on a still-open, over-budget PR
-    can earn a fresh knock (host open + no standdown)."""
-    pr = 2579
-    _seed_history(
-        mem_fs, [_remediation(pr, head_sha="h0") for _ in range(_BUDGET)],
-    )
-    # First knock + standdown.
-    first = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=_BUDGET, is_pr_merged=_never_merged,
-    )
-    assert first is not None
-    assert first.pr_number == pr
-    assert deliver_handoff(_DIR, first, backend=_BE, now="2026-06-12T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED) is True
-    # The standdown suppresses re-detection across heads.
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=_BUDGET, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-    # Clear it (e.g. a transient close), but the PR is still open + over budget.
-    assert clear_standdown(_BE, pr) is True
-    # Re-knock is now possible: no standdown, host reports open.
-    again = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=_BUDGET, is_pr_merged=_never_merged,
-    )
-    assert again is not None
-    assert again.pr_number == pr
-
-
-def test_merged_pr_never_knocks(mem_fs: dict[str, str]) -> None:
-    """A PR the host reports merged is never handed off, even over budget."""
-    pr = 2579
-    _seed_history(
-        mem_fs,
-        [_remediation(pr, head_sha=f"h{i}") for i in range(_BUDGET + 2)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=_BUDGET, is_pr_merged=_always_merged,
-        )
-        is None
-    )
-    assert _messages(mem_fs) == []
-    assert has_standdown(_BE, pr) is False

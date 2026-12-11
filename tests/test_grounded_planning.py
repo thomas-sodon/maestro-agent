@@ -1,6 +1,6 @@
 """Proposal 143 step 4: the planner callers read the tree they propose to change.
 
-With ``tree_reads=True`` and the single-use arm on, ``propose_plan``'s session
+With ``tree_reads=True``, ``propose_plan``'s session
 carries exactly the bounded read-only ``tree`` server (``tools == []``), the
 prompt gains the read-before-claiming fragment, the call streams to the result
 message with no text early-exit, and the plan stamps ``grounded_reads`` with the paths
@@ -52,8 +52,7 @@ _PLAN_JSON = json.dumps({
 
 
 def _engine(
-    *, single_use: bool = True, tracked: frozenset[str] = frozenset(),
-    grounded: bool | None = None,
+    *, tracked: frozenset[str] = frozenset(), grounded: bool = True,
 ) -> EvolutionEngine:
     c = Consciousness(FAKE_DIR)
     j = Journal(FAKE_DIR)
@@ -63,8 +62,7 @@ def _engine(
         m, c, j, NullNotifier(), issues=IssueTracker(github_repo=None),
         github_repo="owner/repo",
         config=Config(
-            sdk_single_use_evolution_calls_enabled=single_use,
-            grounded_planning_enabled=single_use if grounded is None else grounded,
+            grounded_planning_enabled=grounded,
             workspace=REPO,
         ),
     )
@@ -209,28 +207,6 @@ async def test_empty_tracked_set_degrades_to_tool_free(
     assert _GROUNDED_PLANNING_PROMPT not in prompt
     assert opts.mcp_servers is None
     assert complete_on is json_complete
-
-
-@pytest.mark.asyncio
-async def test_tree_reads_ignored_without_single_use_arm(
-    mem_fs: dict[str, str],
-) -> None:
-    """The shared slot-B / stateless arm cannot carry per-call MCP options."""
-    c = Consciousness(FAKE_DIR)
-    j = Journal(FAKE_DIR)
-    m = Memory(FAKE_DIR)
-    c.load_self_model()
-    engine = EvolutionEngine(
-        m, c, j, NullNotifier(), issues=IssueTracker(github_repo=None),
-        github_repo="owner/repo", config=Config(),
-    )
-    engine._vcs = MagicMock()
-    with _Seam([]) as seam:
-        plan = await engine.propose_plan(gap=GAP, tree_reads=True)
-    assert plan.grounded_reads is None
-    seam.create.assert_not_called()
-    assert _GROUNDED_PLANNING_PROMPT not in seam.query.call_args.kwargs["prompt"]
-    engine._vcs.tracked_paths.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -407,39 +383,6 @@ async def test_chain_empty_tracked_set_degrades_to_tool_free(
     assert _GROUNDED_PLANNING_CHAIN_PROMPT not in prompt
     assert opts.mcp_servers is None
     assert complete_on is json_complete
-
-
-@pytest.mark.asyncio
-async def test_chain_tree_reads_ignored_without_single_use_arm(
-    mem_fs: dict[str, str],
-) -> None:
-    """Neither the session arm nor the bare-``query()`` arm carries tree reads."""
-    c = Consciousness(FAKE_DIR)
-    j = Journal(FAKE_DIR)
-    m = Memory(FAKE_DIR)
-    c.load_self_model()
-    engine = EvolutionEngine(
-        m, c, j, NullNotifier(), issues=IssueTracker(github_repo=None),
-        github_repo="owner/repo", config=Config(),
-    )
-    engine._vcs = MagicMock()
-    slot_turn = AsyncMock(return_value=MockQueryResult(response=_LONE_CHAIN_JSON))
-    with (
-        _Seam([]) as seam,
-        patch("maestro.evolution.query_on_session", slot_turn),
-    ):
-        bare = await engine.propose_plan_chain("reflection", tree_reads=True)
-        slot = await engine.propose_plan_chain(
-            "reflection", session=MagicMock(name="slot"), tree_reads=True,
-        )
-    seam.create.assert_not_called()
-    assert _GROUNDED_PLANNING_CHAIN_PROMPT not in seam.query.call_args.kwargs["prompt"]
-    assert _GROUNDED_PLANNING_CHAIN_PROMPT not in slot_turn.call_args.args[1]
-    assert isinstance(bare, EvolutionPlan)
-    assert isinstance(slot, EvolutionPlan)
-    assert bare.grounded_reads is None
-    assert slot.grounded_reads is None
-    engine._vcs.tracked_paths.assert_not_called()
 
 
 @pytest.mark.parametrize(

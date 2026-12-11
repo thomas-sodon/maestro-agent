@@ -1,6 +1,6 @@
 """Proof that the account dashboard's cold state renders accessible skeletons.
 
-The seventeen data panels used to paint the bare string ``Loading...`` on first
+The sixteen data panels used to paint the bare string ``Loading...`` on first
 paint — no accessibility semantics and a layout jump when content snapped in.
 Each ``Loading...`` node is now a ``<div class="skeleton" aria-busy="true">``
 block of shimmer bars that reserves layout height. This test proves three
@@ -59,8 +59,8 @@ def test_cold_state_shows_accessible_skeletons(
     page.wait_for_timeout(300)
 
     skeletons = page.locator('[aria-busy="true"]')
-    assert skeletons.count() == 17, (
-        "every one of the seventeen cold panels must render an aria-busy "
+    assert skeletons.count() == 16, (
+        "every one of the sixteen cold panels must render an aria-busy "
         f"skeleton block, got {skeletons.count()}"
     )
     assert skeletons.first.is_visible(), "the cold skeleton must be visible"

@@ -141,6 +141,44 @@ def test_revenue_charter_prose_spares_shell_quoting_words() -> None:
     assert retired_concept_hits(source, _REVENUE, "agent.py") == []
 
 
+_SEAM = next(c for c in RETIRED_CONCEPTS if c.name == "sdk_seam_canaries")
+_SEEDED_SEAM = '''
+def wire(config):
+    configure_enforced_tool_surface(config)
+    if config.sdk_call_policy_resolution_enabled:
+        return "see [sdk] single_use_evolution_calls_enabled"
+'''
+
+
+def test_seeded_sdk_seam_canary_references_are_flagged() -> None:
+    """Negative control (161 step 4): a toggle, a field and the TOML key trip."""
+    hits = [hit for _, hit in retired_concept_hits(_SEEDED_SEAM, _SEAM, "cli.py")]
+    assert hits == [
+        "configure_enforced_tool_surface",
+        "sdk_call_policy_resolution_enabled",
+        "prose 'single_use_evolution_calls_enabled'",
+    ]
+
+
+_LINEAGE = next(c for c in RETIRED_CONCEPTS if c.name == "lineage_closure")
+_SEEDED_LINEAGE = '''
+def gate(verdict):
+    if verdict.closing_key:
+        return LINEAGE_CLOSED_ABSTENTION, "lineage_closed", "[invalid:V3:closed] k"
+'''
+
+
+def test_seeded_lineage_closure_references_are_flagged() -> None:
+    """Negative control (164 G-C): the closure names, literal and marker trip."""
+    hits = sorted(
+        hit for _, hit in retired_concept_hits(_SEEDED_LINEAGE, _LINEAGE, "evolution.py")
+    )
+    assert hits == sorted([
+        "closing_key", "LINEAGE_CLOSED_ABSTENTION", "'lineage_closed'",
+        "prose '[invalid:v3:closed]'",
+    ])
+
+
 def test_clean_source_yields_no_hits() -> None:
     """Positive control: the same source with the references removed is clean."""
     assert retired_concept_hits(_CLEAN, _STAGE, "agent.py") == []
@@ -242,3 +280,24 @@ def test_registry_entries_are_well_formed() -> None:
         assert concept.identifiers.isdisjoint(concept.literals)
         assert concept.identifiers.isdisjoint(concept.keyword_args)
         assert concept.literals.isdisjoint(concept.keyword_args)
+
+
+_GAP_BUY = next(c for c in RETIRED_CONCEPTS if c.name == "gap_decision_buy")
+_SEEDED_GAP_BUY = '''
+def ask():
+    word = "buy"
+    return _BUY_PARKED_OUTCOME, word, "reply 'buy' to keep it"
+'''
+
+
+def test_seeded_gap_decision_buy_references_are_flagged() -> None:
+    """Negative control: the old word, its outcome name and its prose trip."""
+    hits = sorted(
+        hit for _, hit in retired_concept_hits(_SEEDED_GAP_BUY, _GAP_BUY, "loop/self_health.py")
+    )
+    assert hits == sorted(["'buy'", "_BUY_PARKED_OUTCOME", "prose \"reply 'buy'\""])
+
+
+def test_gap_decision_buy_exempt_only_in_evolution_fuel() -> None:
+    """The legacy ``"buy"`` alias survives only in the reply/row reader's module."""
+    assert [module for module, _, _ in _GAP_BUY.exempt_literal_sites] == ["evolution_fuel.py"]

@@ -73,6 +73,7 @@ class AnthropicProvider:
         structured_output=True,
         usage_metering=True,
         streaming=True,
+        setting_sources=True,
     )
 
     #: The adapter that materialises a neutral ``ToolRegistry`` into the SDK

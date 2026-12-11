@@ -1,7 +1,5 @@
 # Serena symbol-retrieval canary delta (proposal 084, Phase 3)
 
-> **Figures redacted.** Dollar figures tied to the operator's billing were removed and are shown as `$—` / `€—`.
-
 How to measure whether the Serena symbol-retrieval MCP server actually lowers
 burn rate on implementation-heavy work, by comparing the **with-Serena** window
 against the Phase 1 [burn-rate baseline](burn-rate-baseline.md). This is the
@@ -134,7 +132,7 @@ _To be completed by the operator after capturing the live delta._
 
 | Window | Aggregate $/task | Cache hit rate | Notes |
 |--------|-----------------:|---------------:|-------|
-| Baseline (pre-flag majority, captured 2026-06-23) | $— | 99.9% | from [burn-rate-baseline.md](burn-rate-baseline.md) |
+| Baseline (pre-flag majority, captured 2026-06-23) | $21.25 | 99.9% | from [burn-rate-baseline.md](burn-rate-baseline.md) |
 | With Serena (`--since <serena-on-date>`) | _TBD_ | _TBD_ | |
 
 Decision: _TBD (promote / hold / revert)._

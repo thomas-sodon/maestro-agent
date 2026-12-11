@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from maestro.evolution_fuel import MAX_DECISION_NOTE_CHARS
 from maestro.memory import EvolutionPlan, compute_plan_content_hash
 from maestro.prompts.defaults import PUBLIC_FRAMING
 
@@ -83,14 +84,11 @@ def _default_api_data() -> dict[str, Any]:
             "sdk_usage": None,
         },
         "messages": [],
+        "gap_decisions": [],
         "public_identity": {
             "framing": PUBLIC_FRAMING,
             "awakened_at": "2025-06-01T00:00:00Z",
             "evolution_count": 0,
-            "identity_statements": [],
-            "values": [],
-            "capabilities_known": [],
-            "limitations_known": [],
             "current_phase": None,
         },
         "cost_rates": {
@@ -120,8 +118,6 @@ def _default_api_data() -> dict[str, Any]:
             "by_caller": [],
             "by_group": [],
         },
-        "publications": [],
-        "artifact_reviews": [],
     }
 
 
@@ -326,76 +322,22 @@ def _create_mock_app(
     async def versions(n: int = 20) -> list[dict[str, Any]]:
         return data.get("versions", [])[-n:]
 
-    @app.get("/api/publications")
-    async def publications(
-        status: str | None = None, n: int | None = None,
-    ) -> list[dict[str, Any]]:
-        rows = data.get("publications", [])
-        if status:
-            rows = [p for p in rows if p.get("status") == status]
-        if n is not None:
-            rows = sorted(
-                rows, key=lambda p: p.get("created_at", ""), reverse=True,
-            )[:n]
-        return rows
-
-    @app.get("/api/publications/{proposal_id}")
-    async def publication_detail(proposal_id: str) -> Any:
-        for p in data.get("publications", []):
-            if p["proposal_id"] == proposal_id:
-                return p
-        return JSONResponse({"error": "Not found"}, status_code=404)
-
-    @app.post("/api/publications/{proposal_id}/approve")
-    async def approve_publication(proposal_id: str) -> Any:
-        for p in data.get("publications", []):
-            if p["proposal_id"] == proposal_id:
-                if p["status"] != "pending_approval":
-                    return JSONResponse(
-                        {"error": "Proposal is not pending approval"},
-                        status_code=400,
-                    )
-                p["status"] = "approved"
-                post_log.append({
-                    "action": "pub_approve",
-                    "proposal_id": proposal_id,
-                })
-                return {"status": "approved", "proposal_id": proposal_id}
-        return JSONResponse({"error": "Not found"}, status_code=404)
-
-    @app.post("/api/publications/{proposal_id}/reject")
-    async def reject_publication(
-        proposal_id: str, request: Request,
-    ) -> Any:
-        for p in data.get("publications", []):
-            if p["proposal_id"] == proposal_id:
-                if p["status"] != "pending_approval":
-                    return JSONResponse(
-                        {"error": "Proposal is not pending approval"},
-                        status_code=400,
-                    )
-                body = await request.json()
-                reason = str(body.get("reason", ""))[:2000]
-                p["status"] = "rejected"
-                p["rejection_reason"] = reason
-                post_log.append({
-                    "action": "pub_reject",
-                    "proposal_id": proposal_id,
-                    "reason": reason,
-                })
-                return {"status": "rejected", "proposal_id": proposal_id}
-        return JSONResponse({"error": "Not found"}, status_code=404)
-
-    @app.get("/api/artifact-reviews")
-    async def artifact_reviews(n: int = 30) -> Any:
-        # Mirror the real route's ``le=max_page_size`` bound (#4593).
-        if n > data["status"]["limits"]["max_page_size"]:
-            return JSONResponse({"detail": "n too large"}, status_code=422)
-        return data.get("artifact_reviews", [])[-n:]
-
     @app.get("/api/messages")
     async def messages(n: int = 50) -> list[dict[str, Any]]:
         return data["messages"][-n:]
+
+    @app.get("/api/gap-decisions")
+    async def gap_decisions(n: int = 25) -> dict[str, Any]:
+        rows = data["gap_decisions"]
+        return {
+            "decisions": rows[:n],
+            "total": len(rows),
+            "count": len(rows[:n]),
+            "awaiting": sum(1 for r in rows if not r["pending"]),
+            "page_size": n,
+            "max_page_size": 500,
+            "note_max_chars": MAX_DECISION_NOTE_CHARS,
+        }
 
     @app.post("/api/messages")
     async def send_message(request: Request) -> Any:
@@ -508,39 +450,6 @@ def make_task_record(
     }
 
 
-
-def make_pending_publication(
-    proposal_id: str = "prop-test-1",
-    proposed_name: str = "cool-tool",
-    status: str = "pending_approval",
-    task_id: str = "task-abc",
-    proposed_readme: str | None = "# cool-tool\n\nA demo tool.",
-    scrub_findings: list[str] | None = None,
-    description: str = "A nice tool that does things",
-    **overrides: Any,
-) -> dict[str, Any]:
-    """Build a publication-proposal dict for mock_api_data['publications']."""
-    row: dict[str, Any] = {
-        "proposal_id": proposal_id,
-        "task_id": task_id,
-        "review_id": f"r-{proposal_id}",
-        "proposed_name": proposed_name,
-        "description": description,
-        "proposed_readme": proposed_readme,
-        "publishable_files": ["README.md", "tool.py"],
-        "status": status,
-        "created_at": "2026-04-24T00:00:00+00:00",
-        "reviewed_at": None,
-        "rejection_reason": None,
-        "scrub_findings": scrub_findings or [],
-        "executing_started_at": None,
-        "published_url": None,
-        "error": None,
-    }
-    row.update(overrides)
-    return row
-
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -650,6 +559,7 @@ def _create_auth_mock_app(
     from maestro.consciousness import SelfModel
     from maestro.dashboard.auth import BearerAuthMiddleware, CSRFMiddleware
     from maestro.dashboard.routes import create_router
+    from maestro.loop_state import LoopState
 
     _config = SimpleNamespace(
         rejection_reason_max=2000,
@@ -674,6 +584,7 @@ def _create_auth_mock_app(
         consciousness=SimpleNamespace(
             load_self_model=lambda: SelfModel(),
         ),
+        loop_state=SimpleNamespace(load=lambda: LoopState()),
         memory=SimpleNamespace(
             # AUTH_STUB_PLAN (module constant above): a perpetually-pending
             # plan so CSRF browser tests can drive a POST
@@ -686,10 +597,6 @@ def _create_auth_mock_app(
             get_pending_plans=lambda: [],
             task_count=lambda: 0,
             get_success_rate=lambda: 0.0,
-            get_publication_proposals=lambda **kw: [],
-            get_proposal=lambda proposal_id: None,
-            update_proposal_status=lambda *a, **kw: False,
-            get_artifact_reviews=lambda n: [],
             get_recent_versions=lambda n: [],
         ),
         journal=SimpleNamespace(

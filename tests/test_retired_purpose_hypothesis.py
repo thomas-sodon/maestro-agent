@@ -32,10 +32,10 @@ def f(model) -> str:
 
 _CLEAN = '''
 def f(model) -> str:
-    text = model.next_task_directive
-    cap = MAX_DIRECTIVE_CHARS
-    TEMPLATE.format(next_task_directive=text)
-    return "Directive: unknown"
+    text = model.open_questions
+    cap = MAX_ITEM_CHARS
+    TEMPLATE.format(open_questions=text)
+    return "Open questions: none"
 '''
 
 
@@ -99,9 +99,7 @@ def test_persisted_key_loads_and_is_dropped_on_save(mem_fs: dict[str, str]) -> N
         "identity_statements": ["I am Maestro"],
         "values": ["rigor"],
         "current_purpose_hypothesis": "To help",
-        "next_task_directive": "Fix the parser",
-        "evolution_count": 2,
-        "awakened_at": "2026-01-01T00:00:00+00:00",
+        "open_questions": ["Fix the parser"],
     })
     c = Consciousness(memory_dir)
 
@@ -109,10 +107,9 @@ def test_persisted_key_loads_and_is_dropped_on_save(mem_fs: dict[str, str]) -> N
 
     assert model.identity_statements == ["I am Maestro"]
     assert model.values == ["rigor"]
-    assert model.next_task_directive == "Fix the parser"
-    assert model.evolution_count == 2
+    assert model.open_questions == ["Fix the parser"]
 
     c.save_self_model(model)
     saved = json.loads(mem_fs[str(model_path)])
     assert "current_purpose_hypothesis" not in saved
-    assert saved["next_task_directive"] == "Fix the parser"
+    assert saved["open_questions"] == ["Fix the parser"]

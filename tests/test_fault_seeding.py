@@ -911,7 +911,7 @@ def _count_skip_starvation_handoffs(
     stub = _stub_agent(remediation_tracker=tracker)
     stub.config.pr_remediation_lap_budget = 3
     model = SimpleNamespace(pending_pr_requests=[], pending_user_requests=[])
-    stub.consciousness.load_self_model.return_value = model
+    stub.loop_state.load.return_value = model
     stub._vcs.rev_parse.return_value = "headX"
 
     with patch(

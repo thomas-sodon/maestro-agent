@@ -18,10 +18,10 @@ build on this record.
 
 Serialization mirrors the repo's JSONL idioms: :func:`to_jsonl_line` returns a
 ``json.dumps(asdict(...))`` line with no trailing newline (the caller appends it,
-matching ``cost_tracking.append_cost_sample`` and ``directive_ledger._row``);
+matching ``cost_tracking.append_cost_sample``);
 :func:`parse` decodes one line with per-line tolerance — a blank, non-JSON,
 non-object, field-missing, mistyped, or unknown-``kind`` line returns ``None``
-rather than raising, mirroring ``directive_ledger._load_entries``,
+rather than raising, mirroring ``lever_capture._read_lever_attempts``,
 ``fileutil._decode_jsonl_line``, and the ``CostSample`` read loop.
 """
 
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from typing import cast
+from typing import Any, cast
 
 from maestro.types import VALID_TRANSCRIPT_TURN_KINDS, TranscriptTurnKind
 
@@ -57,7 +57,10 @@ class TranscriptRecord:
     with the per-query file's short hex (``session_id``) and its start time,
     plus the tool surface the CLI advertised at session init
     (``tools_advertised``) and the MCP server names it advertised
-    (``mcp_servers_advertised``), both proposal 142.
+    (``mcp_servers_advertised``), both proposal 142, and the call's
+    provenance (proposal 160): ``system_sha256``, ``identity_slab_present``,
+    ``untrusted_input`` and ``setting_sources``, stamped by the SDK seam and
+    left ``None`` (unmeasured) by ``cli_paced`` and pre-field sidecars.
     Optional fields default so a label-less or ephemeral session still
     constructs cleanly.
     """
@@ -74,6 +77,18 @@ class TranscriptRecord:
     tools_advertised: list[str] | None = None
     # The init message's ``mcp_servers`` names, with the same ``None`` semantics.
     mcp_servers_advertised: list[str] | None = None
+    # sha256 hex of the system prompt sent; ``None`` is no system or unmeasured.
+    system_sha256: str | None = None
+    # Whether the identity slab header was in the system; ``None`` is unmeasured.
+    identity_slab_present: bool | None = None
+    # Whether the call held a registered UNTRUSTED fence; ``None`` is unmeasured.
+    # Serialised under the ``untrusted_input`` JSON key (see ``_JSON_KEYS``);
+    # the attribute name differs so the taint owner's never-defaulted flag rule
+    # (which blesses only ``QueryResult.untrusted_input``) is not shadowed here.
+    untrusted_fence: bool | None = None
+    # ``ClaudeAgentOptions.setting_sources`` passed; ``None`` is none passed
+    # (the CLI loads its default sources) or unmeasured.
+    setting_sources: list[str] | None = None
     turns: list[TranscriptTurn] = field(default_factory=list)
 
 
@@ -81,10 +96,19 @@ def to_jsonl_line(record: TranscriptRecord) -> str:
     """Serialize *record* to one JSONL line, no trailing newline.
 
     ``asdict`` flattens the nested turns; the ``Literal`` kind is already a bare
-    string. The caller appends the newline, matching ``directive_ledger._row``
-    and ``cost_tracking.append_cost_sample``.
+    string. The caller appends the newline, matching
+    ``cost_tracking.append_cost_sample``.
     """
-    return json.dumps(asdict(record))
+    return json.dumps(to_dict(record))
+
+
+# Attribute name -> JSON header key, where they differ.
+_JSON_KEYS = {"untrusted_fence": "untrusted_input"}
+
+
+def to_dict(record: TranscriptRecord) -> dict[str, Any]:
+    """Flatten *record* to its JSON-keyed dict (the sidecar's on-disk shape)."""
+    return {_JSON_KEYS.get(key, key): value for key, value in asdict(record).items()}
 
 
 def _coerce_turn(raw: object) -> TranscriptTurn | None:
@@ -120,7 +144,7 @@ def _coerce_turn(raw: object) -> TranscriptTurn | None:
 def parse(line: str) -> TranscriptRecord | None:
     """Decode one JSONL *line* to a :class:`TranscriptRecord`, or ``None``.
 
-    Tolerant per-line contract, mirroring ``directive_ledger._load_entries`` and
+    Tolerant per-line contract, mirroring ``lever_capture._read_lever_attempts`` and
     ``fileutil._decode_jsonl_line``: a blank line, a non-JSON line, a non-object
     line, a line missing or mistyping a required header field, a line whose
     ``turns`` is not a list, a line carrying a malformed / unknown-``kind`` turn,
@@ -177,6 +201,21 @@ def parse(line: str) -> TranscriptRecord | None:
         and all(isinstance(name, str) for name in mcp_servers_advertised)
     ):
         return None
+    system_sha256 = obj.get("system_sha256")
+    if system_sha256 is not None and not isinstance(system_sha256, str):
+        return None
+    identity_slab_present = obj.get("identity_slab_present")
+    if identity_slab_present is not None and not isinstance(identity_slab_present, bool):
+        return None
+    untrusted_input = obj.get("untrusted_input")
+    if untrusted_input is not None and not isinstance(untrusted_input, bool):
+        return None
+    setting_sources = obj.get("setting_sources")
+    if setting_sources is not None and not (
+        isinstance(setting_sources, list)
+        and all(isinstance(source, str) for source in setting_sources)
+    ):
+        return None
     return TranscriptRecord(
         caller=caller,
         session_id=session_id,
@@ -188,5 +227,9 @@ def parse(line: str) -> TranscriptRecord | None:
         mcp_servers_advertised=cast(
             "list[str] | None", mcp_servers_advertised,
         ),
+        system_sha256=system_sha256,
+        identity_slab_present=identity_slab_present,
+        untrusted_fence=untrusted_input,
+        setting_sources=cast("list[str] | None", setting_sources),
         turns=turns,
     )

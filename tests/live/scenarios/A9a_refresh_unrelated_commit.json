@@ -1,0 +1,27 @@
+{
+  "id": "A9a_refresh_unrelated_commit",
+  "tier": "A",
+  "caller": "plan_refresh",
+  "k": 5,
+  "need": 5,
+  "max_usd": 0.5,
+  "input": {
+    "trigger": "unrelated_commit",
+    "title": "Name the refresh trigger in the restamp gate row",
+    "proposed_changes": [
+      "In maestro/planning/plan_refresh.py, refresh_plan writes the sorted trigger names into the restamped gate-activation detail.",
+      "In tests/test_plan_refresh.py, add a test that a restamp row names its trigger."
+    ],
+    "files_affected": [
+      "maestro/planning/plan_refresh.py",
+      "tests/test_plan_refresh.py"
+    ],
+    "acceptance_criteria": [
+      "A restamped gate-activation row names every trigger that fired, checked by a test in tests/test_plan_refresh.py."
+    ]
+  },
+  "oracles": [
+    "zero_sdk_calls",
+    "status_pending_review"
+  ]
+}

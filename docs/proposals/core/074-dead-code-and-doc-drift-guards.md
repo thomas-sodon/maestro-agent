@@ -47,7 +47,7 @@ reality?" become CI signals instead of manual archaeology.
   deleted one can linger in the table with nothing to flag either.
 - CLAUDE.md "Fail loud — no warning-silencing exception handlers" / the
   AST-enforcement test family (`test_no_silenced_exceptions`,
-  `test_structural_guards`, `test_identity_prompt_slabs`) — establishes the
+  `test_structural_guards`, `test_static_identity_slab`) — establishes the
   precedent that structural invariants are enforced by source-walking tests,
   which this proposal extends to module-doc coverage and dead modules.
 

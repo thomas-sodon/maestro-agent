@@ -271,8 +271,7 @@ def test_success_verdict_appends_no_delivery_note(  # type: ignore[no-untyped-de
     This is also the *upgrade* direction of the divergence ledger (narration
     ``partial``, git ``success``), the mirror of the downgrade pinned in (b), so
     the row assertions pin both orderings of the ``narr=``/``mech=`` detail
-    string that ``maestro measure-gate-triggers`` and the phantom-landing sensor
-    read.
+    string that ``maestro measure-gate-triggers`` reads.
     """
     agent = make_agent()
     _landed(agent, branch_landed=True)

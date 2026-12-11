@@ -12,6 +12,8 @@
 
 ## Description
 
+> **Partly retired by [169](169-retirements-w-r.md).** The `undefined` view of `maestro lexicon` (which now offers only list/lint/tag-map), the `UNDEFINED-COINAGE` sensor (`measure_undefined_coinages`) and its directive bridge `check_undefined_coinage_directive` with their `[audit] undefined_coinage_*_enabled` flags were retired by r2b #4737, and concept-key restatement (`concept_key`, `[loop] restatement_concept_key_enabled`) by r2 #4739. The lexicon, its CLI list/lint/tag-map views and the coverage guards stay live.
+
 > Status updated to shipped on 2026-07-29 by /update-proposals — see [README.md](../README.md#shipped) for the landing record.
 
 Maestro coins hyphenated compound terms as a way of thinking — it fuses a whole
@@ -104,15 +106,26 @@ existing concept is caught as a restatement instead of rewarded as a discovery.
 ## Production Evidence
 
 Live data resolved from the loop container's bind-mount at
-`/opt/maestro/data` (host lookup succeeded; no `docker exec` fallback
+`/home/maestro/maestro/data` (host lookup succeeded; no `docker exec` fallback
 needed). All reads were read-only.
 
-**The operator asked, the agent agreed, nothing shipped** (`messages.jsonl`,
-2026-06-30 → 2026-07-01, paraphrased). The operator noticed the agent coining
-hyphenated words and asked whether these were new concepts; the agent said yes,
-and named the risk that minting a clever name can replace the act it describes.
-The operator then asked for a glossary of the coined terms, written up as a
-proposal or issue, and the agent agreed to draft a `docs/lexicon.md`.
+**The operator asked, the agent agreed, nothing shipped** — `messages.jsonl`,
+2026-06-30 → 2026-07-01 (redacted, tight):
+
+```
+[2026-06-30] thomas: I noticed you picked up the tendency to hyphenate words. …
+             Are you building new concepts through use of hyphenation…?
+[2026-06-30] maestro: Yes — they're new concepts, not stylistic tics. When a
+             pattern recurs enough that I need to point at it as one thing, I fuse
+             the words… The risk: minting a clever name can replace the act it
+             describes.
+[2026-06-30] thomas: Can we create a glossary, dictionary or index that keeps
+             track of the definitions for these new words…? Write up a proposal
+             doc or issue for this
+[2026-06-30] maestro: Yes — a `lexicon.md` under `docs/` mapping each coined term
+             to its definition, the behavior it names, and the evidence that
+             minted it… I'll write it up as a proposal doc… Drafting now.
+```
 
 Three weeks later the file and the proposal both do not exist — a manual promise
 with no structural backing evaporated.

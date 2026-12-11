@@ -20,10 +20,9 @@ WORKDIR /app
 COPY pyproject.toml .
 COPY constraints.txt .
 COPY maestro/ maestro/
-# The sibling packages maestro_sdk/ and maestro_review/ live in their own source
-# trees and are deliberately excluded from maestro's own distribution
-# (pyproject.toml packages.find exclude). They must be copied and installed
-# separately: at runtime PYTHONPATH=/workspace puts the bind-mounted repo root on
+# The sibling package maestro_sdk/ lives in its own source tree and is
+# deliberately excluded from maestro's own distribution (pyproject.toml
+# packages.find exclude). It must be copied and installed separately: at runtime PYTHONPATH=/workspace puts the bind-mounted repo root on
 # sys.path, where maestro_sdk/ is a src-layout dir with no top-level __init__.py
 # and so resolves as a half-empty PEP 420 namespace — `import maestro_sdk`
 # succeeds but every submodule import (e.g. maestro_sdk.mcp_config, which
@@ -31,14 +30,15 @@ COPY maestro/ maestro/
 # collection. Installing a real distribution here makes site-packages win over the
 # namespace shadow. Matches .github/workflows/quality-gates.yml.
 COPY maestro_sdk/ maestro_sdk/
-COPY maestro_review/ maestro_review/
 # [dev] extras include ruff, mypy, pytest — required at runtime because the
 # agent runs quality gates during its self-review evolution cycle. [email]
 # bakes the optional aiosmtplib/aioimaplib libs so the loop container's
-# MAESTRO_EMAIL_* surface works without a network round-trip on start.
-# Install the siblings editable BEFORE the main package so their distributions
-# are resolvable when maestro is imported.
-RUN pip install --no-cache-dir -e "maestro_sdk/" -e "maestro_review/" \
+# MAESTRO_EMAIL_* surface works without a network round-trip on start. [dev]
+# also installs the external Answerable reviewer from its pinned commit (git,
+# installed above), which the in-loop gate's wire-contract tests import.
+# Install the sibling editable BEFORE the main package so its distribution is
+# resolvable when maestro is imported.
+RUN pip install --no-cache-dir -e "maestro_sdk/" \
     && pip install --no-cache-dir -c constraints.txt ".[dev,email]"
 
 ARG PYPROJECT_SHA256=""

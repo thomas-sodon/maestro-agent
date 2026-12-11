@@ -394,8 +394,8 @@ class TestSDKMockPatch:
     async def test_patch_context_manager(self) -> None:
         sdk = SDKMock()
         sdk.then("patched response")
-        with sdk.patch("maestro.consciousness"):
-            from maestro.consciousness import query
+        with sdk.patch("maestro.evolution"):
+            from maestro.evolution import query
             result = await query(prompt="test")  # type: ignore[call-arg]
             assert result.response == "patched response"
 
@@ -405,11 +405,11 @@ class TestSDKMockPatch:
         sdk.then("resp")
         # First module is valid, second is bogus — should raise and clean up
         with pytest.raises((ModuleNotFoundError, AttributeError)), \
-             sdk.patch("maestro.consciousness", "maestro.nonexistent_module_xyz"):
+             sdk.patch("maestro.evolution", "maestro.nonexistent_module_xyz"):
             pass  # pragma: no cover
-        # Verify maestro.consciousness.query is NOT left patched
-        from maestro.consciousness import query as q
-        assert q is not sdk.mock, "Patcher leaked: maestro.consciousness.query still patched"
+        # Verify maestro.evolution.query is NOT left patched
+        from maestro.evolution import query as q
+        assert q is not sdk.mock, "Patcher leaked: maestro.evolution.query still patched"
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_patch_extras(self) -> None:
@@ -421,7 +421,7 @@ class TestSDKMockPatch:
             captured.append(str(cmd))
 
         with sdk.patch(
-            "maestro.consciousness",
+            "maestro.evolution",
             extras={"maestro.evolution.subprocess.run": side_effect},
         ):
             import maestro.evolution as evo_mod

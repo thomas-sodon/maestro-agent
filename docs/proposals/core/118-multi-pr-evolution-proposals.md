@@ -3,7 +3,8 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | HIGH |
-| **Status** | burn-in:ready |
+| **Status** | superseded |
+| **Superseded by** | [159](159-overhaul-valid-plans-on-workflow-core.md) — the holistic overhaul; specifically [167](167-multi-step-proposals.md) replaces its multi-PR proposal machinery with multi-step proposals. |
 | **Affects** | `maestro/memory.py` (`EvolutionPlan`, new `EvolutionProposal` + `evolution_proposals.jsonl` store), `maestro/evolution.py` (`propose_plan`, `submit_for_review`, `check_merged_plans`), `maestro/agent.py` (`evolve`, `_implement_approved_plans`, new `next_eligible_slice` oracle), `maestro/migration.py` (`_TRACKED_CLASSES`), `maestro/cli.py`, `maestro/flag_lifecycle.py`, `maestro.toml`, `tests/test_structural_guards.py`, new `tests/test_evolution_proposals.py` |
 | **Depends on** | 059, 087 |
 | **Derived from** | code + git history + the proposal corpus via /propose, 2026-08-24 |

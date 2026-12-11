@@ -32,6 +32,9 @@ shared call budget and a per-result cap, recording what each call read in a
 carry it behind ``[loop] grounded_planning_enabled``. The
 pure CLI-surface AST walker (:func:`shipped_cli_surface`) lives here too, so the
 door's shipped-CLI guard and :func:`list_cli_surface` share one parser.
+The $0 path-only reference scan (:func:`reference_closure`) is owned here too:
+the mint workflow's closure evidence and the plan validator's V4/V5 reference
+checks read it, unbudgeted, so no referencing file is missed.
 
 Reads text only: no SDK import, no ``subprocess``, no write API
 (:mod:`maestro.inproc_mcp` depends only on ``mcp`` and is imported only inside
@@ -61,7 +64,6 @@ if TYPE_CHECKING:
 #: Top-level directories the tool reader admits (a tracked file must sit under one).
 TOOL_READ_ALLOWED_DIRS: tuple[str, ...] = (
     "maestro",
-    "maestro_review",
     "maestro_sdk",
     "tests",
     "docs",
@@ -465,6 +467,101 @@ def grep_source(
                     hits.append(f"{_TRUNCATED} match budget reached")
                     return _finish()
     return _finish()
+
+
+#: Roots the reference closure scans (a ``*.py`` / ``*.md`` reference outside them is not sought).
+REFERENCE_CLOSURE_ROOTS: tuple[str, ...] = ("maestro/", "scripts/", "tests/", "docs/")
+#: The most words one :func:`reference_closure` call scans for (the rest are dropped).
+REFERENCE_CLOSURE_MAX_WORDS = 12
+#: The most code paths one :class:`ReferenceHits` lists; ``total`` keeps the true count.
+REFERENCE_CLOSURE_MAX_PATHS = 40
+#: Roots whose hits are evidence only: counted and capped apart from the code roots,
+#: so a widely documented word neither crowds out code paths nor overflows the cap.
+REFERENCE_CLOSURE_DOC_ROOTS: tuple[str, ...] = ("docs/",)
+#: Root-level files the closure also scans, classed as docs evidence (README and
+#: the other root files stay out).
+REFERENCE_CLOSURE_ROOT_DOCS: tuple[str, ...] = ("CLAUDE.md",)
+#: Prefixes skipped before any read: frozen research records are no reference
+#: a change can break, and would only crowd the docs cap.
+REFERENCE_CLOSURE_EXCLUDED: tuple[str, ...] = ("docs/proposals/research/",)
+#: The most evidence-only (``docs/``) paths one :class:`ReferenceHits` lists.
+REFERENCE_CLOSURE_MAX_DOC_PATHS = 5
+
+_CLOSURE_WORD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+@dataclass(frozen=True)
+class ReferenceHits:
+    """The admitted paths that reference one *word*, capped, with true counts.
+
+    *paths* / *total* cover the code roots (``maestro/``, ``scripts/``,
+    ``tests/``) only; ``docs/`` and ``CLAUDE.md`` hits are evidence only and
+    kept apart in *docs* / *docs_total* under their own smaller cap.
+    """
+
+    word: str
+    paths: tuple[str, ...]
+    total: int
+    docs: tuple[str, ...] = ()
+    docs_total: int = 0
+
+
+def is_closure_doc(path: str) -> bool:
+    """Whether a closure hit on *path* is evidence only (``docs/`` or a root doc)."""
+    return path.startswith(REFERENCE_CLOSURE_DOC_ROOTS) or path in REFERENCE_CLOSURE_ROOT_DOCS
+
+
+def _word_pattern(words: Sequence[str]) -> re.Pattern[str]:
+    alternation = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{alternation})(?![A-Za-z0-9_])")
+
+
+def reference_closure(view: TreeView, words: Sequence[str]) -> tuple[ReferenceHits, ...]:
+    """Return, per identifier *word*, the admitted paths under the closure roots naming it.
+
+    A match sits on an identifier word boundary (a dotted word matches as a
+    whole). A non-identifier word is dropped, and at most
+    :data:`REFERENCE_CLOSURE_MAX_WORDS` distinct words are scanned; each hit
+    lists at most :data:`REFERENCE_CLOSURE_MAX_PATHS` sorted code paths plus
+    their true total, and the evidence-only paths (``docs/`` plus
+    :data:`REFERENCE_CLOSURE_ROOT_DOCS`) apart under
+    :data:`REFERENCE_CLOSURE_MAX_DOC_PATHS`; a path under
+    :data:`REFERENCE_CLOSURE_EXCLUDED` is never read. Each admitted file is read once, whole: unlike
+    :func:`grep_source` there is no byte budget, so a reference late in the
+    tree is never missed. Pure and blocking — an async caller runs it through
+    ``asyncio.to_thread``.
+    """
+    kept = [w for w in dict.fromkeys(words) if _CLOSURE_WORD_RE.match(w)]
+    kept = kept[:REFERENCE_CLOSURE_MAX_WORDS]
+    if not kept:
+        return ()
+    combined = _word_pattern(kept)
+    singles = {w: _word_pattern([w]) for w in kept}
+    found: dict[str, list[str]] = {w: [] for w in kept}
+    candidates = [
+        path for root in REFERENCE_CLOSURE_ROOTS
+        for path in _admitted_matching(view, f"{root}**")
+        if not path.startswith(REFERENCE_CLOSURE_EXCLUDED)
+    ]
+    candidates += [
+        path for path in REFERENCE_CLOSURE_ROOT_DOCS if resolve_tool_path(view, path) is not None
+    ]
+    for path in candidates:
+        text = _read_admitted(view, path)
+        if text is None or combined.search(text) is None:
+            continue
+        for word, pattern in singles.items():
+            if pattern.search(text) is not None:
+                found[word].append(path)
+    hits: list[ReferenceHits] = []
+    for word, paths in found.items():
+        code = sorted(p for p in paths if not is_closure_doc(p))
+        docs = sorted(p for p in paths if is_closure_doc(p))
+        hits.append(ReferenceHits(
+            word, tuple(code[:REFERENCE_CLOSURE_MAX_PATHS]), len(code),
+            tuple(docs[:REFERENCE_CLOSURE_MAX_DOC_PATHS]), len(docs),
+        ))
+    return tuple(hits)
 
 
 def find_definition(view: TreeView, symbol: str) -> str:

@@ -140,7 +140,7 @@ def tabs_server() -> Generator[str]:
     thread.join(timeout=5)
 
 
-_TAB_NAMES = ["diagnostics", "identity", "plans", "journal", "tasks", "messages", "budget", "versions", "sessions", "logs"]
+_TAB_NAMES = ["diagnostics", "identity", "plans", "decisions", "journal", "tasks", "messages", "budget", "versions", "sessions", "logs"]
 
 
 def _visible_tabs(page: Any) -> list[str]:

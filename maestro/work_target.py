@@ -1,14 +1,13 @@
-"""One owner for which repo, which gates, which framing, and how much self-focus.
+"""One owner for which repo, which gates, and how much self-focus.
 
-Proposal 107, increment 1. Maestro's loop is wired to work on *itself*: four
+Proposal 107, increment 1. Maestro's loop is wired to work on *itself*: three
 separate facts encode that assumption — which repo (``Config.workspace`` /
 ``Config.github_repo``), which gates (the ``maestro/`` + ``tests/`` path atoms
-baked into every quality-gate command list), which framing (task-generation /
-evolution prompts framed as self-improvement), and how much self-focus (the
+baked into every quality-gate command list), and how much self-focus (the
 introspective phases running on fixed cadences). Each is re-derived independently
 at many call sites with no single owner.
 
-:class:`WorkTarget` is that owner — a frozen value object assembling those four
+:class:`WorkTarget` is that owner — a frozen value object assembling those three
 facets so a subsystem reads a facet through one place instead of re-deriving it,
 and so an operator can later redirect the whole loop at a customer repo by editing
 config alone.
@@ -24,9 +23,9 @@ GitHub client construction seams (``cli._build_agent``,
 and the ``MaestroAgent`` / ``EvolutionEngine`` fallback constructions), so a
 ``[work]`` redirect points the constructed clients at another checkout/repo.
 The focus dial is read by ``loop/lifecycle.phase_will_run``, which suppresses
-``_FOCUS_SUPPRESSED_PHASES`` under ``external_delivery``; the framing is read by
-the ``prompts`` selector ``select_task_generation_prompt`` from
-``loop/task_generation``.
+``_FOCUS_SUPPRESSED_PHASES`` under ``external_delivery``. The task-framing facet
+was retired with self-directed generation (proposal 169); its one reader, the
+task-generation prompt selector, is gone.
 
 The gate facet is modeled as the two redirectable path atoms
 (:attr:`WorkTarget.gate_source_path`, :attr:`WorkTarget.gate_tests_path`) rather
@@ -74,7 +73,5 @@ class WorkTarget:
     #: ``[work]`` retarget of the source/tests atoms must override this too (e.g.
     #: to ``[]``), or ruff/mypy fail on the inherited missing ``scripts/`` path.
     gate_lint_extra_paths: tuple[str, ...]
-    #: How task-generation / evolution prompts frame a unit of work.
-    task_framing: WorkFraming
     #: How much the loop favours delivery work over the introspective phases.
     focus_profile: WorkFraming

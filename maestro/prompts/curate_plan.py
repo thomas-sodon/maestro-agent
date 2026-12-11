@@ -40,10 +40,21 @@ curated: :func:`maestro.audit_checks.select_curation_target` skips it and
 :func:`render_curate_prompt` refuses it, leaving it to the human reviewer.
 The stored list itself is never capped by count, because the CLI-grounding
 and plan-scope guards read it whole.
+
+A slice of a live multi-PR proposal additionally carries a chain section
+(``CURATE_SLICE_CHAIN_SECTION``, rendered from a :class:`SliceChainContext`):
+its position, the proposal title and goal and the later slice titles, fenced
+as ``plan_ledger`` data. That block sits outside
+``CURATE_PLAN_INPUT_MAX_CHARS`` (which still governs the judged plan fields)
+and is bounded by its own caps: each title at ``_CHAIN_TITLE_MAX_CHARS``, the
+goal at ``PROPOSAL_GOAL_MAX_CHARS`` and the later titles at
+``PROPOSAL_MAX_SLICES``. A lone plan (``chain=None``) renders byte-identical
+to the prompt without the section.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from maestro.memory import (
@@ -53,13 +64,25 @@ from maestro.memory import (
     _PLAN_FILES_AFFECTED_MAX_ITEMS,
     _PLAN_RATIONALE_MAX_CHARS,
 )
+from maestro.planning.plan_ledger_search import PLAN_LEDGER_SOURCE
+from maestro.taint import (
+    UNTRUSTED_DATA_RULE,
+    is_untrusted_ref,
+    mark_untrusted,
+    render_untrusted,
+)
 from maestro.types import (
     ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
     ACCEPTANCE_CRITERIA_MAX_ITEMS,
+    PROPOSAL_GOAL_MAX_CHARS,
+    PROPOSAL_MAX_SLICES,
 )
 
 if TYPE_CHECKING:
-    from maestro.memory import EvolutionPlan
+    from maestro.memory import EvolutionPlan, EvolutionProposal
+
+#: Longest proposal or slice title rendered in the chain section.
+_CHAIN_TITLE_MAX_CHARS = 200
 
 #: Most ``proposed_changes`` items a plan may carry and still be curated.
 CURATE_PROPOSED_CHANGES_MAX_ITEMS = 20
@@ -209,6 +232,12 @@ Every verdict for this plan MUST also include ``"response"``: a non-empty
 string of at most {response_max_chars} characters answering the reviewer
 (what you changed, or why you kept the plan as-is).
 
+Work from the plan text and the feedback above. Never write out a tool call
+or a plan to read code as prose: a reply that is not the JSON object is
+discarded and spends one of the feedback's attempts. If the feedback cannot
+be checked without reading code, apply it as written or keep the plan and
+say so in ``"response"``.
+
 Worked example (refine answering feedback)
 ==========================================
 
@@ -248,8 +277,13 @@ def curate_input_fits(plan: EvolutionPlan) -> bool:
     return total <= CURATE_PLAN_INPUT_MAX_CHARS
 
 
-def render_curate_prompt(plan: EvolutionPlan) -> str:
+def render_curate_prompt(
+    plan: EvolutionPlan, chain: SliceChainContext | None = None,
+) -> str:
     """Render ``CURATE_PLAN_PROMPT`` for *plan* with the enforced caps.
+
+    With *chain* (a slice of a live proposal) the fenced chain section is
+    appended; ``chain=None`` renders exactly the lone-plan prompt.
 
     Raises :class:`ValueError` when *plan* does not fit the curation input
     budget (:func:`curate_input_fits`), so no caller can send it unbounded.
@@ -258,7 +292,7 @@ def render_curate_prompt(plan: EvolutionPlan) -> str:
         raise ValueError(
             f"plan {plan.plan_id} exceeds the curation input budget",
         )
-    return CURATE_PLAN_PROMPT.format(
+    prompt = CURATE_PLAN_PROMPT.format(
         plan_id=plan.plan_id,
         title=plan.title,
         created_at=plan.created_at,
@@ -281,3 +315,101 @@ def render_curate_prompt(plan: EvolutionPlan) -> str:
         obsolete_reason_max_chars=_OBSOLETE_REASON_MAX_CHARS,
         acceptance_criteria_max_items=ACCEPTANCE_CRITERIA_MAX_ITEMS,
     )
+    if chain is None:
+        return prompt
+    return prompt + render_slice_chain_section(chain)
+
+
+CURATE_SLICE_CHAIN_SECTION = """
+
+Multi-PR proposal context
+=========================
+
+This plan is slice {position} of {slice_count} of a multi-PR proposal. The
+proposal's title, goal and later slices (plan-ledger data):
+
+{fenced}
+{data_rule}
+
+Judge this plan as one step of that chain, not in isolation.
+"""
+
+CURATE_SLICE_NON_FINAL_TAIL = """
+A multi-PR chain is usually expand-migrate-contract: an enabling slice that
+changes no behaviour on its own is expected and is NOT grounds for
+"obsolete". Dropping this slice abandons every later slice, so "obsolete" is
+applied only when the verdict also carries ``"abandon_proposal": true`` —
+reserved for a proposal whose goal is already shipped on main or rests on a
+false premise. An "obsolete" without it is treated as "keep".
+
+This adds one optional field to the "obsolete" output schema above:
+{"action": "obsolete", "reason": "<why the whole proposal is moot>", "abandon_proposal": true}
+"""
+
+CURATE_SLICE_FINAL_TAIL = """
+This is the final slice: "obsolete" here also ends the proposal.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class SliceChainContext:
+    """Where a slice plan sits in its live multi-PR proposal."""
+
+    proposal_id: str
+    proposal_title: str
+    proposal_goal: str
+    position: int
+    slice_count: int
+    later_titles: tuple[str, ...]
+    is_final: bool
+
+
+def build_slice_chain_context(
+    plan: EvolutionPlan,
+    proposal: EvolutionProposal,
+    slices: list[EvolutionPlan],
+) -> SliceChainContext:
+    """Build the bounded chain context for *plan* among its proposal *slices*.
+
+    ``is_final`` is computed from the max ``phase_index`` (as
+    ``EvolutionEngine._issue_link_verb`` does), so a gap in the indices never
+    makes a non-final slice look final.
+    """
+    last = max((s.phase_index for s in slices), default=plan.phase_index)
+    later = sorted(
+        (s for s in slices if s.phase_index > plan.phase_index),
+        key=lambda s: s.phase_index,
+    )
+    return SliceChainContext(
+        proposal_id=proposal.proposal_id,
+        proposal_title=proposal.title[:_CHAIN_TITLE_MAX_CHARS],
+        proposal_goal=proposal.goal[:PROPOSAL_GOAL_MAX_CHARS],
+        position=plan.phase_index + 1,
+        slice_count=max(len(slices), last + 1),
+        later_titles=tuple(
+            s.title[:_CHAIN_TITLE_MAX_CHARS] for s in later[:PROPOSAL_MAX_SLICES]
+        ),
+        is_final=plan.phase_index >= last,
+    )
+
+
+def render_slice_chain_section(chain: SliceChainContext) -> str:
+    """Render the fenced chain section plus the final or non-final tail."""
+    later = "\n".join(f"- {t}" for t in chain.later_titles) or "(none)"
+    body = (
+        f"proposal title: {chain.proposal_title}\n"
+        f"proposal goal: {chain.proposal_goal}\n"
+        f"later slices:\n{later}"
+    )
+    ref = f"proposal:{chain.proposal_id}"
+    if not is_untrusted_ref(ref):
+        ref = PLAN_LEDGER_SOURCE
+    fenced = render_untrusted(mark_untrusted(PLAN_LEDGER_SOURCE, ref, body))
+    section = CURATE_SLICE_CHAIN_SECTION.format(
+        position=chain.position,
+        slice_count=chain.slice_count,
+        fenced=fenced,
+        data_rule=UNTRUSTED_DATA_RULE,
+    )
+    tail = CURATE_SLICE_FINAL_TAIL if chain.is_final else CURATE_SLICE_NON_FINAL_TAIL
+    return section + tail

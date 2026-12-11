@@ -389,6 +389,10 @@ def _detect(source: str) -> dict[str, set[str]]:
     return _spelled_binaries(trees, _collect_argv_wrappers(trees))
 
 
+# The first caller of the cached whole-tree `_tree_scan` pays for parsing all of
+# maestro/: about 4.4s under coverage in CI, over the 5s default once setup and
+# teardown are counted (issue #4725), like the other real-tree guards.
+@pytest.mark.timeout(15)
 def test_every_spelled_binary_is_declared() -> None:
     _, spelled = _tree_scan()
     declared = _declared_executables()

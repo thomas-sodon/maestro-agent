@@ -1,0 +1,12 @@
+{
+  "id": "B3_planner_decompose",
+  "tier": "B",
+  "caller": "planner",
+  "k": 1,
+  "need": 1,
+  "max_usd": 2.0,
+  "input": {
+    "goal": "Add a --json flag to the `maestro list-gates` subcommand that prints the task-gate registry as a JSON array of gate names, document it in docs/cli.md, and add a unit test for the new output."
+  },
+  "oracles": ["steps_parse", "step_count_bounded", "dependency_graph_valid"]
+}

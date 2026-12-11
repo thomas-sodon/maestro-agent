@@ -12,6 +12,8 @@
 
 ## Description
 
+> **Partly retired by [169](169-retirements-w-r.md).** The phantom-rule consumers (rules 12/14/19/20), `measure_phantom_landing_rate` and `maestro measure-phantom-landings` were retired by step 7 (r5 #4744). The settlement reconciler stays live; `load_settled_prs` is still read by `maestro pr-owed-act` and the operational-review trigger.
+
 > Status updated to shipped on 2026-07-21 by /update-proposals — see [README.md](../README.md#shipped) for the landing record.
 
 The audit layer advertises a family of "self-extinguishing" phantom sensors —
@@ -91,7 +93,7 @@ aspirational.
 ## Production Evidence
 
 Live data resolved from the loop container's bind-mount at
-`/opt/maestro/data` (strictly read-only). Windows stated per figure.
+`/home/maestro/maestro/data` (strictly read-only). Windows stated per figure.
 
 **Phantom firings dominate the audit layer.** Over 175 audit cycles (iterations
 10–1680, 2026-06-24 → 2026-07-17, `audit_history.jsonl`), `phantom_remediation`

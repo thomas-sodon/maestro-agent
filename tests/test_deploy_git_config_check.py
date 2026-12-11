@@ -13,7 +13,8 @@ _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "deploy_git_confi
 _REPO = "/fake/repo"
 _CONFIG = f"{_REPO}/.git/config"
 _ATTRS = f"{_REPO}/.git/info/attributes"
-_ORIGIN = "https://github.com/thomas-sodon/maestro-agent.git"
+_ORIGIN = "https://github.com/thomas-sodon/maestro.git"
+_OTHER_ORIGIN = "https://github.com/example/old-home.git"
 
 _BASE = f"""[core]
 \trepositoryformatversion = 0
@@ -42,6 +43,13 @@ def checker() -> Any:
 
 def _run(checker: Any) -> int:
     return int(checker.main(["--repo", _REPO, "--expected-origin", _ORIGIN]))
+
+
+def _run_many(checker: Any, *origins: str) -> int:
+    argv = ["--repo", _REPO]
+    for origin in origins:
+        argv += ["--expected-origin", origin]
+    return int(checker.main(argv))
 
 
 @pytest.mark.parametrize(
@@ -74,7 +82,7 @@ def test_refuses_key_outside_allowlist(
     [
         (_BASE, "* filter=x\n", "is non-empty"),
         (None, None, "is missing"),
-        (_BASE.replace(_ORIGIN, "https://evil.example/m.git"), None, "differs from the expected origin"),
+        (_BASE.replace(_ORIGIN, "https://evil.example/m.git"), None, "differs from every expected origin"),
         (_BASE.replace(f"\turl = {_ORIGIN}\n", ""), None, "remote.origin.url is missing"),
         (_BASE + "[core]\n\tbare = false \\\n", None, "continuation backslash"),
         (_BASE + "[core]\n\t= nokey\n", None, "unparseable line"),
@@ -151,3 +159,53 @@ def test_refuses_git_dir_redirect(
     mem_fs[f"{_REPO}/.git/{name}"] = "../../evil\n"
     assert _run(checker) == 3
     assert f"{_REPO}/.git/{name} exists" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("url", [_ORIGIN, _OTHER_ORIGIN])
+def test_passes_when_url_matches_any_expected_origin(checker: Any, mem_fs: dict[str, str], url: str) -> None:
+    mem_fs[_CONFIG] = _BASE.replace(_ORIGIN, url)
+    assert _run_many(checker, _ORIGIN, _OTHER_ORIGIN) == 0
+
+
+def test_refuses_url_outside_expected_set(
+    checker: Any, mem_fs: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    mem_fs[_CONFIG] = _BASE.replace(_ORIGIN, "https://github.com/example/third.git")
+    assert _run_many(checker, _ORIGIN, _OTHER_ORIGIN) == 3
+    assert "differs from every expected origin" in capsys.readouterr().err
+
+
+def test_refuses_mixed_url_entries_with_one_outside_set(checker: Any, mem_fs: dict[str, str]) -> None:
+    mem_fs[_CONFIG] = _BASE.replace(f"\turl = {_ORIGIN}\n", f"\turl = {_ORIGIN}\n\turl = https://evil.example/m.git\n")
+    assert _run_many(checker, _ORIGIN, _OTHER_ORIGIN) == 3
+
+
+def test_mixed_entries_all_in_set_pass(checker: Any, mem_fs: dict[str, str]) -> None:
+    mem_fs[_CONFIG] = _BASE.replace(f"\turl = {_ORIGIN}\n", f"\turl = {_ORIGIN}\n\turl = {_OTHER_ORIGIN}\n")
+    assert _run_many(checker, _ORIGIN, _OTHER_ORIGIN) == 0
+
+
+def test_missing_url_refused_with_multiple_origins(
+    checker: Any, mem_fs: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    mem_fs[_CONFIG] = _BASE.replace(f"\turl = {_ORIGIN}\n", "")
+    assert _run_many(checker, _ORIGIN, _OTHER_ORIGIN) == 3
+    assert "remote.origin.url is missing" in capsys.readouterr().err
+
+
+def test_check_repo_refuses_empty_origin_set(checker: Any, mem_fs: dict[str, str]) -> None:
+    mem_fs[_CONFIG] = _BASE
+    assert checker.check_repo(Path(_REPO), []) == ["no expected origin given"]
+
+
+def test_check_repo_refuses_bare_string_origin(checker: Any, mem_fs: dict[str, str]) -> None:
+    """A single-string call shape would iterate characters; it is refused by name."""
+    mem_fs[_CONFIG] = _BASE
+    assert checker.check_repo(Path(_REPO), _ORIGIN) == ["expected origins must be a collection of URLs, not one string"]
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_check_repo_refuses_blank_expected_origin(checker: Any, mem_fs: dict[str, str], blank: str) -> None:
+    """A blank member (an unset shell variable) must not admit an empty ``url =``."""
+    mem_fs[_CONFIG] = _BASE.replace(f"url = {_ORIGIN}", "url =")
+    assert checker.check_repo(Path(_REPO), [_ORIGIN, blank]) == ["blank expected origin given"]

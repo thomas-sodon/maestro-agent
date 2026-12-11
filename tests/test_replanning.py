@@ -660,7 +660,7 @@ def test_legacy_task_record_gets_replans_default_on_read(
     raw = json.loads(mem_fs[str(d / "task_history.jsonl")].strip())
     assert "replans" not in raw
     # ...yet the loader fills the default on read.
-    [loaded] = Memory(d)._load_all_tasks()
+    [loaded] = Memory(d).get_recent_tasks()
     assert loaded.replans == 0
 
 
@@ -691,5 +691,5 @@ def test_legacy_plan_step_gets_depends_on_default_on_read(
     raw = json.loads(mem_fs[str(d / "task_history.jsonl")].strip())
     assert "depends_on" not in raw["plan"][0]
     # ...yet the loader fills the default on read.
-    [loaded] = Memory(d)._load_all_tasks()
+    [loaded] = Memory(d).get_recent_tasks()
     assert loaded.plan[0].depends_on == []

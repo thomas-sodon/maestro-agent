@@ -7,10 +7,9 @@ sensor in :mod:`maestro.remediation_tracker` *measures* that wheel; none of
 them deliver the human knock that would stop it. This module builds the
 missing pipe by construction:
 
-* :func:`detect_unlanded_cure_handoff` consumes the same git-merge-truth
-  :func:`~maestro.remediation_tracker.measure_unlanded_remediations` sensor and
-  returns the oldest unlanded PR whose cumulative lap count has crossed the lap
-  budget *and* for which no ``pr_number``-keyed standdown has yet been recorded.
+* the lap-budget route in :mod:`maestro.loop.pr_remediation` decides when an
+  unlanded PR has crossed the lap budget with no ``pr_number``-keyed standdown
+  yet recorded;
 * :func:`deliver_handoff` appends **exactly one** merge-or-close message
   addressed to Thomas to ``messages.jsonl`` and persists a durable
   ``pr_number``-keyed standdown record under
@@ -28,8 +27,8 @@ on a reopened PR can earn a fresh knock. The standdown carries the head SHA at
 delivery time as an *informational* field only; it no longer gates re-delivery.
 Standing down means handing **up** once — not re-minting a remediation lap — so
 both the Tend route (:meth:`~maestro.loop.pr_remediation.PrRemediationController.route_feedback`)
-and the registered ``escalation_bridge`` task gate suppress remediation while a
-standdown is recorded.
+and the PR-remediation dequeue gates suppress remediation while a standdown
+is recorded.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -56,9 +55,6 @@ from maestro.messaging import Message, MessageStore
 from maestro.pr_owed_act import OwedAct
 from maestro.remediation_tracker import (
     MERGE_BLOCK_NONE,
-    _read_recent_task_tail,
-    measure_unlanded_remediations,
-    pr_number_from_remediation_goal,
 )
 from maestro.standdown_validity import (
     StanddownClaim,
@@ -104,30 +100,6 @@ class PlanCapability(Protocol):
 # ``pr`` so no duplicate knock fires on upgrade.
 _DELIVERY_FILE = "escalation_handoffs.json"
 
-# How many success/partial UNLANDED-REMEDIATION laps a PR must accumulate
-# before a human handoff is warranted, when a caller does not pass an explicit
-# budget. Production callers pass ``[loop] pr_remediation_lap_budget`` (default
-# 6); this module-level constant is the fallback for direct callers and tests.
-# Above the forced-read bridge's threshold (2): the forced-read directive gets
-# first chance to drive the PR to merge; the handoff is the escalation when
-# re-lapping has demonstrably not landed it.
-HANDOFF_STAMP_THRESHOLD = 3
-
-# Trailing ``task_history.jsonl`` window the detector scans, mirroring the
-# UNLANDED-REMEDIATION sensor so a long-abandoned lineage ages out rather than
-# nagging forever.
-HANDOFF_SCAN_CYCLES = 50
-
-# How long an issue-keyed claimed-escalation standdown (proposal 090) lives
-# before :func:`prune_expired_standdowns` clears it. Rule 12 keys on
-# :func:`~maestro.audit_checks.extract_issue_numbers`, which can cite a plain
-# issue rather than a PR; a standdown keyed on a plain issue can never be
-# released by :func:`prune_resolved_standdowns` (an issue never "merges as a
-# PR"), so it carries an age-based expiry to keep the ledger bounded. Every
-# PR/reality-refutation handoff sets no ``expires_at`` and keeps its
-# merge/close-only release.
-_CLAIMED_ESCALATION_EXPIRY = timedelta(days=30)
-
 
 @dataclass(frozen=True)
 class UnlandedCureHandoff:
@@ -159,29 +131,22 @@ class StanddownRecord(TypedDict):
     comment ids already routed a remediation lap under this standdown — seeded
     empty at record time, grown only via :func:`mark_comment_ids_serviced`, and
     dropped with the whole record on merge/close. ``expires_at`` (proposal 090)
-    is an optional ISO deadline: issue-keyed claimed-escalation records carry it
-    so :func:`prune_expired_standdowns` can age them out (the merge/close pruner
-    can never release a plain issue number); every PR/reality-refutation handoff
+    is an optional ISO deadline: legacy issue-keyed claimed-escalation records
+    (proposal 090, whose writer was retired in proposal 169 step 7) carry it so
+    :func:`prune_expired_standdowns` can age them out (the merge/close pruner
+    can never release a plain issue number); every PR handoff
     omits it and keeps its merge/close-only release.
 
     ``claim`` (proposal 135) is an optional
     :class:`~maestro.standdown_validity.StanddownClaim` value naming *the fact
-    this record asserts* — each of the four deliverers stamps its own, so a
+    this record asserts* — each claim-stamping deliverer stamps its own, so a
     later reader can re-ask that specific question instead of assuming every
     latch means "merge-ready". A record written before this key existed loads
     **unclaimed** (the key simply absent), which the validity oracle reads as
     holding; defaulting it to the handoff claim would mis-attribute a
-    retirement-disposition or reality-refutation record. No state file is
+    retirement-disposition record (or a legacy record from the retired
+    reality-refutation writer). No state file is
     rewritten on upgrade.
-
-    ``refutation_releases`` (proposal 135) is an optional count of how many times
-    *this PR's* latch has already been released by refutation, stamped by
-    :func:`deliver_handoff` from :func:`count_refutation_releases` when it writes
-    a successor record. It is a **read-only projection for inspection**, not the
-    cap authority: the release deletes the record, so a counter living on it
-    would be destroyed by the event it counts — the durable withdrawal-message
-    ledger is the authority. A record written before this key existed loads
-    without it, and no state file is rewritten on upgrade.
     """
 
     head_sha: str
@@ -189,7 +154,6 @@ class StanddownRecord(TypedDict):
     serviced_comment_ids: list[int]
     expires_at: NotRequired[str]
     claim: NotRequired[str]
-    refutation_releases: NotRequired[int]
 
 
 def _standdowns_path(data_dir: Path) -> Path:
@@ -270,11 +234,10 @@ def _parse_standdown_entry(
         # corruption-tolerant for format and tz-awareness as well as type.
         # This drop is the corruption-tolerance path for an externally
         # hand-edited ledger, *not* the primary enforcement: tz-awareness is
-        # now also enforced where the deadline is established, at the write
-        # seam (:func:`deliver_claimed_escalation`) and on the pruner's own
-        # ``now``, both via :func:`_require_aware_timestamp`, so a naive value
-        # originating in-process fails loudly instead of minting a record this
-        # loader would silently strip into an unreleasable standdown.
+        # also enforced on the pruner's own ``now`` via
+        # :func:`_require_aware_timestamp`, so a naive value originating
+        # in-process fails loudly. (The legacy write seam that established
+        # these deadlines was retired in proposal 169 step 7.)
         raw_expires = raw_val.get("expires_at")
         if isinstance(raw_expires, str):
             try:
@@ -295,15 +258,11 @@ def _parse_standdown_entry(
         raw_claim = raw_val.get("claim")
         if isinstance(raw_claim, str):
             record["claim"] = raw_claim
-        # Carry the optional refuted-release count (proposal 135) when present
-        # and a real ``int`` — ``bool`` is an ``int`` subclass, so a hand-edited
-        # ``true`` would otherwise load as ``1`` and read as a release that never
-        # happened. Absent → the record simply omits it, and a legacy row loads
-        # unchanged, exactly as for ``claim`` above. Same shared hydration path,
-        # so one edit covers both substrates.
-        raw_releases = raw_val.get("refutation_releases")
-        if isinstance(raw_releases, int) and not isinstance(raw_releases, bool):
-            record["refutation_releases"] = raw_releases
+        # A persisted ``refutation_releases`` key (proposal 135, retired) is
+        # intentionally dropped here: the field was a write-only projection no
+        # reader consumed, so a legacy row carrying it loads without reproducing
+        # it. The durable withdrawal-message ledger, read via
+        # :func:`count_refutation_releases`, remains the release-count authority.
     elif isinstance(raw_val, str):
         # Legacy ``"<pr>@<head>": "<iso-timestamp>"`` entry — no serviced set.
         record = {
@@ -380,7 +339,7 @@ class EscalationLedgerBackend(Protocol):
     load-modify-write stays one atomic unit on either substrate
     (``escalation_handoffs.json`` via :class:`JsonEscalationLedger`, or
     ``state.db`` via :class:`~maestro.state_store.SqliteEscalationLedger`).
-    Mirrors :class:`~maestro.pr_ledger.PRLedgerBackend`. The five deliverers
+    Mirrors :class:`~maestro.pr_ledger.PRLedgerBackend`. The four deliverers
     additionally run their message-store append *inside* one ``mutate`` closure,
     reproducing the historical ledger-lock span that made sibling deliveries
     mutually exclusive (the JSON adapter's
@@ -435,8 +394,7 @@ class JsonEscalationLedger:
 def has_standdown(backend: EscalationLedgerBackend, pr_number: int) -> bool:
     """Return whether a durable standdown is recorded for *pr_number*.
 
-    Pure read (no lock) — mirrors the read-only standdown check
-    :func:`detect_unlanded_cure_handoff` performs. The Tend route consults this
+    Pure read (no lock). The Tend route consults this
     to suppress further remediation minting for a PR already handed up. Reads
     through the injected :class:`EscalationLedgerBackend` (proposal 106).
     """
@@ -447,74 +405,27 @@ def active_standdown_prs(backend: EscalationLedgerBackend) -> set[int]:
     """Return the set of numbers carrying a durable standdown.
 
     Read-only (no lock) sibling of :func:`has_standdown` that returns the whole
-    set in one read — for the known-state PR-LAPS lap summary and the
+    set in one read — for the PR-LAPS lap summary and the
     ``maestro pr-laps`` diagnostic, which surface numbers whose remediation
-    minting is suppressed. Claimed-escalation records (proposal 090 — the only
-    standdowns carrying ``expires_at``) are **included**: rule 12
-    (:func:`~maestro.audit_checks_phantom.check_phantom_escalation`) keys overwhelmingly
-    on real PR numbers (its ``Remediate PR #N`` remediation laps), so a stood-down
-    PR must still be annotated ``[stood-down]`` in the diagnostic operators use to
+    minting is suppressed. Legacy claimed-escalation records (proposal 090 — the
+    only standdowns carrying ``expires_at``, with no live writer since proposal
+    169 step 7) are **included**: they keyed overwhelmingly on real PR numbers
+    (``Remediate PR #N`` remediation laps), so a stood-down PR must still be annotated
+    ``[stood-down]`` in the diagnostic operators use to
     reason about remediation pileups — hiding a genuinely-suppressed PR is the
     worse failure. ``expires_at`` marks a *claimed-escalation* record, not an
     *issue-keyed* one, so a rare genuinely-plain-issue key may render as a
     ``#<n> [stood-down]`` entry; that display-only mislabel is accepted because
     the number is genuinely stood down and the alternative drops real PRs. The
-    per-number minting gate uses :func:`has_standdown`, unaffected either way.
+    per-number minting gate uses :func:`has_standdown`. This set is also a
+    *decision* input: ``MaestroAgent._current_task_focus`` (WIP-primacy) skips a
+    stood-down PR, so membership here must stay exactly ``has_standdown``'s
+    (``pr in backend.read()``) — a display-only filter would desynchronise WIP
+    focus from ``route_feedback``'s suppression.
     Empty set when no ledger exists or none are recorded. Reads through the
     injected :class:`EscalationLedgerBackend` (proposal 106).
     """
     return set(backend.read())
-
-
-def standdown_claims(records: Mapping[int, StanddownRecord]) -> dict[int, str]:
-    """Return ``{number: claim}`` for every record carrying a ``claim`` (135).
-
-    A **pure** projection over an already-read ledger mapping — the caller does
-    the single :meth:`EscalationLedgerBackend.read` and folds it into every view
-    it needs (presence via :func:`active_standdown_prs`-style ``set(records)``,
-    the claims here, the delivery times via
-    :func:`standdown_delivery_times`), so one PR-LAPS line costs one read rather
-    than one per view and no two views can skew against each other mid-iteration.
-
-    It surfaces *what each active standdown asserts* rather than merely that one
-    exists — the input the validity oracle
-    (:func:`~maestro.standdown_validity.measure_contradicted_standdowns`) folds
-    against a live owed-act reading to name a refuted latch.
-
-    Records are returned as **raw claim strings**, deliberately un-parsed, so
-    this module needs no import of :mod:`maestro.standdown_validity` — the
-    oracle is a leaf that imports the owed-act composer, and the reverse import
-    would couple the ledger to it. A legacy record written before the ``claim``
-    key existed is simply absent from the map (unclaimed), never defaulted to a
-    claim it never made.
-    """
-    return {
-        number: record["claim"]
-        for number, record in records.items()
-        if "claim" in record
-    }
-
-
-def standdown_delivery_times(
-    records: Mapping[int, StanddownRecord],
-) -> dict[int, str]:
-    """Return ``{number: delivered_at}`` for every record carrying a timestamp.
-
-    The sibling projection of :func:`standdown_claims` over the same single
-    read. The validity oracle needs it as a *staleness floor*: a readiness
-    snapshot observed before a claim was latched cannot refute that claim, and
-    snapshots stop being stamped once the latch suppresses the remediation that
-    would write them, so an unbounded reading would be stale by construction.
-
-    A record with a missing or non-string ``delivered_at`` (the parser only ever
-    writes a string, but a hand-edited ledger may not) is simply absent, which
-    the reader treats as *unfiltered* rather than inventing a floor. Pure.
-    """
-    return {
-        number: record["delivered_at"]
-        for number, record in records.items()
-        if isinstance(record.get("delivered_at"), str) and record["delivered_at"]
-    }
 
 
 def clear_standdown(
@@ -690,11 +601,11 @@ def prune_expired_standdowns(
     Removes every record carrying an ``expires_at`` that is ``<= now`` (both
     parsed as ISO timestamps), returning the sorted list of cleared keys
     (``[]`` when nothing was recorded or nothing expired). Records without an
-    ``expires_at`` — every PR/reality-refutation handoff — are never age-expired
+    ``expires_at`` — every PR handoff — are never age-expired
     and keep their merge/close-only release via :func:`prune_resolved_standdowns`.
 
-    Issue-keyed claimed-escalation records (:func:`deliver_claimed_escalation`)
-    carry ``expires_at`` because :func:`prune_resolved_standdowns` can never
+    Legacy issue-keyed claimed-escalation records (no live writer since
+    proposal 169 step 7) carry ``expires_at`` because :func:`prune_resolved_standdowns` can never
     release a plain issue number (it never "merges as a PR"); ageing them out
     keeps the ledger bounded. The empty-ledger fast path is a lock-free
     :meth:`EscalationLedgerBackend.read` (replacing the JSON path's
@@ -794,7 +705,7 @@ def prune_refuted_standdowns(
     the latch stays and the next pass retries.
 
     Selection keys on the **claim**, never on the absence of ``expires_at``: an
-    ``expires_at``-bearing claimed-escalation record is routinely keyed on a real
+    ``expires_at``-bearing legacy claimed-escalation record is routinely keyed on a real
     PR number, and its
     :attr:`~maestro.standdown_validity.StanddownClaim.ESCALATION_CLAIMED` claim
     asserts something the owed-act oracle does not answer — so the oracle reads it
@@ -936,8 +847,8 @@ def _fresh_handoff_message_id(
 
     A PR can be handed off again once its stand-down is released (a refuted
     release, or the CI-pending arm's RED release); reusing the base id would
-    merge both deliveries into one :meth:`MessageStore.get_thread` and stop
-    ``mark_read`` at the first match (#4390). The first delivery keeps the bare
+    merge both deliveries into one :meth:`MessageStore.get_thread` and let
+    ``mark_read_many`` flip both rows together (#4390). The first delivery keeps the bare
     :func:`_message_id`; repeats append ``-2``, ``-3``, … — still matching
     ``^handoff-<pr>-`` — probing at most :data:`_HANDOFF_ID_PROBE_CAP` ordinals.
     Past the cap the overflow id is returned unprobed (so a further repeat
@@ -957,119 +868,6 @@ def _fresh_handoff_message_id(
         pr_number, _HANDOFF_ID_PROBE_CAP, overflow,
     )
     return overflow
-
-
-def _latest_pr_head_sha(data_dir: Path, pr_number: int, n_cycles: int) -> str:
-    """Return the most recent recorded ``pr_head_sha`` for *pr_number*.
-
-    Scans the trailing *n_cycles* ``task_history.jsonl`` records in append
-    order for ``Remediate PR #<n>`` tasks matching *pr_number*, returning the
-    last non-empty ``pr_head_sha`` seen. Returns ``""`` when no matching record
-    carries a head SHA (legacy records, or none recorded one).
-    """
-    sha = ""
-    for task in _read_recent_task_tail(data_dir, n_cycles):
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        if pr_number_from_remediation_goal(goal) != pr_number:
-            continue
-        head = task.get("pr_head_sha")
-        if isinstance(head, str) and head:
-            sha = head
-    return sha
-
-
-def detect_unlanded_cure_handoff(
-    data_dir: Path,
-    *,
-    backend: EscalationLedgerBackend,
-    threshold: int = HANDOFF_STAMP_THRESHOLD,
-    n_cycles: int = HANDOFF_SCAN_CYCLES,
-    is_pr_merged: Callable[[int], bool] | None = None,
-    is_pr_settled: Callable[[int], bool] | None = None,
-    no_progress_laps: dict[int, int] | None = None,
-) -> UnlandedCureHandoff | None:
-    """Return the oldest unhanded-off unlanded-cure handoff, or ``None``.
-
-    By default consumes
-    :func:`~maestro.remediation_tracker.measure_unlanded_remediations` — the
-    git-merge-truth sensor — to find PRs stamped success/partial yet not merged
-    into ``main`` within the trailing *n_cycles* window (**gross** laps). Among
-    those whose cumulative lap count is ``>= threshold`` (the lap budget) and for
-    which **no ``pr_number``-keyed standdown is recorded**, returns the
-    lowest-numbered (oldest, per oldest-bug-first doctrine). Returns ``None``
-    when none qualify or all qualifying ones already have a standdown.
-
-    When *no_progress_laps* is supplied (proposal 089 step 5: the
-    progress-aware lap budget), it **replaces** the gross-lap sensor as the lap
-    counts — a ``{pr_number: consecutive_no_progress_laps}`` mapping from
-    :func:`~maestro.remediation_tracker.measure_no_progress_laps`. A PR that
-    clears a freshly-arrived blocker every lap (the healthy churn of a fast
-    main) never crosses the budget, while one grinding on identical observations
-    still does. Because that sensor does not itself consult git-merge-truth, a
-    candidate is also skipped when *is_pr_merged* reports it merged — so a merged
-    PR is never handed off for merge-or-close.
-
-    Unlike the pre-080 detector, a fresh head SHA on a still-unmerged PR does
-    **not** resurface a handoff: the standdown is keyed on ``pr_number`` alone,
-    so once a PR is handed up it stays silent across head changes until
-    :func:`prune_resolved_standdowns` clears it on a merged/closed verdict.
-
-    *is_pr_merged* is forwarded to the gross-lap sensor (and used as the merged
-    guard in progress-aware mode); leaving it ``None`` uses that function's
-    default git-merge-truth oracle.
-
-    *is_pr_settled* is the symmetric **settled** guard (proposal-less bug fix
-    for #2967): a candidate is skipped when it reports ``True`` — i.e. the PR is
-    merged **or** closed-unmerged — in *both* the gross-lap and progress-aware
-    branches, so it subsumes the merged-only *is_pr_merged* guard. This aligns
-    detection with :func:`prune_resolved_standdowns`, whose release predicate is
-    the same merged-or-closed ``is_pr_settled`` chokepoint: a PR Thomas closes in
-    response to the handoff is released *and* never re-handed-off, closing the
-    every-iteration re-knock where the merged-only guard let a closed PR resurface
-    a fresh merge-or-close message. Leaving it ``None`` preserves the pre-fix
-    merged-only behaviour (used by the tests that inject only *is_pr_merged*).
-
-    *backend* is the injected
-    :class:`EscalationLedgerBackend` the standdown-presence check reads through
-    (proposal 106); the lap sensors and head-SHA scan stay path-based on
-    *data_dir*. Pure read, zero SDK cost.
-    """
-    if threshold <= 0:
-        return None
-    if no_progress_laps is not None:
-        laps = no_progress_laps
-        merged_guard = is_pr_merged
-    else:
-        laps = measure_unlanded_remediations(
-            data_dir, n_cycles, is_pr_merged=is_pr_merged,
-        )
-        merged_guard = None
-    if not laps:
-        return None
-    standdowns = backend.read()
-    for pr_number in sorted(laps):
-        stamp_count = laps[pr_number]
-        if stamp_count < threshold:
-            continue
-        if pr_number in standdowns:
-            continue
-        # Symmetric settled guard (#2967): skip a merged OR closed-unmerged PR,
-        # mirroring prune_resolved_standdowns' merged-or-closed release. Applies
-        # in both the gross-lap and progress-aware branches and subsumes the
-        # merged-only merged_guard below.
-        if is_pr_settled is not None and is_pr_settled(pr_number):
-            continue
-        if merged_guard is not None and merged_guard(pr_number):
-            continue
-        head_sha = _latest_pr_head_sha(data_dir, pr_number, n_cycles)
-        return UnlandedCureHandoff(
-            pr_number=pr_number, head_sha=head_sha, stamp_count=stamp_count,
-        )
-    return None
 
 
 # Fixed character budget for the capability line :func:`deliver_handoff`
@@ -1192,65 +990,6 @@ def ci_pending_green_handoff_message(pr_number: int) -> str:
     )
 
 
-def _reality_refutation_message(pr_number: int, refute_count: int) -> str:
-    """Render the reality-refutation merge-or-close message addressed to Thomas."""
-    return (
-        f"Reality-refutation — I have asserted PR #{pr_number} resolved across "
-        f"{refute_count} consecutive audit cycles, but git-merge-truth shows it "
-        f"is still not merged into main. My narration cannot overrule git: only "
-        f"you can land it. Please merge PR #{pr_number} or close/retire it. I am "
-        f"standing down — no further remediation laps will be minted for this PR "
-        f"until it merges or closes."
-    )
-
-
-def _claimed_escalation_message_id(issue_number: int, delivered_at: str) -> str:
-    """Return the message id for an *issue_number* claimed-escalation knock.
-
-    Folds the delivery timestamp in as an epoch tag —
-    ``claimed-escalation-<issue>-<delivered_at>`` — so a re-escalation delivered
-    after :func:`prune_expired_standdowns` has aged the 30-day record out earns a
-    *distinct* id rather than colliding with the prior row. A collision would
-    break :meth:`~maestro.messaging.MessageStore.mark_read` (which stops at the
-    first id match) and conflate :meth:`~maestro.messaging.MessageStore.get_thread`
-    (which returns every row sharing the id). The unmodified ``#{issue_number}``
-    still names the issue in the message *content* — the handle rule 12
-    self-extinguishes on — so uniquifying the id does not weaken it. This mirrors
-    how :func:`_message_id` varies a PR handoff's id by ``head_sha``; a plain
-    issue has no head, so the delivery timestamp is its natural epoch.
-    """
-    return f"claimed-escalation-{issue_number}-{delivered_at}"
-
-
-def _claimed_escalation_message(issue_number: int, lap_count: int) -> str:
-    """Render the claimed-escalation merge-or-close message addressed to Thomas.
-
-    Names the issue as ``#{issue_number}`` so
-    :func:`~maestro.audit_checks.extract_issue_numbers` recovers it and rule 12
-    self-extinguishes the next cycle — the escalation verb becomes a delivered
-    knock rather than prose. *lap_count* is a lower bound: the caller passes the
-    finding's cite count, which :data:`~maestro.audit_checks.MAX_CITES_PER_FINDING`
-    clips at 5, so the prose says "at least ``lap_count``" rather than overstating
-    a precise figure the finding itself may have counted higher.
-
-    Unlike the sibling handoff/reality-refutation knocks — whose standdowns are
-    non-expiring and lift only on merge/close — this arm's standdown carries a
-    :data:`_CLAIMED_ESCALATION_EXPIRY` deadline and is also cleared by
-    :func:`prune_expired_standdowns`. So the suppression promise names that
-    time bound (derived from the constant, never a hard-coded figure that could
-    drift) alongside merge/close, rather than claiming an open-ended hold the
-    ledger does not actually honour for a PR left open past the deadline.
-    """
-    return (
-        f"Claimed-escalation — I stamped 'escalating' for #{issue_number} across "
-        f"at least {lap_count} partial remediation lap(s) but never sent the "
-        f"message that escalation promises. Sending it now: only you can land it. "
-        f"Please merge #{issue_number} or close/retire it. I am standing down — no "
-        f"further remediation laps will be minted for it for "
-        f"~{_CLAIMED_ESCALATION_EXPIRY.days} days or until it merges or closes."
-    )
-
-
 def _retirement_disposition_message_id(pr_number: int) -> str:
     """Return the disposition message id for a *pr_number* retirement handoff.
 
@@ -1292,224 +1031,6 @@ def _retirement_thomas_message(
     )
 
 
-def deliver_reality_refutation(
-    data_dir: Path,
-    pr_number: int,
-    refute_count: int,
-    *,
-    backend: EscalationLedgerBackend,
-    message_store: MessageStore | None = None,
-    now: str | None = None,
-) -> bool:
-    """Deliver one reality-refutation escalation for *pr_number*; return whether it did.
-
-    Proposal 088 Phase 2's actuator — the success-domain twin of
-    :func:`deliver_handoff`. When a git-grounded audit finding for *pr_number*
-    has been refuted across the threshold of consecutive cycles while git still
-    contradicts the claim, this hands the dispute **up** to Thomas exactly once
-    and records a durable ``pr_number``-keyed standdown in the same ledger, so
-    narration cannot overrule git indefinitely.
-
-    Inside one atomic :meth:`EscalationLedgerBackend.mutate` closure (the JSON
-    adapter's :func:`~maestro.fileutil.file_lock` span, or one ``BEGIN
-    IMMEDIATE`` transaction on SQLite): if a standdown is already recorded for
-    *pr_number*, returns ``False`` (no-op — the map is unchanged, so nothing is
-    written). Otherwise appends one merge-or-close
-    :class:`~maestro.messaging.Message` (``sender="maestro"``) to
-    ``messages.jsonl`` via a :class:`~maestro.messaging.MessageStore`, records the
-    durable standdown (with an empty ``head_sha`` — this escalation is keyed on
-    ``pr_number`` alone, not a head — plus the delivery timestamp), and returns
-    ``True``.
-
-    Reusing the shared ledger means the standdown both suppresses further
-    remediation minting (via :func:`has_standdown` / the ``escalation_bridge``
-    task gate) and is auto-released by :func:`prune_resolved_standdowns` — already
-    wired in :mod:`maestro.loop.pr_remediation` — when git shows the PR
-    merged/closed. The whole read-check-write runs inside one ``mutate`` closure,
-    so repeated calls are idempotent: only the first writes a message.
-
-    *backend* is the injected :class:`EscalationLedgerBackend` (proposal 106).
-    *message_store* lets a caller inject a store (tests); ``None`` builds one
-    rooted at *data_dir*. *now* injects the ISO timestamp; ``None`` stamps the
-    current UTC time.
-    """
-    def _apply(standdowns: dict[int, StanddownRecord]) -> bool:
-        if pr_number in standdowns:
-            return False
-        store = message_store if message_store is not None else MessageStore(
-            data_dir,
-        )
-        timestamp = now if now is not None else datetime.now(UTC).isoformat()
-        msg = Message(
-            message_id=f"reality-refutation-{pr_number}",
-            timestamp=timestamp,
-            sender="maestro",
-            content=_reality_refutation_message(pr_number, refute_count),
-            message_type="question",
-        )
-        store.save_message(msg)
-        # Seed the serviced set empty: record-time review threads (if any) are
-        # intentionally left un-serviced so each still earns one lap (#2798).
-        standdowns[pr_number] = {
-            "head_sha": "",
-            "delivered_at": timestamp,
-            "serviced_comment_ids": [],
-            "claim": "reality-refuted",
-        }
-        logger.info(
-            "escalation-bridge: delivered reality-refutation handoff to Thomas "
-            "for git-unmerged PR #%d (refuted x%d); standdown recorded",
-            pr_number,
-            refute_count,
-        )
-        return True
-
-    return backend.mutate(_apply)
-
-
-class ClaimedEscalationDelivery(NamedTuple):
-    """Outcome of a :func:`deliver_claimed_escalation` attempt.
-
-    ``delivered`` is bound to a *post-write re-read* of the standdown ledger, not
-    the send-call return: it is ``True`` only when a row keyed to the target
-    number is present on disk *after* the write attempt. This closes the same
-    null-act-stamps-success hole the ``mark_plan_obsolete`` re-read invariant
-    closes — record the re-read status, not the call return — so a failed or lost
-    row write cannot masquerade as a delivered escalation.
-
-    ``reason`` carries a bracketed diagnostic tag on the non-delivered paths and
-    is empty (``""``) on success:
-
-    * ``[already-stood-down]`` — the idempotent no-op: a standdown for the
-      number was already on record, so nothing was written or sent.
-    * ``[row-missing]`` — the message was sent but the post-write re-read found
-      no keyed row (a failed/lost write); ``delivered`` is ``False``, never a
-      silent success.
-    """
-
-    delivered: bool
-    reason: str
-
-
-def deliver_claimed_escalation(
-    data_dir: Path,
-    issue_number: int,
-    lap_count: int,
-    *,
-    backend: EscalationLedgerBackend,
-    message_store: MessageStore | None = None,
-    now: str | None = None,
-) -> ClaimedEscalationDelivery:
-    """Deliver one claimed-escalation knock for *issue_number*; return the outcome.
-
-    Proposal 090's actuator — the phantom-escalation (rule 12) completion arm.
-    When a ``partial`` remediation lap has narrated "escalating" for an
-    issue/PR number across the ≥2-lap threshold with no outbound message
-    referencing it, this *completes* the claimed escalation: it hands the
-    number up to Thomas exactly once and records a durable key-keyed standdown,
-    so the narration's promised action is delivered rather than re-litigated.
-    The delivered message names ``#{issue_number}`` so
-    :func:`~maestro.audit_checks.extract_issue_numbers` recovers it and rule 12
-    self-extinguishes the next cycle; its id folds the delivery timestamp in via
-    :func:`_claimed_escalation_message_id` so a re-escalation after
-    :func:`prune_expired_standdowns` ages the record out gets a distinct id.
-
-    Inside one atomic :meth:`EscalationLedgerBackend.mutate` closure (the JSON
-    adapter's :func:`~maestro.fileutil.file_lock` span, or one ``BEGIN
-    IMMEDIATE`` transaction on SQLite): if a standdown is already recorded for
-    *issue_number*, the closure makes no change and this returns
-    ``ClaimedEscalationDelivery(False, "[already-stood-down]")`` (no-op — nothing
-    is written). Otherwise it appends one merge-or-close
-    :class:`~maestro.messaging.Message` (``sender="maestro"``) via a
-    :class:`~maestro.messaging.MessageStore`, and records the durable standdown
-    with an empty ``head_sha``, an empty ``serviced_comment_ids``, the delivery
-    timestamp, and an ``expires_at`` of ``delivered_at +
-    _CLAIMED_ESCALATION_EXPIRY``.
-
-    **Delivery-truth bind.** ``delivered`` is not stamped from the ``mutate``
-    return: after the closure runs, the ledger is *re-read through the backend*
-    (:meth:`EscalationLedgerBackend.read`) and ``delivered`` is ``True`` only
-    when a row keyed to *issue_number* is present — matching the
-    ``deliver_handoff`` re-read bind and the record-time outcome-binding
-    discipline, now through the seam. A failed/lost row write yields
-    ``ClaimedEscalationDelivery(False, "[row-missing]")`` even though the message
-    was sent, never a silent success.
-
-    Rule 12 keys on :func:`~maestro.audit_checks.extract_issue_numbers`, which
-    can cite a plain issue rather than a PR. A standdown keyed on a plain issue
-    can never be released by :func:`prune_resolved_standdowns` (an issue never
-    "merges as a PR"), so this actuator's records carry ``expires_at`` and are
-    aged out by :func:`prune_expired_standdowns`, keeping the ledger bounded.
-
-    *backend* is the injected :class:`EscalationLedgerBackend` (proposal 106).
-    *message_store* lets a caller inject a store (tests); ``None`` builds one
-    rooted at *data_dir*. *now* injects the ISO timestamp; ``None`` stamps the
-    current UTC time; an injected *now* must be timezone-aware — a malformed or
-    naive value raises a ``ValueError`` naming the parameter before anything is
-    written (:func:`_require_aware_timestamp`). The write runs inside one
-    ``mutate`` closure, so repeated calls are idempotent: only the first writes
-    a message.
-    """
-    timestamp = now if now is not None else datetime.now(UTC).isoformat()
-    # Validate before the ``mutate`` closure runs, so a rejected timestamp
-    # writes neither a message nor a ledger row: a naive deadline would be
-    # dropped by the loader and leave an issue-keyed record no pruner can
-    # release (see :func:`_require_aware_timestamp`).
-    expires_at = (
-        _require_aware_timestamp(timestamp, "now") + _CLAIMED_ESCALATION_EXPIRY
-    ).isoformat()
-
-    def _apply(standdowns: dict[int, StanddownRecord]) -> bool:
-        if issue_number in standdowns:
-            return False
-        store = message_store if message_store is not None else MessageStore(
-            data_dir,
-        )
-        msg = Message(
-            message_id=_claimed_escalation_message_id(issue_number, timestamp),
-            timestamp=timestamp,
-            sender="maestro",
-            content=_claimed_escalation_message(issue_number, lap_count),
-            message_type="question",
-        )
-        store.save_message(msg)
-        # Seed the serviced set empty (#2798); carry the age-based expiry so the
-        # issue-keyed record is bounded even though the merge/close pruner can
-        # never release a plain issue number.
-        standdowns[issue_number] = {
-            "head_sha": "",
-            "delivered_at": timestamp,
-            "serviced_comment_ids": [],
-            "expires_at": expires_at,
-            "claim": "escalation-claimed",
-        }
-        return True
-
-    if not backend.mutate(_apply):
-        return ClaimedEscalationDelivery(False, "[already-stood-down]")
-    # Delivery-truth bind: re-read the ledger through the backend and confirm a
-    # row keyed to *issue_number* is present. Binding delivered to the re-read —
-    # not the mutate return — means a failed/lost row write is reported as a
-    # non-delivery ([row-missing]) rather than a phantom success, even though the
-    # message-send path already ran.
-    if issue_number not in backend.read():
-        logger.warning(
-            "escalation-bridge: claimed-escalation message sent for #%d but "
-            "no standdown row present on post-write re-read; reporting "
-            "not-delivered [row-missing]",
-            issue_number,
-        )
-        return ClaimedEscalationDelivery(False, "[row-missing]")
-    logger.info(
-        "escalation-bridge: delivered claimed-escalation handoff to Thomas "
-        "for #%d (narrated escalating x%d); standdown recorded (expires %s)",
-        issue_number,
-        lap_count,
-        expires_at,
-    )
-    return ClaimedEscalationDelivery(True, "")
-
-
 def deliver_handoff_cfg(
     config: Config,
     handoff: UnlandedCureHandoff,
@@ -1520,23 +1041,12 @@ def deliver_handoff_cfg(
     plan_lookup: Callable[[int], PlanCapability | None] | None = None,
     claim: StanddownClaim,
 ) -> bool:
-    """:func:`deliver_handoff` with the refuted-release budget already wired.
+    """:func:`deliver_handoff` with its ``data_dir`` derived from *config*.
 
     The config-aware door every production handoff site uses (proposal 135).
-    :func:`deliver_handoff` stays the mechanism — it takes a ``data_dir`` and an
-    explicit *release_cap*, so tests can drive it with any budget — while this
-    thin wrapper is the one place that derives both arguments from *config*:
-    ``config.memory_dir`` and the single-owner
-    :attr:`~maestro.config.Config.active_refutation_release_cap` (``0`` while
-    ``refutable_standdown_enabled`` is off, which skips the probe entirely).
-
-    Routing every site through here is what keeps the
-    ``StanddownRecord.refutation_releases`` projection honest: a new handoff site
-    that forgets to thread the budget by hand would silently write records that
-    never show how many times the PR's latch has already been taken back, and
-    the omission would be invisible — the field is
-    :class:`~typing.NotRequired`. Passing a config instead of a cap makes the
-    omission impossible to express.
+    :func:`deliver_handoff` stays the mechanism — it takes a ``data_dir``, so
+    tests can drive it with any directory — while this thin wrapper is the one
+    place that derives it from ``config.memory_dir``.
     """
     return deliver_handoff(
         config.memory_dir,
@@ -1545,7 +1055,6 @@ def deliver_handoff_cfg(
         message_store=message_store,
         now=now,
         plan_lookup=plan_lookup,
-        release_cap=config.active_refutation_release_cap,
         claim=claim,
     )
 
@@ -1559,7 +1068,6 @@ def deliver_handoff(
     now: str | None = None,
     plan_lookup: Callable[[int], PlanCapability | None] | None = None,
     message: str | None = None,
-    release_cap: int = 0,
     claim: StanddownClaim,
 ) -> bool:
     """Deliver *handoff* to Thomas exactly once; return whether it delivered.
@@ -1596,13 +1104,6 @@ def deliver_handoff(
     lookup returning ``None`` — leaves the message byte-identical to the generic
     merge-or-close text. The lookup runs only on the fresh-delivery path (after
     the standdown-presence check), so the idempotent no-op pays no plan read.
-
-    *release_cap* bounds the :func:`count_refutation_releases` probe stamped onto
-    the new record as ``refutation_releases`` (proposal 135), so a record written
-    after one or more refuted releases shows how many times this PR's latch has
-    already been taken back. It is inspection-only — the cap decision itself
-    reads the message ledger, never this field — and the default ``0`` skips the
-    probe entirely, leaving every existing caller byte-identical.
 
     *claim* is the premise the caller acted on, persisted as the record's
     ``claim`` (#4110). It is required, with no default, so a new caller cannot
@@ -1646,12 +1147,6 @@ def deliver_handoff(
             "serviced_comment_ids": [],
             "claim": claim.value,
         }
-        if release_cap > 0:
-            # Read-only projection of the durable withdrawal-message count, for
-            # inspection of a PR that has already been handed off and refuted.
-            record["refutation_releases"] = count_refutation_releases(
-                store, handoff.pr_number, cap=release_cap,
-            )
         standdowns[handoff.pr_number] = record
         logger.info(
             "escalation-bridge: delivered merge-or-close handoff to Thomas "
@@ -1688,8 +1183,7 @@ def deliver_retirement_disposition(
     Idempotency is keyed on the retirement disposition **itself** — whether the
     ``disposition-<pr>`` :class:`~maestro.messaging.Message` is already on record —
     not merely on a ``pr_number``-keyed standdown. A prior escalation deliverer
-    (:func:`deliver_handoff` / :func:`deliver_reality_refutation` /
-    :func:`deliver_claimed_escalation`) records a standdown but posts **no** on-PR
+    (:func:`deliver_handoff`) records a standdown but posts **no** on-PR
     comment; gating on standdown presence would let retirement proceed with the
     close-or-keep PR breadcrumb never landing. Gating on the disposition message
     instead guarantees the PR comment is posted exactly once per PR — regardless of
@@ -1730,8 +1224,7 @@ def deliver_retirement_disposition(
     read-check-post-write runs inside one ``mutate`` closure, so repeated calls
     are idempotent.
 
-    Every ``True`` return is bound to a post-write ledger re-read (mirroring
-    :func:`deliver_claimed_escalation`): if no ``pr_number`` row is present after
+    Every ``True`` return is bound to a post-write ledger re-read: if no ``pr_number`` row is present after
     the write, the delivery is reported not-delivered (``False``, fail-closed —
     the plan stays ``implemented`` for tend) rather than a phantom retirement.
     """
@@ -1812,8 +1305,7 @@ def deliver_retirement_disposition(
     # re-read — not the ``mutate`` result — means a silently dropped ledger
     # write is reported as a non-delivery (fail-closed: the plan stays
     # ``implemented`` so tend keeps servicing the PR) rather than a phantom
-    # retirement of a plan whose still-open PR has no standdown. Mirrors
-    # :func:`deliver_claimed_escalation`'s post-write ``[row-missing]`` bind.
+    # retirement of a plan whose still-open PR has no standdown.
     if pr_number not in backend.read():
         logger.warning(
             "escalation-bridge: retirement disposition delivered for PR #%d "
@@ -1831,8 +1323,7 @@ class UnwinnableRaceDelivery(NamedTuple):
     ``delivered`` is bound to a *post-write re-read* of the message thread, not
     the ``save_message`` return: it is ``True`` only when the
     ``unwinnable-race-<pr>`` thread is present on disk *after* the write attempt.
-    This mirrors :class:`ClaimedEscalationDelivery`'s re-read bind — record the
-    re-read status, not the call return — so a failed/lost message write cannot
+    This is a re-read bind — record the re-read status, not the call return — so a failed/lost message write cannot
     masquerade as a delivered escalation.
 
     Unlike every sibling deliverer this one writes **no** stand-down, so the PR
@@ -1906,13 +1397,12 @@ def _refutation_withdrawal_message_id(pr_number: int, release_index: int) -> str
     :func:`_retirement_disposition_message_id` and
     :func:`_unwinnable_race_message_id` already carry.
 
-    The 1-based *release_index* is folded in for the reason
-    :func:`_claimed_escalation_message_id` folds in ``delivered_at``: the same PR
+    The 1-based *release_index* is folded in because the same PR
     may be handed off and refuted more than once, and a bare
-    ``standdown-withdrawn-<pr>`` would collide across cycles — breaking
-    :meth:`~maestro.messaging.MessageStore.mark_read` (which stops at the first
-    id match) and conflating :meth:`~maestro.messaging.MessageStore.get_thread`
-    (which returns every row sharing the id). That per-release distinctness is
+    ``standdown-withdrawn-<pr>`` would collide across cycles — conflating
+    :meth:`~maestro.messaging.MessageStore.get_thread` (which returns every row
+    sharing the id, so :meth:`~maestro.messaging.MessageStore.mark_read_many`
+    would flip them together). That per-release distinctness is
     also what lets :func:`count_refutation_releases` use the durable message
     ledger as the release counter.
     """
@@ -2005,10 +1495,8 @@ def count_refutation_releases(
 
     Counting the *messages* rather than a field on the stand-down record is the
     point: the release itself **deletes** that record, so any counter stamped on
-    it is destroyed by the very event it counts, while ``messages.jsonl`` is
-    append-only and survives every release. (:attr:`StanddownRecord`'s
-    ``refutation_releases`` is a read-only projection of this count for
-    inspection, never the authority.)
+    it would be destroyed by the very event it counts, while ``messages.jsonl``
+    is append-only and survives every release.
     """
     seen = 0
     for index in range(1, cap + 1):
@@ -2037,7 +1525,6 @@ def deliver_unwinnable_race(
     exactly once — a heads-up, not a give-up.
 
     Unlike every sibling deliverer (:func:`deliver_handoff`,
-    :func:`deliver_reality_refutation`, :func:`deliver_claimed_escalation`,
     :func:`deliver_retirement_disposition`), this writes **no** stand-down: the
     PR is never muted, so the loop keeps re-entering the race after the human is
     told. Idempotency therefore lives entirely in the message thread —
@@ -2062,8 +1549,7 @@ def deliver_unwinnable_race(
     **Delivery-truth bind.** ``delivered`` is not stamped from the
     ``save_message`` return: after the closure runs the thread is *re-read from
     disk* and ``delivered`` is ``True`` only when the ``unwinnable-race-<pr>``
-    thread is present — matching :class:`ClaimedEscalationDelivery`'s re-read
-    bind. A failed/lost write yields
+    thread is present — a re-read bind. A failed/lost write yields
     ``UnwinnableRaceDelivery(False, "[message-missing]")`` even though the send
     path ran, never a silent success.
 

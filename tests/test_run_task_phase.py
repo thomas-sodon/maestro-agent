@@ -5,18 +5,19 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from maestro.agent import MaestroAgent
 from maestro.audit_checks import classify_task_shape
-from maestro.consciousness import PendingPRRequest
 from maestro.escalation_bridge import has_standdown
 from maestro.loop.pr_remediation import PrRemediationController
+from maestro.loop_state import DequeuedUserRequest, PendingPRRequest
 from maestro.memory import TaskRecord
 from maestro.pr_ledger import PRLedger
 from maestro.pr_remediation_state import PrRemediationState
+from maestro.prompts.defaults import EVOLVE_FROZEN_NOTICE, TASK_NO_PLAN_FILING_NOTICE
 from maestro.remediation_tracker import (
     MERGE_BLOCK_BEHIND_MAIN,
     MERGE_BLOCK_CONFLICTING,
@@ -26,6 +27,7 @@ from maestro.remediation_tracker import (
 )
 from maestro.task_queue import QueuedTask
 from maestro.vcs import PrMergeState, VCSError
+from tests.test_loop_state_helpers import save_loop_state
 
 
 @pytest.mark.asyncio
@@ -33,12 +35,12 @@ async def test_run_task_phase_drains_user_request_first(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["user goal one"]
     model.pending_pr_requests = [
         PendingPRRequest(directive="pr goal", pr_branch="maestro/evolve/p1"),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
@@ -48,19 +50,89 @@ async def test_run_task_phase_drains_user_request_first(
     args, kwargs = agent.run.await_args
     assert args[0] == "user goal one"
     assert kwargs["source"] == "external"
-    assert kwargs["context"] == "external"
+    assert kwargs["context"].startswith("external\n\n")
     assert kwargs["linked_question"] is None
     # User-request drain forwards ``pr_branch=None``.
     assert kwargs["pr_branch"] is None
 
     # Source FIFO was drained head-first BEFORE run() — verify with the
     # post-run on-disk state.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_user_requests == []
     assert after.pending_pr_requests == [
         PendingPRRequest(directive="pr goal", pr_branch="maestro/evolve/p1"),
     ]
     assert [q.task_id for q in agent.task_queue.load()] == ["q1"]
+
+
+async def _external_task_context(agent) -> tuple[str, str]:  # type: ignore[no-untyped-def]
+    """Drain one operator instruction and return the ``(goal, context)``
+    ``_run_task_phase`` hands ``run()``."""
+    model = agent.loop_state.load()
+    model.pending_user_requests = ["use your evolution capabilities"]
+    save_loop_state(agent.loop_state, model)
+    agent.run = AsyncMock()  # type: ignore[method-assign]
+
+    await agent._run_task_phase()
+
+    agent.run.assert_awaited_once()
+    args, kwargs = agent.run.await_args
+    return args[0], kwargs["context"]
+
+
+@pytest.mark.asyncio
+async def test_run_task_phase_external_task_context_states_no_plan_filing(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    """An operator-instruction task is told it cannot file an evolution plan,
+    on the advisory ``context`` channel only — the goal is untouched (#4759)."""
+    agent = make_agent()
+
+    goal, context = await _external_task_context(agent)
+
+    assert goal == "use your evolution capabilities"
+    assert context.startswith("external")
+    assert context != "external"
+    assert TASK_NO_PLAN_FILING_NOTICE in context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evolve_every", "implementation_enabled"),
+    [(0, True), (5, False)],
+    ids=["evolve-every-zero", "implementation-disabled"],
+)
+async def test_run_task_phase_external_task_context_states_evolve_frozen(
+    make_agent,  # type: ignore[no-untyped-def]
+    evolve_every: int,
+    implementation_enabled: bool,
+) -> None:
+    """Under the freeze an external task's context says the evolve path is
+    frozen, so it does not self-implement on a ``maestro/evolve/*`` branch
+    (#4759)."""
+    agent = make_agent()
+    agent.config.loop_evolve_every = evolve_every
+    agent.config.loop_implementation_enabled = implementation_enabled
+
+    goal, context = await _external_task_context(agent)
+
+    assert goal == "use your evolution capabilities"
+    assert "frozen" in context.lower()
+    assert EVOLVE_FROZEN_NOTICE in context
+
+
+@pytest.mark.asyncio
+async def test_run_task_phase_external_task_context_omits_frozen_when_live(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    """With both evolve flags live the frozen sentence is absent (#4759)."""
+    agent = make_agent()
+    agent.config.loop_evolve_every = 5
+    agent.config.loop_implementation_enabled = True
+
+    _goal, context = await _external_task_context(agent)
+
+    assert "frozen" not in context.lower()
 
 
 def _open_pr_state(number: int, head_ref: str) -> PrMergeState:
@@ -113,9 +185,9 @@ async def test_run_task_phase_user_pr_message_routes_to_remediation(
     )
     memory_dir = agent.config.memory_dir
     _seed_pr_suppressions(memory_dir, mem_fs, 2884, "sha1")
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2884 has unresolved comments"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -146,9 +218,9 @@ async def test_run_task_phase_user_pr_message_flag_off_generic_path(
     )
     memory_dir = agent.config.memory_dir
     _seed_pr_suppressions(memory_dir, mem_fs, 2884, "sha1")
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2884 has unresolved comments"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -177,9 +249,9 @@ async def test_run_task_phase_user_pr_message_settled_pr_generic_path(
     )
     memory_dir = agent.config.memory_dir
     _seed_pr_suppressions(memory_dir, mem_fs, 2884, "sha1")
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2884 has unresolved comments"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -203,9 +275,9 @@ async def test_run_task_phase_user_message_without_pr_generic_path(
     agent.evolution.code_host.get_open_evolution_pr_states = MagicMock(
         return_value={},
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["please improve the journal formatting"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -222,13 +294,13 @@ async def test_run_task_phase_falls_through_to_pr_request(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="pr goal alpha", pr_branch="maestro/evolve/p2",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
@@ -242,10 +314,35 @@ async def test_run_task_phase_falls_through_to_pr_request(
     # PR-remediation drain forwards the entry's ``pr_branch``.
     assert kwargs["pr_branch"] == "maestro/evolve/p2"
 
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
     # Queue not touched — PR request popped first.
     assert [q.task_id for q in agent.task_queue.load()] == ["q1"]
+
+
+@pytest.mark.asyncio
+async def test_run_task_phase_pr_request_under_freeze_carries_no_notice(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    """A PR-remediation drain fixes its own evolve branch, so the frozen
+    notice (which forbids that) is never attached to it (#4759)."""
+    agent = make_agent()
+    agent.config.loop_evolve_every = 0
+    agent.config.loop_implementation_enabled = False
+    model = agent.loop_state.load()
+    model.pending_pr_requests = [
+        PendingPRRequest(
+            directive="pr goal alpha", pr_branch="maestro/evolve/p2",
+        ),
+    ]
+    save_loop_state(agent.loop_state, model)
+    agent.run = AsyncMock()  # type: ignore[method-assign]
+
+    await agent._run_task_phase()
+
+    agent.run.assert_awaited_once()
+    _args, kwargs = agent.run.await_args
+    assert kwargs["context"] == "external"
 
 
 @pytest.mark.asyncio
@@ -254,9 +351,9 @@ async def test_run_task_phase_pr_request_with_none_branch(
 ) -> None:
     """A legacy-shaped PR entry (no pr_branch) forwards ``pr_branch=None``."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [PendingPRRequest(directive="legacy pr goal")]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -289,14 +386,14 @@ async def test_run_task_phase_drains_multi_kb_pr_goal_intact(
         "## Remediation Guidance\n"
         "Branch: maestro/evolve/ep42\n"
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=rich_goal,
             pr_branch="maestro/evolve/ep42",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -317,8 +414,6 @@ async def test_run_task_phase_falls_through_to_queue_head(
             task_id="first",
             goal="explore the codebase",
             linked_question="What am I?",
-            workspace_moment_id="cm-77",
-            workspace_item_ids=["wi-1", "wi-2"],
         ),
         QueuedTask(task_id="second", goal="other"),
     ])
@@ -334,10 +429,6 @@ async def test_run_task_phase_falls_through_to_queue_head(
     assert kwargs["linked_question"] == "What am I?"
     # Queue-head drain forwards ``pr_branch=None``.
     assert kwargs["pr_branch"] is None
-    # The conscious-access citation (proposal 130) on the popped head is
-    # forwarded to ``run`` so it rides onto the completed TaskRecord.
-    assert kwargs["workspace_moment_id"] == "cm-77"
-    assert kwargs["workspace_item_ids"] == ["wi-1", "wi-2"]
 
     remaining = agent.task_queue.load()
     assert [q.task_id for q in remaining] == ["second"]
@@ -386,9 +477,8 @@ async def test_run_task_phase_premise_report_does_not_flip_recorded_shape(
 
     Regression: the report boilerplate contains the word "create", which
     ``classify_task_shape`` matches as ``construction``. Were the report
-    concatenated into the recorded ``goal``, the goal-shape sensors
-    (``format_task_shape_summary`` / ``predict_task_outcome``, both keyed on
-    ``TaskRecord.goal``) would durably misclassify affected tasks. Routing it
+    concatenated into the recorded ``goal``, the goal-shape sensor
+    (``predict_task_outcome``, keyed on ``TaskRecord.goal``) would durably misclassify affected tasks. Routing it
     through ``context`` keeps the recorded goal — and its classified shape —
     unchanged.
     """
@@ -447,14 +537,14 @@ async def test_run_task_phase_no_premise_report_for_pr_request(
     ``source == "self_directed"`` guard leaves external goals untouched.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Fix maestro/does_not_exist.py",
             pr_branch="maestro/evolve/p9",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -504,17 +594,16 @@ async def test_run_task_phase_owned_lineage_routes_as_remediation(
     control back to task generation, where the ``wip_primacy`` gate would name
     the same PR anyway. A CONFLICTING lineage with prior ``partial`` laps that
     passes ``dequeue_gates`` now routes straight through to ``run`` — no
-    ``next_task_directive`` write and no early return."""
+    early return."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = ""
-    model.pending_pr_requests = [
+    model_loop = agent.loop_state.load()
+    model_loop.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: resolve conflicts",
             pr_branch="maestro/evolve/p2727",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model_loop)
     agent._pr_remediation.dequeue_gates = AsyncMock(  # type: ignore[method-assign]
         return_value=False,
     )
@@ -538,9 +627,8 @@ async def test_run_task_phase_owned_lineage_routes_as_remediation(
     args, kwargs = agent.run.await_args
     assert args[0] == "Remediate PR #2727: resolve conflicts"
     assert kwargs["source"] == "external"
-    after = agent.consciousness.load_self_model()
-    assert after.pending_pr_requests == []
-    assert after.next_task_directive == ""
+    after_loop = agent.loop_state.load()
+    assert after_loop.pending_pr_requests == []
 
 
 @pytest.mark.asyncio
@@ -559,11 +647,22 @@ async def test_run_task_phase_noop_when_no_runnable_work(
 async def test_run_task_phase_skips_whitespace_only_goal(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A pending request that is whitespace-only is drained but not executed."""
+    """A drained request that is whitespace-only is not executed.
+
+    ``loop_state.json`` normalisation drops blank entries on write, so the
+    guard is reached only through the dequeue door; stub it to hand one back.
+    """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
-    model.pending_user_requests = ["   "]
-    agent.consciousness.save_self_model(model)
+    model = agent.loop_state.load()
+    model.pending_user_requests = ["queued"]
+    save_loop_state(agent.loop_state, model)
+    real_dequeue = agent.loop_state.dequeue_user_request
+
+    def _blank() -> DequeuedUserRequest:
+        real_dequeue()
+        return DequeuedUserRequest(request="   ", source_message_id=None)
+
+    agent.loop_state.dequeue_user_request = _blank  # type: ignore[method-assign]
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
@@ -571,7 +670,7 @@ async def test_run_task_phase_skips_whitespace_only_goal(
     agent.run.assert_not_awaited()
     # The whitespace-only request was still drained off the FIFO so the next
     # iteration doesn't keep stalling on it.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_user_requests == []
 
 
@@ -581,9 +680,9 @@ async def test_run_task_phase_persists_drain_before_run(
 ) -> None:
     """A crash inside ``run()`` must not let the same goal re-fire."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["urgent thing"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     seen_during_run: list[list[str]] = []
 
@@ -591,7 +690,7 @@ async def test_run_task_phase_persists_drain_before_run(
         # Read the persisted self-model from inside run() to confirm the
         # drain landed before execution started.
         seen_during_run.append(
-            list(agent.consciousness.load_self_model().pending_user_requests),
+            list(agent.loop_state.load().pending_user_requests),
         )
         raise RuntimeError("boom")
 
@@ -601,7 +700,7 @@ async def test_run_task_phase_persists_drain_before_run(
         await agent._run_task_phase()
 
     assert seen_during_run == [[]]
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_user_requests == []
 
 
@@ -609,9 +708,9 @@ def test_has_runnable_work_true_for_user_request(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["x"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     assert agent._has_runnable_work() is True
 
 
@@ -619,9 +718,9 @@ def test_has_runnable_work_true_for_pr_request(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [PendingPRRequest(directive="fix pr")]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     assert agent._has_runnable_work() is True
 
 
@@ -707,78 +806,29 @@ def test_phase_will_run_run_task_skipped_under_budget_throttle(
 async def test_run_loop_fires_run_task_each_iteration_with_pending_user_request(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A queued user request must execute even when task_every cadence forbids generate_task."""
+    """A queued user request executes on every iteration, whatever the task_every cadence."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["urgent goal"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock()  # type: ignore[method-assign]
     agent.run = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    # task_every=999 ensures generate_task is NOT called on the single
-    # iteration; run_task must still fire because pending_user_requests
-    # has content.
+    # run_task must fire on the single iteration because
+    # pending_user_requests has content, whatever the task_every cadence.
     await agent.run_loop(
         interval=0, max_iters=1, task_every=999, evolve_every=999,
     )
 
-    agent.generate_task.assert_not_called()
     agent.run.assert_awaited_once()
     args, _ = agent.run.await_args
     assert args[0] == "urgent goal"
-
-
-@pytest.mark.asyncio
-async def test_run_task_phase_forwards_queued_acceptance_criteria(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """A queued task carrying ``acceptance_criteria`` must forward them into
-    ``MaestroAgent.run`` so the criteria-anchored outcome-classification path
-    (``_assess_criteria_outcome``) is reachable from the only production task
-    entry point. Without this forwarding the criteria gate is dead code at
-    runtime — exactly the regression this test pins down."""
-    agent = make_agent()
-    criteria = [
-        "Feature X is implemented in module.py",
-        "Tests cover all new branches",
-    ]
-    agent.task_queue.save([
-        QueuedTask(
-            task_id="crit-1",
-            goal="implement feature X",
-            acceptance_criteria=criteria,
-        ),
-    ])
-    agent.run = AsyncMock()  # type: ignore[method-assign]
-
-    await agent._run_task_phase()
-
-    agent.run.assert_awaited_once()
-    _args, kwargs = agent.run.await_args
-    assert kwargs["acceptance_criteria"] == criteria
-    assert kwargs["source"] == "self_directed"
-
-
-def test_run_task_phase_references_acceptance_criteria_in_source() -> None:
-    """Static guard: ``_run_task_phase`` must mention ``acceptance_criteria``
-    in its body. The criteria-anchored classification path in ``agent.run()``
-    is only reachable in production when ``_run_task_phase`` forwards the
-    kwarg. This guard pins the plumbing in place against silent regressions
-    (the original defect was exactly this kwarg going missing)."""
-    src = inspect.getsource(MaestroAgent._run_task_phase)
-    assert "acceptance_criteria" in src, (
-        "_run_task_phase has no acceptance_criteria reference — "
-        "the criteria-anchored outcome path added to agent.run() is "
-        "unreachable from the only production task entry point."
-    )
 
 
 @pytest.mark.asyncio
@@ -811,14 +861,14 @@ async def test_remediation_no_commit_records_noop(
     """A PR remediation that leaves the branch HEAD unchanged is a no-op,
     regardless of the LLM's success-framed summary (#2440)."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Identical HEAD before/after → the remediation committed nothing.
     agent._vcs.rev_parse = MagicMock(return_value="samehash")
     agent.run = AsyncMock(  # type: ignore[method-assign]
@@ -842,14 +892,14 @@ async def test_remediation_with_commit_records_non_noop(
     """A remediation that advances the branch HEAD defers to the free-text
     no-op classifier; a substantive summary records a non-no-op (#2440)."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # The pre-execution merge-block and stand-down gates are exercised
     # separately; neutralise them here so their head-resolution does not consume
     # the ``rev_parse`` side_effect sized for the post-run HEAD-advance check.
@@ -889,14 +939,14 @@ async def test_remediation_no_commit_trips_gate_and_escalates(
     agent = make_agent()
     # Pre-seed one no-op so this run trips the (threshold-2) gate.
     agent.remediation_tracker.record_outcome(55, noop=True)
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._vcs.rev_parse = MagicMock(return_value="samehash")
     agent.run = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(
@@ -926,14 +976,14 @@ async def test_remediation_malformed_pr_header_skips_recording(
     """A directive starting with the remediation prefix but with no parseable
     PR number records nothing (defensive guard) (#2440)."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #notanumber: stuff",
             pr_branch="maestro/evolve/epx",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._vcs.rev_parse = MagicMock(return_value="h")
     agent.run = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(
@@ -1369,14 +1419,14 @@ async def test_pr_gate_skips_on_behind_main(
     spend: a zero-cost no-op is recorded, the repetition tracker counts it,
     and the named BEHIND_MAIN blocker is escalated — ``run`` is never called."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Branch is two commits behind origin/main → classify → BEHIND_MAIN.
     agent._vcs.commits_ahead_behind.return_value = (0, 2)
     agent.run = AsyncMock()  # type: ignore[method-assign]
@@ -1402,7 +1452,7 @@ async def test_pr_gate_skips_on_behind_main(
     assert "[merge-block]" in (tasks[0].key_findings or "")
     assert MERGE_BLOCK_BEHIND_MAIN in (tasks[0].key_findings or "")
     # The PR request was drained and not re-added.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -1415,14 +1465,14 @@ async def test_pr_gate_awaiting_push_runnable(
     request stays runnable — the lap reaches ``run`` instead of being skipped at
     zero cost, and no ``[merge-block]`` no-op is recorded."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Same probe state as the flag-off case: current vs origin/main, three
     # local-only commits not yet pushed → AWAITING_PUSH.
     agent._vcs.commits_ahead_behind.side_effect = [(0, 0), (3, 0)]
@@ -1476,14 +1526,14 @@ async def test_pr_gate_skips_on_branch_resolved_costume(
             source="external",
             key_findings="Resolved on branch, awaiting tend push",
         ))
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Clean host state → merge-block gate passes through (NONE) so the
     # branch-resolved gate downstream is reached.
     agent._vcs.commits_ahead_behind.return_value = (0, 0)
@@ -1503,7 +1553,7 @@ async def test_pr_gate_skips_on_branch_resolved_costume(
     assert "[branch-resolved]" in (tasks[-1].key_findings or "")
     assert tasks[-1].outcome == "partial"
     # The PR request was drained and not re-added.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -1514,14 +1564,14 @@ async def test_pr_gate_proceeds_on_conflicting(
     """A genuinely conflicting PR is NOT gated — the LLM remediation must run
     to resolve the conflict, so the gate returns control to the normal path."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._vcs.commits_ahead_behind.return_value = (0, 0)
     agent.evolution._host.get_open_evolution_pr_states.return_value = {
         "maestro/evolve/ep55": _pr_state(
@@ -1634,14 +1684,14 @@ async def test_pr_gate_proceeds_when_pr_already_merged(
     """When the host reports the PR merged, the probe reports it landed, so the
     gate does not fire and the normal (drain) path proceeds."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #55: fix it",
             pr_branch="maestro/evolve/ep55",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.evolution._host.is_pr_merged.return_value = True
     agent.run = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(
@@ -1707,14 +1757,14 @@ async def test_pr_gate_behind_main_opens_no_sdk_session(
     escalation is routed, and a no-op ``TaskRecord`` is persisted and counted —
     no budget is spent re-doing work Tend PR owns."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #91: fix CI",
             pr_branch="maestro/evolve/ep91",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Branch trails origin/main by four commits → classify → BEHIND_MAIN.
     agent._vcs.commits_ahead_behind.return_value = (0, 4)
     create_session = AsyncMock()
@@ -1763,14 +1813,14 @@ async def test_pr_gate_actionable_reason_opens_sdk_session(
     the session entry point, with no zero-cost no-op recorded and no
     escalation."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #91: fix CI",
             pr_branch="maestro/evolve/ep91",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Even with origin/main and pushed, but CI reports failure → classify
     # CI_FAILING, an actionable reason the LLM must remediate.
     agent._vcs.commits_ahead_behind.return_value = (0, 0)
@@ -1869,39 +1919,6 @@ def _failed_branch_record(outcome: str) -> TaskRecord:
 
 
 @pytest.mark.asyncio
-async def test_queue_head_naming_failed_branch_is_not_run(
-    make_agent,  # type: ignore[no-untyped-def]
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A popped head re-attacking a failed branch is dropped, not run (#4049).
-
-    The generation-time gate only skips curation; the pop is the door the
-    costly re-attempt actually passes through, so it must refuse there.
-    """
-    agent = make_agent()
-    agent.memory.record_task(_failed_branch_record("partial"))
-    agent.task_queue.save([
-        QueuedTask(task_id="q1", goal="Finish maestro/task/16db56580b86: wire X"),
-    ])
-    agent.run = AsyncMock()  # type: ignore[method-assign]
-    activations: list[dict[str, str]] = []
-    monkeypatch.setattr(
-        "maestro.task_gates.audit_checks.log_gate_activation",
-        lambda _backend, **kwargs: activations.append(kwargs),
-    )
-
-    await agent._run_task_phase()
-
-    agent.run.assert_not_awaited()
-    assert agent.task_queue.load() == []
-    assert len(activations) == 1
-    assert activations[0]["gate"] == "no_repeat_failed_branch_target"
-    assert activations[0]["action"] == "rejected"
-    events = agent.journal.read_recent_events(5)
-    assert events[-1].triggered_by == "no_repeat_failed_branch_target_gate"
-
-
-@pytest.mark.asyncio
 async def test_queue_head_naming_successful_branch_still_runs(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
@@ -1926,10 +1943,8 @@ async def test_queue_head_naming_successful_branch_still_runs(
 
 
 def _interleave(agent, mutate):  # type: ignore[no-untyped-def]
-    """Commit a second writer's edit via the blind door, as Telegram would."""
-    other = agent.consciousness.load_self_model()
-    mutate(other)
-    agent.consciousness.save_self_model(other)
+    """Commit a second writer's edit to the live loop state, as Telegram would."""
+    agent.loop_state.mutate(mutate)
 
 
 @pytest.mark.asyncio
@@ -1937,10 +1952,10 @@ async def test_run_task_phase_user_dequeue_preserves_concurrent_writes(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["first"]
-    agent.consciousness.save_self_model(model)
-    real_load = agent.consciousness.load_self_model
+    save_loop_state(agent.loop_state, model)
+    real_load = agent.loop_state.load
     fired: list[bool] = []
 
     def _load_then_interleave():  # type: ignore[no-untyped-def]
@@ -1950,20 +1965,18 @@ async def test_run_task_phase_user_dequeue_preserves_concurrent_writes(
 
             def _add(m):  # type: ignore[no-untyped-def]
                 m.pending_user_requests.append("second")
-                m.next_task_directive = "d"
 
             _interleave(agent, _add)
         return snapshot
 
-    agent.consciousness.load_self_model = _load_then_interleave  # type: ignore[method-assign]
+    agent.loop_state.load = _load_then_interleave  # type: ignore[method-assign]
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
 
-    agent.consciousness.load_self_model = real_load  # type: ignore[method-assign]
+    agent.loop_state.load = real_load  # type: ignore[method-assign]
     after = real_load()
     assert after.pending_user_requests == ["second"]
-    assert after.next_task_directive == "d"
     agent.run.assert_awaited_once()
     assert agent.run.await_args.args[0] == "first"
 
@@ -1973,10 +1986,10 @@ async def test_run_task_phase_user_dequeue_already_drained_yields(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["first"]
-    agent.consciousness.save_self_model(model)
-    agent.consciousness.dequeue_user_request = MagicMock(  # type: ignore[method-assign]
+    save_loop_state(agent.loop_state, model)
+    agent.loop_state.dequeue_user_request = MagicMock(  # type: ignore[method-assign]
         return_value=None,
     )
     agent.run = AsyncMock()  # type: ignore[method-assign]
@@ -1987,9 +2000,9 @@ async def test_run_task_phase_user_dequeue_already_drained_yields(
 
 
 def _seed_pr_queue(agent):  # type: ignore[no-untyped-def]
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [PendingPRRequest("a", "b1")]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._pr_remediation.dequeue_gates = AsyncMock(  # type: ignore[method-assign]
         return_value=False,
     )
@@ -2010,7 +2023,6 @@ async def test_run_task_phase_pr_dequeue_preserves_concurrent_writes(
     def _unheld(queue, index, _recent):  # type: ignore[no-untyped-def]
         def _add(m):  # type: ignore[no-untyped-def]
             m.pending_pr_requests.append(PendingPRRequest("c", "b2"))
-            m.next_task_directive = "d"
 
         _interleave(agent, _add)
         return 0
@@ -2019,9 +2031,8 @@ async def test_run_task_phase_pr_dequeue_preserves_concurrent_writes(
 
     await agent._run_task_phase()
 
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == [PendingPRRequest("c", "b2")]
-    assert after.next_task_directive == "d"
     agent.run.assert_awaited_once()
     assert agent.run.await_args.args[0] == "a"
 
@@ -2046,7 +2057,7 @@ async def test_run_task_phase_pr_dequeue_selected_entry_gone_yields_slot(
     await agent._run_task_phase()
 
     agent.run.assert_not_awaited()
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == [PendingPRRequest("c", "b2")]
     assert agent._consecutive_remediation == streak
 
@@ -2077,16 +2088,15 @@ def test_request_drains_never_blind_save_self_model(owner: type, method: str) ->
 # --- proposal 157 W1: stream requests -----------------------------------------
 
 
-
 @pytest.mark.asyncio
 async def test_unprefixed_request_passes_none_and_routes(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
     agent.config.user_pr_message_remediation_enabled = True
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["fix the parser"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
     agent._pr_remediation.route_user_pr_message = MagicMock(  # type: ignore[method-assign]
         return_value=None,
@@ -2116,11 +2126,92 @@ async def test_pr_request_passes_no_stream_id(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [PendingPRRequest(directive="stream:acme-tool pr goal")]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     await agent._run_task_phase()
 
     assert "stream_id" not in agent.run.await_args.kwargs
+
+
+def _capture_reply_to(agent):  # type: ignore[no-untyped-def]
+    seen: list[str | None] = []
+
+    async def _run(*_a, **_k):  # type: ignore[no-untyped-def]
+        seen.append(agent.executor._message_reply_to)
+
+    agent.run = _run  # type: ignore[method-assign]
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_user_request_task_threads_tool_messages(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    from maestro.loop_state import UserRequestSource
+
+    agent = make_agent()
+    model = agent.loop_state.load()
+    model.pending_user_requests = ["do A"]
+    model.user_request_sources = [UserRequestSource("do A", "m1")]
+    save_loop_state(agent.loop_state, model)
+    seen = _capture_reply_to(agent)
+    with patch("maestro.agent.finish_task_phase", AsyncMock()):
+        await agent._run_task_phase()
+    assert seen == ["m1"]
+    assert agent.executor._message_reply_to is None
+    assert agent.loop_state.load().user_request_sources == []
+
+
+@pytest.mark.asyncio
+async def test_reply_to_cleared_after_run_and_on_raise(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    from maestro.loop_state import UserRequestSource
+
+    agent = make_agent()
+    model = agent.loop_state.load()
+    model.pending_user_requests = ["do A"]
+    model.user_request_sources = [UserRequestSource("do A", "m1")]
+    save_loop_state(agent.loop_state, model)
+    seen: list[str | None] = []
+
+    async def _raise(*_a, **_k):  # type: ignore[no-untyped-def]
+        seen.append(agent.executor._message_reply_to)
+        raise RuntimeError("boom")
+
+    agent.run = _raise  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await agent._run_task_phase()
+    assert seen == ["m1"]
+    assert agent.executor._message_reply_to is None
+
+
+@pytest.mark.asyncio
+async def test_pr_request_task_tool_messages_unthreaded(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    agent = make_agent()
+    model = agent.loop_state.load()
+    model.pending_pr_requests = [PendingPRRequest(directive="legacy pr goal")]
+    save_loop_state(agent.loop_state, model)
+    seen = _capture_reply_to(agent)
+    with patch("maestro.agent.finish_task_phase", AsyncMock()):
+        await agent._run_task_phase()
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_legacy_string_user_request_runs_unthreaded(
+    make_agent,  # type: ignore[no-untyped-def]
+) -> None:
+    agent = make_agent()
+    model = agent.loop_state.load()
+    model.pending_user_requests = ["legacy goal"]
+    save_loop_state(agent.loop_state, model)
+    seen = _capture_reply_to(agent)
+    with patch("maestro.agent.finish_task_phase", AsyncMock()):
+        await agent._run_task_phase()
+    assert seen == [None]

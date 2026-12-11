@@ -10,6 +10,7 @@ import pytest
 
 from maestro.sdk import (
     IterationUsage,
+    QueryOptions,
     QueryUsage,
     _log_sdk_call,
     clear_usage_sink,
@@ -17,6 +18,7 @@ from maestro.sdk import (
     set_usage_sink,
     write_iteration_usage,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 if TYPE_CHECKING:
     from maestro.agent import MaestroAgent
@@ -526,7 +528,6 @@ class TestAgentOnQueryUsage:
         agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
         agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
         agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-        agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
         agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
         agent.evolve = AsyncMock()  # type: ignore[method-assign]
         agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -550,7 +551,6 @@ class TestAgentOnQueryUsage:
         agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
         agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
         agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-        agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
         agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
         agent.evolve = AsyncMock()  # type: ignore[method-assign]
 
@@ -625,7 +625,6 @@ class TestAgentOnQueryUsage:
         agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
         agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
         agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-        agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
         agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
         agent.evolve = AsyncMock()  # type: ignore[method-assign]
         agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -653,7 +652,6 @@ class TestAgentOnQueryUsage:
         agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
         agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
         agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-        agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
         agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
         agent.evolve = AsyncMock()  # type: ignore[method-assign]
         agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -789,7 +787,7 @@ class TestSessionCumulativeCost:
         out: list[float | None] = []
         with patch("maestro.sdk.asyncio.sleep"):
             for _ in range(n):
-                res = await query_on_session(client, "p", caller="t", **kw)
+                res = await query_on_session(tag_session(client), "p", caller=SEAM_CALLER, **kw)
                 out.append(res.usage.total_cost_usd)
         return out
 
@@ -847,9 +845,9 @@ class TestSessionCumulativeCost:
         from maestro.sdk import query_on_session
         with patch("maestro.sdk.asyncio.sleep"):
             await query_on_session(
-                client, "p", caller="t", complete_on=lambda _m, buf: bool(buf),
+                tag_session(client), "p", caller=SEAM_CALLER, complete_on=lambda _m, buf: bool(buf),
             )
-            nxt = await query_on_session(client, "p", caller="t")
+            nxt = await query_on_session(tag_session(client), "p", caller=SEAM_CALLER)
         assert nxt.usage.total_cost_usd == pytest.approx(0.15)
 
     @pytest.mark.asyncio
@@ -861,11 +859,11 @@ class TestSessionCumulativeCost:
         client = _session_client([_cost_result(0.10)], [text], [], [_cost_result(0.35)])
         from maestro.sdk import query_on_session
         with patch("maestro.sdk.asyncio.sleep"):
-            await query_on_session(client, "p", caller="t")
+            await query_on_session(tag_session(client), "p", caller=SEAM_CALLER)
             await query_on_session(
-                client, "p", caller="t", complete_on=lambda _m, buf: bool(buf),
+                tag_session(client), "p", caller=SEAM_CALLER, complete_on=lambda _m, buf: bool(buf),
             )
-            nxt = await query_on_session(client, "p", caller="t")
+            nxt = await query_on_session(tag_session(client), "p", caller=SEAM_CALLER)
         assert nxt.usage.total_cost_usd == pytest.approx(0.25)
 
     @pytest.mark.asyncio
@@ -884,11 +882,11 @@ class TestSessionCumulativeCost:
         )
         from maestro.sdk import query_on_session
         with patch("maestro.sdk.asyncio.sleep"):
-            await query_on_session(client, "p", caller="t")
+            await query_on_session(tag_session(client), "p", caller=SEAM_CALLER)
             await query_on_session(
-                client, "p", caller="t", complete_on=lambda _m, buf: bool(buf),
+                tag_session(client), "p", caller=SEAM_CALLER, complete_on=lambda _m, buf: bool(buf),
             )
-            nxt = await query_on_session(client, "p", caller="t")
+            nxt = await query_on_session(tag_session(client), "p", caller=SEAM_CALLER)
         assert nxt.usage.total_cost_usd == pytest.approx(0.06)
 
     @pytest.mark.asyncio
@@ -901,7 +899,7 @@ class TestSessionCumulativeCost:
         with patch("maestro.sdk._query", side_effect=gen), patch(
             "maestro.sdk.asyncio.sleep",
         ):
-            res = await query("p")
+            res = await query("p", options=QueryOptions(caller=SEAM_CALLER))
         assert res.usage.total_cost_usd == pytest.approx(0.45)
 
 
@@ -951,14 +949,14 @@ class TestBilledErrorResultIsMetered:
             "maestro.sdk.asyncio.sleep",
         ), pytest.raises(SDKError) as exc:
             await query(
-                "p", options=QueryOptions(caller="scout_opportunities", **opts),
+                "p", options=QueryOptions(caller=SEAM_CALLER, **opts),
             )
         return exc.value
 
     async def _session_turn(self, client: Any, **kw: Any) -> Any:
         from maestro.sdk import query_on_session
         with patch("maestro.sdk.asyncio.sleep"):
-            return await query_on_session(client, "p", caller="t", **kw)
+            return await query_on_session(tag_session(client), "p", caller=SEAM_CALLER, **kw)
 
     async def _session_error(self, client: Any, **kw: Any) -> Any:
         from maestro.sdk import SDKError
@@ -979,7 +977,7 @@ class TestBilledErrorResultIsMetered:
         assert _backend.append.call_count == 1
         sample = _backend.append.call_args.args[0]
         assert sample.cost_usd == pytest.approx(0.42)
-        assert sample.caller == "scout_opportunities"
+        assert sample.caller == SEAM_CALLER
         assert sample.input_tokens == 5000
         assert sample.output_tokens == 3000
         assert self.sink.call_count == 1

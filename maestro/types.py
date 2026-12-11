@@ -54,6 +54,15 @@ def remap_plan_field_aliases(raw: dict[str, Any]) -> dict[str, Any]:
 #: drift.
 ACCEPTANCE_CRITERIA_MAX_ITEMS = 10
 
+#: Hard cap on the slices of one multi-PR ``EvolutionProposal`` chain
+#: (proposal 118), shared by ``propose_plan_chain`` and the mint workflow's
+#: ``proposal`` decision; planning code reads it here without import debt.
+PROPOSAL_MAX_SLICES = 5
+
+#: Hard cap on a multi-PR proposal's stored ``goal``; the mint author schema's
+#: ``proposal_goal`` ``maxLength`` equals it so the stored goal is never cut.
+PROPOSAL_GOAL_MAX_CHARS = 2000
+
 #: Hard cap on a single acceptance-criterion string.  Mirrors the identity-
 #: list per-item cap (200 chars) so the binding-citation block in
 #: :meth:`EvolutionEngine.self_review` cannot bloat the prompt window.  Lives
@@ -80,9 +89,9 @@ def validate_acceptance_criteria_count(
     field, the other sites the plan attribute itself.
 
     An at-cap list is accepted; only ``ACCEPTANCE_CRITERIA_MAX_ITEMS + 1`` and
-    above raise. Producer slices (``propose_plan``, task generation) truncate
-    a wide model reply rather than calling this — model-output jitter is not
-    an invariant violation.
+    above raise. The ``propose_plan`` producer slice truncates a wide model
+    reply rather than calling this — model-output jitter is not an invariant
+    violation.
     """
     if len(criteria) > ACCEPTANCE_CRITERIA_MAX_ITEMS:
         raise ValueError(
@@ -152,7 +161,31 @@ PlanStatus = Literal[
     # the tool status-filter description derive from ``get_args(PlanStatus)``, so
     # both accept this value automatically.
     "blocked",
+    # Proposal 167: an ``observing`` plan is a landed observe-slice whose effect
+    # is being watched before its proposal advances. Inert exactly like
+    # ``blocked``: nothing sets it yet, and it is deliberately excluded from
+    # every status allowlist (``LIVE_STATUSES``, ``get_pending_plans``,
+    # ``_implement_approved_plans``' ``approved``/``failed`` filter,
+    # ``ARCHIVABLE_PLAN_STATUSES``), so an observing plan is dormant and stays
+    # hot. ``VALID_PLAN_STATUSES`` and the tool status-filter description pick
+    # it up via ``get_args(PlanStatus)``.
+    "observing",
+    # Proposal 165: a ``drafted`` plan is the inert pre-review draft a mint
+    # holds before review; nothing sets it yet. Deliberately excluded from
+    # ``LIVE_STATUSES``, ``get_pending_plans``, ``_implement_approved_plans``'
+    # ``approved``/``failed`` filter and ``ARCHIVABLE_PLAN_STATUSES`` (so it
+    # stays hot), it is a member of ``GAP_LIVE_STATUSES``: live on its gap and
+    # holding an ``admit_mint`` slot. ``VALID_PLAN_STATUSES`` and the tool
+    # status-filter description pick it up via ``get_args(PlanStatus)``.
+    "drafted",
 ]
+
+# --- Plan refresh trigger (proposal 163) ---
+# The reasons ``maestro/planning/plan_refresh.py`` (the consumer) will look at a
+# waiting ``pending_review`` plan at all; the first trigger that owes a revise is
+# persisted on ``EvolutionPlan.refresh_trigger``.
+RefreshTrigger = Literal["overlap", "age", "promotion", "feedback", "critic"]
+REFRESH_TRIGGERS: frozenset[str] = frozenset(get_args(RefreshTrigger))
 
 # --- Plan Step Status ---
 StepStatus = Literal["pending", "running", "done", "failed"]
@@ -196,7 +229,7 @@ VALID_JOURNAL_ENTRY_TYPES: frozenset[str] = frozenset(get_args(JournalEntryType)
 # ``Journal.record_event`` instead, because the journal tail is read into the
 # planning prompts and an operational row there is mistaken for a thought.
 InnerThoughtSource = Literal[
-    "contemplation",  # contemplate()'s introspection
+    "contemplation",  # legacy rows from the retired priced reflection
     "agent_tool",  # the agent's own journal tool
 ]
 
@@ -225,28 +258,18 @@ RejectionCategory = Literal[
 ]
 VALID_REJECTION_CATEGORIES: frozenset[str] = frozenset(get_args(RejectionCategory))
 
-# --- Artifact Review Verdict ---
-Verdict = Literal["publish", "improve", "reuse", "skip"]
-
-# --- Publication Proposal Status ---
-ProposalStatus = Literal[
-    "pending_approval",
-    "approved",
-    "rejected",
-    "executing",
-    "published",
-    "failed",
-]
-
 # --- Evolution Proposal Status (proposal 118: multi-PR evolution) ---
-# The four lifecycle states an ``EvolutionProposal`` — the runtime owner of an
+# The five lifecycle states an ``EvolutionProposal`` — the runtime owner of an
 # ordered chain of thin, individually-reviewed plan slices sharing one goal —
-# moves through. No consumer branches on them yet; this is inert scaffolding.
+# moves through. ``paused`` (proposal 167) is set by the slice-rollout driver
+# when an eligible slice's PR closes unlanded, holding the chain for a human
+# decision instead of promoting the successor.
 EvolutionProposalStatus = Literal[
     "slicing",
     "rolling_out",
     "complete",
     "abandoned",
+    "paused",
 ]
 
 # --- Document Proposal Type (proposal: docs-from-tasks pipeline) ---
@@ -269,8 +292,8 @@ DocType = Literal[
 DocStatus = Literal["pending", "pr_opened", "skipped", "failed"]
 
 # --- Question Resolution Disposition ---
-# Set by ``_classify_disposition`` from the diff of ``open_questions`` across
-# an ``update_self_model`` call: ``removed`` (LLM dropped it from the list),
+# Persisted on legacy ``question_resolutions.jsonl`` rows, classified by the
+# retired reflection pass: ``removed`` (LLM dropped it from the list),
 # ``refined`` (replaced by a token-overlapping successor), ``kept`` (still
 # present unchanged), ``unresolved`` (orphan — was not in the pre-update list
 # either, so the LLM had nothing to act on).

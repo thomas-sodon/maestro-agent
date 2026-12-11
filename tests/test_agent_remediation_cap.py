@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
+from maestro.loop_state import PendingPRRequest
+from tests.test_loop_state_helpers import save_loop_state
 
 
 @pytest.mark.asyncio
@@ -23,14 +24,14 @@ async def test_run_task_phase_capped_streak_with_empty_queue_still_serves_remedi
     agent.config.max_consecutive_remediation = 2
     agent._consecutive_remediation = 2
     agent._wip_owns_slot = MagicMock(return_value=False)  # type: ignore[method-assign]
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(2)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     goals: list[tuple[str, str]] = []
 
@@ -43,7 +44,7 @@ async def test_run_task_phase_capped_streak_with_empty_queue_still_serves_remedi
     await agent._run_task_phase()
 
     assert goals == [("pr goal 0", "external")]
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == ["pr goal 1"]
 
 
@@ -58,14 +59,14 @@ async def test_run_task_phase_capped_streak_diverts_once_queue_refills(
     agent.config.max_consecutive_remediation = 2
     agent._consecutive_remediation = 2
     agent._wip_owns_slot = MagicMock(return_value=False)  # type: ignore[method-assign]
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(2)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
 
     goals: list[tuple[str, str]] = []
@@ -80,7 +81,7 @@ async def test_run_task_phase_capped_streak_diverts_once_queue_refills(
 
     assert goals == [("queue goal", "self_directed")]
     assert agent._consecutive_remediation == 0
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == [
         "pr goal 0", "pr goal 1",
     ]

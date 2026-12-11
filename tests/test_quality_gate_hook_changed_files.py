@@ -20,7 +20,7 @@ cannot silently drop a detection source or a gate group.
 Scope note: these are deliberately *static-text* pins, not behavioral tests. The
 script's runtime behavior — scope dedup, the no-source-changes ``exit 0`` no-op,
 the return-code-to-``FAIL(<stage>)`` mapping, the unknown-scope fallthrough, and
-the ``^maestro/``-vs-``maestro_review/`` boundary in ``detect_changed`` — is
+the ``^maestro/``-vs-``maestro_sdk/`` boundary in ``detect_changed`` — is
 intentionally left unguarded here, because exercising it would require running
 the shell script as a real subprocess against a real git tree, which the unit
 suite forbids (see "Testing Principles" in ``CLAUDE.md``). The pins catch the
@@ -51,7 +51,6 @@ _REQUIRED_SCOPES = (
     "all",
     "unit",
     "maestro",
-    "review",
     "sdk",
     "browser",
     "changed",

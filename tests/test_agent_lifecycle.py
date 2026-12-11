@@ -20,6 +20,7 @@ from maestro.evolution import MergeCheckResult
 from maestro.memory import EvolutionPlan
 from tests.conftest import MockQueryResult, capture_stdout
 from tests.support.gap_fuel import stub_evolve_phase
+from tests.test_loop_state_helpers import save_loop_state
 
 _ITER = "maestro.loop.iteration"
 
@@ -254,7 +255,6 @@ async def test_startup_detects_downtime_and_writes_journal(make_agent, mem_fs): 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -289,7 +289,6 @@ async def test_startup_no_lifecycle_file_skips_journal(make_agent, mem_fs):  # t
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -311,7 +310,6 @@ async def test_startup_corrupted_lifecycle_file_is_resilient(make_agent, mem_fs)
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -343,7 +341,6 @@ async def test_merge_detection_runs_only_first_iteration(make_agent):  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -357,14 +354,14 @@ async def test_merge_detection_runs_only_first_iteration(make_agent):  # type: i
 
 
 @pytest.mark.asyncio
-async def test_run_loop_crashes_on_contemplate_failure(make_agent):  # type: ignore[no-untyped-def]
-    """run_loop() propagates contemplate() errors (phase-level suppression removed)."""
+async def test_run_loop_crashes_on_process_messages_failure(make_agent):  # type: ignore[no-untyped-def]
+    """run_loop() propagates _process_messages() errors (phase-level suppression removed)."""
     agent = make_agent()
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(side_effect=RuntimeError("SDK failure"))  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=RuntimeError("SDK failure"))  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -419,8 +416,7 @@ async def test_run_loop_crashes_on_dead_poll_task(make_agent):  # type: ignore[n
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    # Safety net: never reached, because the probe fires before contemplate.
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
+    # Safety net: never reached, because the probe fires before any phase.
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -439,13 +435,13 @@ async def test_run_loop_crashes_on_dead_poll_task(make_agent):  # type: ignore[n
 
 
 @pytest.mark.asyncio
-async def test_run_loop_propagates_corrupt_self_model(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """A corrupt ``self_model.json`` propagates out of ``run_loop`` to crash handling.
+async def test_run_loop_propagates_corrupt_loop_state(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """A corrupt ``loop_state.json`` propagates out of ``run_loop`` to crash handling.
 
     Cross-cutting fail-loud guard: site 1's removal of the
-    ``except (json.JSONDecodeError, ...)`` swallow in
-    ``Consciousness.load_self_model`` means corruption raises through
-    every caller. ``run_loop`` reaches one such caller during phase
+    ``except (json.JSONDecodeError, ...)`` swallow means corruption
+    raises through every caller; ``LoopStateStore.load`` keeps that
+    contract for the request queues and counters. ``run_loop`` reaches one such caller during phase
     work, the iteration handler classifies the failure, and shutdown
     is invoked with ``crashed=True`` so ``last_shutdown`` is **not**
     written — preserving the crash-evidence chain (the next start
@@ -459,10 +455,17 @@ async def test_run_loop_propagates_corrupt_self_model(make_agent, mem_fs):  # ty
         return_value=MergeCheckResult(),
     )
 
-    # Corruption surfaces through any consciousness call the loop makes.
-    agent.consciousness.load_self_model = MagicMock(  # type: ignore[method-assign]
-        side_effect=json.JSONDecodeError("Expecting value", "", 0),
-    )
+    # A pending instruction makes ``_process_messages`` read the corrupt
+    # ``loop_state.json`` early in the iteration, before any SDK phase.
+    from maestro.messaging import Message, MessageStore
+
+    agent.message_store = MessageStore(agent.config.memory_dir)
+    agent.message_store.save_message(Message(
+        message_id="m1", timestamp="2026-01-01T00:00:00",
+        sender="thomas", content="Add a unit test for X",
+        message_type="instruction",
+    ))
+    mem_fs[str(agent.loop_state.path)] = "not valid json{{"
 
     with pytest.raises(json.JSONDecodeError):
         await agent.run_loop(
@@ -486,7 +489,6 @@ async def test_run_loop_returns_true_on_success(make_agent):  # type: ignore[no-
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -511,13 +513,11 @@ def _stub_loop_externals(agent) -> None:  # type: ignore[no-untyped-def]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent._respond_to_messages = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
     )
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     stub_evolve_phase(agent, AsyncMock())
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -545,14 +545,14 @@ async def test_shutdown_after_phase_persists_resume_cursor(make_agent, mem_fs): 
     agent = make_agent()
     _stub_loop_externals(agent)
 
-    # Trip the shutdown event when contemplate() finishes. The current phase
-    # ("contemplate") completes, persistence runs with next_phase set to
-    # "respond_to_messages", and the loop then exits.
-    async def _contemplate(context: str = "", session=None, iteration: int = 0, diag_snapshot=None) -> str:  # type: ignore[no-untyped-def]
+    # Trip the shutdown event when process_messages finishes. The current
+    # phase completes, persistence runs with next_phase set to
+    # "tend_evolution_prs", and the loop then exits.
+    async def _process_messages(context: str = "", session=None, iteration: int = 0, diag_snapshot=None) -> str:  # type: ignore[no-untyped-def]
         agent._ensure_shutdown_event().set()
         return "reflection"
 
-    agent.contemplate = AsyncMock(side_effect=_contemplate)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=_process_messages)  # type: ignore[method-assign]
 
     await agent.run_loop(interval=0, max_iters=5, task_every=0, evolve_every=999)
 
@@ -560,7 +560,6 @@ async def test_shutdown_after_phase_persists_resume_cursor(make_agent, mem_fs): 
     agent.evolution.ensure_main_branch.assert_called()
     agent.contributions.check_for_contributions.assert_called()
     agent._process_messages.assert_awaited()
-    agent.contemplate.assert_awaited()
     # Phases that should NOT run (shutdown hit before them):
     agent._respond_to_messages.assert_not_awaited()
     agent._implement_approved_plans.assert_not_awaited()
@@ -571,7 +570,7 @@ async def test_shutdown_after_phase_persists_resume_cursor(make_agent, mem_fs): 
     assert lifecycle_path in mem_fs
     data = json.loads(mem_fs[lifecycle_path])
     assert data["iteration"] == 1
-    assert data["next_phase"] == "respond_to_messages"
+    assert data["next_phase"] == "tend_evolution_prs"
 
 
 @pytest.mark.asyncio
@@ -596,12 +595,10 @@ async def test_startup_resumes_from_saved_phase(make_agent, mem_fs):  # type: ig
     agent.evolution.ensure_main_branch.assert_not_called()
     agent.contributions.check_for_contributions.assert_not_called()
     agent._process_messages.assert_not_awaited()
-    agent.contemplate.assert_not_awaited()
     agent._respond_to_messages.assert_not_awaited()
     agent._implement_approved_plans.assert_not_awaited()
     agent.evolution.check_merged_plans.assert_not_called()
     agent._process_rejected_plans.assert_not_awaited()
-    agent.generate_task.assert_not_awaited()
     # "evolve" and onwards do run.
     agent._evolve_with_fuel.assert_awaited()
 
@@ -633,7 +630,6 @@ async def test_resume_then_full_next_iteration(make_agent, mem_fs):  # type: ign
     # ensure_main_branch should run exactly once: skipped on the resume
     # (iteration 4) and run on the fresh iteration 5.
     assert agent.evolution.ensure_main_branch.call_count == 1
-    assert agent.contemplate.await_count == 1
 
     data = json.loads(mem_fs[lifecycle_path])
     assert data["iteration"] == 5
@@ -709,7 +705,7 @@ async def test_unknown_resume_phase_restarts_iteration(make_agent, mem_fs):  # t
     )
 
     agent.evolution.ensure_main_branch.assert_called()
-    agent.contemplate.assert_awaited()
+    agent._process_messages.assert_awaited()
 
     data = json.loads(mem_fs[lifecycle_path])
     # We re-ran iteration 2 from scratch, so the cursor still says 2 / done.
@@ -738,15 +734,15 @@ async def test_shutdown_event_stops_loop(make_agent):  # type: ignore[no-untyped
 
     call_count = 0
 
-    async def counting_contemplate(**kwargs: object) -> str:
+    async def counting_process_messages(**kwargs: object) -> str:
         nonlocal call_count
         call_count += 1
-        # Set shutdown after first contemplation
+        # Set shutdown after the first call
         agent._ensure_shutdown_event().set()
         return "reflected"
 
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    with patch.object(agent, "contemplate", side_effect=counting_contemplate):
+    with patch.object(agent, "_process_messages", side_effect=counting_process_messages):
         await agent.run_loop(interval=1, max_iters=0, evolve_every=100)
 
     assert call_count == 1
@@ -781,13 +777,13 @@ async def test_run_loop_installs_signal_handlers(make_agent):  # type: ignore[no
 async def test_shutdown_event_exits_sleep_early(make_agent):  # type: ignore[no-untyped-def]
     agent = make_agent()
 
-    async def contemplate_then_signal(**kwargs: object) -> str:
+    async def process_messages_then_signal(**kwargs: object) -> str:
         # Schedule shutdown after a short delay
         asyncio.get_event_loop().call_later(0.05, agent._ensure_shutdown_event().set)
         return "reflected"
 
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    with patch.object(agent, "contemplate", side_effect=contemplate_then_signal):
+    with patch.object(agent, "_process_messages", side_effect=process_messages_then_signal):
         start = time.monotonic()
         await agent.run_loop(interval=60, max_iters=0, evolve_every=100)
         elapsed = time.monotonic() - start
@@ -1227,21 +1223,18 @@ async def test_resume_cursor_synced_before_first_persist(make_agent, mem_fs):  #
 async def test_persist_progress_writes_ephemeral_state(  # type: ignore[no-untyped-def]
     make_agent, mem_fs,
 ) -> None:
-    """_persist_progress serializes message_context, reflection, iteration
-    usage, and session ids into lifecycle.json so a mid-iteration crash
+    """_persist_progress serializes reply_context, iteration usage, and the
+    session id into lifecycle.json so a mid-iteration crash
     can restore the same context on restart."""
     from maestro.sdk import IterationUsage
 
     agent = make_agent()
-    agent._iter_message_context = "hi from thomas"
     agent._iter_reply_context = "reply from thomas"
-    agent._iter_reflection = "reflecting on progress"
     agent._iteration_usage = IterationUsage(
         iteration=3,
         started_at="2026-04-16T10:00:00+00:00",
         calls=2, input_tokens=500, output_tokens=250,
     )
-    agent._iter_session_a_id = "ses_a_1"
     agent._iter_session_b_id = "ses_b_1"
 
     agent._persist_progress(iteration=3, next_phase="contemplate")
@@ -1249,12 +1242,9 @@ async def test_persist_progress_writes_ephemeral_state(  # type: ignore[no-untyp
     data = json.loads(mem_fs[str(agent.config.lifecycle_path)])
     assert data["iteration"] == 3
     assert data["next_phase"] == "contemplate"
-    assert data["message_context"] == "hi from thomas"
     assert data["reply_context"] == "reply from thomas"
-    assert data["reflection"] == "reflecting on progress"
     assert data["iteration_usage"]["iteration"] == 3
     assert data["iteration_usage"]["calls"] == 2
-    assert data["session_a_id"] == "ses_a_1"
     assert data["session_b_id"] == "ses_b_1"
 
 
@@ -1266,29 +1256,23 @@ async def test_read_lifecycle_progress_restores_ephemeral_state(  # type: ignore
     from maestro.sdk import IterationUsage
 
     agent = make_agent()
-    agent._iter_message_context = "restored msg"
     agent._iter_reply_context = "restored reply"
-    agent._iter_reflection = "restored reflection"
     agent._iteration_usage = IterationUsage(
         iteration=7, started_at="2026-04-16T10:00:00+00:00", calls=1,
     )
-    agent._iter_session_a_id = "ses_restored_a"
     agent._iter_session_b_id = "ses_restored_b"
     agent._persist_progress(iteration=7, next_phase="evolve")
 
     (
         _last, it, ph, _exit_code, crashed,
-        msg_ctx, refl, usage, sid_a, sid_b, *_,
+        usage, sid_b, *_,
     ) = agent._read_lifecycle_progress()
     assert it == 7
     assert ph == "evolve"
     assert crashed is True  # no last_shutdown written
-    assert msg_ctx == "restored msg"
-    assert refl == "restored reflection"
     assert usage is not None
     assert usage.iteration == 7
     assert usage.calls == 1
-    assert sid_a == "ses_restored_a"
     assert sid_b == "ses_restored_b"
     assert agent._lifecycle.read_reply_context() == "restored reply"
 
@@ -1428,7 +1412,7 @@ async def test_read_lifecycle_progress_drops_mismatched_iteration_usage(  # type
     agent = make_agent()
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps({
         "iteration": 10,
-        "next_phase": "contemplate",
+        "next_phase": "evolve",
         "iteration_usage": {
             "iteration": 9,  # stale — does not match cursor
             "started_at": "2026-04-16T10:00:00+00:00",
@@ -1436,7 +1420,7 @@ async def test_read_lifecycle_progress_drops_mismatched_iteration_usage(  # type
         },
     })
 
-    _last, it, _ph, _exit_code, _crashed, _m, _r, usage, _sa, _sb, *_ = (
+    _last, it, _ph, _exit_code, _crashed, usage, _sb, *_ = (
         agent._read_lifecycle_progress()
     )
     assert it == 10
@@ -1455,7 +1439,7 @@ async def test_read_lifecycle_progress_old_usage_missing_task_id(  # type: ignor
     agent = make_agent()
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps({
         "iteration": 8,
-        "next_phase": "generate_task",
+        "next_phase": "run_task",
         "iteration_usage": {
             "iteration": 8,
             "started_at": "2026-04-20T00:00:00Z",
@@ -1472,7 +1456,7 @@ async def test_read_lifecycle_progress_old_usage_missing_task_id(  # type: ignor
         },
     })
 
-    _last, it, _ph, _exit_code, _crashed, _m, _r, usage, *_ = (
+    _last, it, _ph, _exit_code, _crashed, usage, *_ = (
         agent._read_lifecycle_progress()
     )
     assert it == 8
@@ -1496,7 +1480,7 @@ async def test_lifecycle_round_trip_preserves_task_id(  # type: ignore[no-untype
     )
     agent._persist_progress(iteration=9, next_phase="evolve")
 
-    _last, _it, _ph, _exit_code, _crashed, _m, _r, usage, *_ = (
+    _last, _it, _ph, _exit_code, _crashed, usage, *_ = (
         agent._read_lifecycle_progress()
     )
     assert usage is not None
@@ -1512,14 +1496,12 @@ async def test_read_lifecycle_progress_ignores_non_string_session_ids(  # type: 
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps({
         "iteration": 2,
         "next_phase": "contemplate",
-        "session_a_id": 12345,  # not a string
-        "session_b_id": None,
+        "session_b_id": 12345,  # not a string
     })
 
-    _last, _it, _ph, _exit_code, _crashed, _m, _r, _u, sid_a, sid_b, *_ = (
+    _last, _it, _ph, _exit_code, _crashed, _u, sid_b, *_ = (
         agent._read_lifecycle_progress()
     )
-    assert sid_a is None
     assert sid_b is None
 
 
@@ -1533,13 +1515,10 @@ async def test_write_lifecycle_shutdown_includes_ephemeral_state(  # type: ignor
     agent = make_agent()
     agent._resume_iteration = 4
     agent._resume_phase = "respond_to_messages"
-    agent._iter_message_context = "shutdown ctx"
     agent._iter_reply_context = "shutdown reply"
-    agent._iter_reflection = "shutdown refl"
     agent._iteration_usage = IterationUsage(
         iteration=4, started_at="2026-04-16T10:00:00+00:00",
     )
-    agent._iter_session_a_id = "ses_shutdown_a"
     agent._iter_session_b_id = "ses_shutdown_b"
 
     agent._write_lifecycle_shutdown()
@@ -1547,11 +1526,8 @@ async def test_write_lifecycle_shutdown_includes_ephemeral_state(  # type: ignor
     data = json.loads(mem_fs[str(agent.config.lifecycle_path)])
     assert data["iteration"] == 4
     assert data["next_phase"] == "respond_to_messages"
-    assert data["message_context"] == "shutdown ctx"
     assert data["reply_context"] == "shutdown reply"
-    assert data["reflection"] == "shutdown refl"
     assert data["iteration_usage"]["iteration"] == 4
-    assert data["session_a_id"] == "ses_shutdown_a"
     assert data["session_b_id"] == "ses_shutdown_b"
     assert "last_shutdown" in data
 
@@ -1560,25 +1536,17 @@ async def test_write_lifecycle_shutdown_includes_ephemeral_state(  # type: ignor
 async def test_persist_progress_truncates_oversized_ephemeral_state(  # type: ignore[no-untyped-def]
     make_agent, mem_fs,
 ) -> None:
-    """Oversized context/reflection are capped to the configured limits."""
+    """Oversized reply context is capped to the configured limit."""
     from maestro.agent import MaestroAgent
 
     agent = make_agent()
-    agent._iter_message_context = "x" * 10000
     agent._iter_reply_context = "z" * 10000
-    agent._iter_reflection = "y" * 10000
 
     agent._persist_progress(iteration=1, next_phase="contemplate")
 
     data = json.loads(mem_fs[str(agent.config.lifecycle_path)])
-    assert len(data["message_context"]) == (
-        MaestroAgent._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
-    )
     assert len(data["reply_context"]) == (
         MaestroAgent._MAX_PERSISTED_MESSAGE_CONTEXT_CHARS
-    )
-    assert len(data["reflection"]) == (
-        MaestroAgent._MAX_PERSISTED_REFLECTION_CHARS
     )
 
 
@@ -1643,7 +1611,7 @@ async def test_run_loop_persists_live_phase_before_body(  # type: ignore[no-unty
 
     Without this guarantee the dashboard's visualizer would always show the
     phase that *previously* completed, not the one currently running. We
-    patch ``contemplate`` to snapshot the on-disk payload *while* the phase
+    patch ``_process_messages`` to snapshot the on-disk payload *while* the phase
     is executing — the only moment the dashboard would read during that
     phase.
     """
@@ -1653,14 +1621,14 @@ async def test_run_loop_persists_live_phase_before_body(  # type: ignore[no-unty
     lifecycle_path = str(agent.config.lifecycle_path)
     snapshots: list[dict] = []
 
-    async def snap_during_contemplate(*_args, **_kwargs) -> str:
+    async def snap_during_process_messages(*_args, **_kwargs) -> str:
         snapshots.append(json.loads(mem_fs[lifecycle_path]))
         return "reflection"
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(side_effect=snap_during_contemplate)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=snap_during_process_messages)  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1669,8 +1637,8 @@ async def test_run_loop_persists_live_phase_before_body(  # type: ignore[no-unty
         interval=0, max_iters=1, task_every=0, evolve_every=999,
     )
 
-    assert snapshots, "contemplate was never invoked"
-    assert snapshots[-1]["current_phase"] == "contemplate"
+    assert snapshots, "_process_messages was never invoked"
+    assert snapshots[-1]["current_phase"] == "process_messages"
     assert isinstance(agent, MaestroAgent)  # sanity: right fixture
 
 
@@ -1684,7 +1652,6 @@ async def test_run_loop_clears_current_phase_on_disk_between_iterations(  # type
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1732,7 +1699,6 @@ async def test_run_loop_writes_budget_throttle_override_during_sleep(  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1754,60 +1720,6 @@ async def test_run_loop_writes_budget_throttle_override_during_sleep(  # type: i
     data = json.loads(mem_fs[str(agent.config.lifecycle_path)])
     assert data["next_phase"] is None
     assert data["current_phase"] == "budget_throttle"
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_session_disabled_returns_none(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """When session reuse is disabled, helper returns None without creating."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = False  # explicit pin: prod default True; see make_agent fixture
-
-    result = await agent._get_or_create_session(
-        slot="a", existing=None, options=MagicMock(), system="sys",
-    )
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_session_returns_existing_client(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Helper returns the existing client when one is already provided."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-    existing = MagicMock()
-
-    result = await agent._get_or_create_session(
-        slot="a", existing=existing, options=MagicMock(), system="sys",
-    )
-
-    assert result is existing
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_session_clears_saved_id_on_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """If ``create_session`` raises even on fresh path, the saved id is cleared."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-    agent._iter_session_a_id = "ses_stale"
-
-    from maestro.sdk import ErrorCategory, SDKError
-
-    async def failing_create(**kwargs: object) -> object:
-        raise SDKError("boom", category=ErrorCategory.CLI_CRASH)
-
-    with patch("maestro.agent.create_session", side_effect=failing_create), pytest.raises(SDKError):
-        await agent._get_or_create_session(
-            slot="a", existing=None, options=MagicMock(), system="sys",
-        )
-
-    assert agent._iter_session_a_id is None
-
-
-def test_slot_session_id_unknown_slot_raises(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Unknown slot name raises ValueError."""
-    agent = make_agent()
-    with pytest.raises(ValueError, match="unknown session slot"):
-        agent._slot_session_id("c")
 
 
 def test_set_slot_session_id_unknown_slot_raises(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -1835,7 +1747,7 @@ def test_read_lifecycle_progress_iteration_usage_from_dict_raises(  # type: igno
     agent = make_agent()
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps({
         "iteration": 7,
-        "next_phase": "contemplate",
+        "next_phase": "evolve",
         "iteration_usage": {"iteration": 7},
     })
 
@@ -1843,12 +1755,12 @@ def test_read_lifecycle_progress_iteration_usage_from_dict_raises(  # type: igno
         "maestro.agent.IterationUsage.from_dict",
         side_effect=RuntimeError("corrupt"),
     ):
-        _last, it, ph, _exit_code, _crashed, _m, _r, usage, _sa, _sb, *_ = (
+        _last, it, ph, _exit_code, _crashed, usage, _sb, *_ = (
             agent._read_lifecycle_progress()
         )
 
     assert it == 7
-    assert ph == "contemplate"
+    assert ph == "evolve"
     assert usage is None
 
 
@@ -1863,7 +1775,7 @@ def test_read_lifecycle_progress_non_string_session_b_warned(  # type: ignore[no
         "session_b_id": 4242,
     })
 
-    _last, _it, _ph, _exit_code, _crashed, _m, _r, _u, _sa, sb, *_ = (
+    _last, _it, _ph, _exit_code, _crashed, _u, sb, *_ = (
         agent._read_lifecycle_progress()
     )
 
@@ -1881,7 +1793,7 @@ def test_read_lifecycle_progress_non_dict_iteration_usage_warned(  # type: ignor
         "iteration_usage": "not-a-dict",
     })
 
-    _last, it, ph, _exit_code, _crashed, _m, _r, usage, _sa, _sb, *_ = (
+    _last, it, ph, _exit_code, _crashed, usage, _sb, *_ = (
         agent._read_lifecycle_progress()
     )
 
@@ -1933,13 +1845,13 @@ async def test_run_loop_survives_residual_cancelled_error_in_sleep(
             raise asyncio.CancelledError
         return await _real_wait_for(coro, timeout=timeout)  # type: ignore[arg-type]
 
-    # Track completed iterations via contemplate side-effect
-    async def tracking_contemplate(*a: object, **kw: object) -> str:
+    # Track completed iterations via the _process_messages side-effect
+    async def tracking_process_messages(*a: object, **kw: object) -> str:
         iterations_completed.append(len(iterations_completed) + 1)
         return "reflection"
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
-        side_effect=tracking_contemplate,
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
+        side_effect=tracking_process_messages,
     )
 
     with patch("asyncio.wait_for", side_effect=_wait_for_with_injection), \
@@ -1989,7 +1901,7 @@ async def test_tend_pr_count_preserved_on_transient_tend_error(  # type: ignore[
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2037,7 +1949,7 @@ async def test_tend_pr_count_refreshed_on_clean_tend(  # type: ignore[no-untyped
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2079,7 +1991,7 @@ async def test_tend_phase_drives_settlement_reconcile_for_gone_prs(  # type: ign
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2135,7 +2047,7 @@ async def test_tend_pr_count_refreshed_despite_per_branch_error(  # type: ignore
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -2184,19 +2096,19 @@ async def test_process_messages_skips_transaction_when_every_candidate_dedups(  
 
     agent = make_agent()
     agent.message_store = MessageStore(agent.config.memory_dir)
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["Same content"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.message_store.save_message(Message(
         message_id="m1", timestamp="2026-01-01T00:00:00",
         sender="thomas", content="Same content", message_type="instruction",
     ))
 
-    with patch.object(agent.consciousness, "mutate_self_model") as mutate:
+    with patch.object(agent.loop_state, "mutate") as mutate:
         await agent._process_messages()
 
     mutate.assert_not_called()
-    assert agent.consciousness.load_self_model().pending_user_requests == [
+    assert agent.loop_state.load().pending_user_requests == [
         "Same content",
     ]
 
@@ -2210,25 +2122,22 @@ async def test_process_messages_skips_transaction_when_every_candidate_already_r
     ``m1`` was enqueued (and its id recorded) by an earlier drain that crashed
     before ``mark_read_many``; the head has since been popped, so the queue no
     longer holds it. The re-drain must recognise the recorded id and not enter
-    the ``mutate_self_model`` transaction at all (#4602 / #4577).
+    the ``LoopStateStore.mutate`` transaction at all (#4602 / #4577).
     """
     from maestro.messaging import Message, MessageStore
 
     agent = make_agent()
     agent.message_store = MessageStore(agent.config.memory_dir)
-    model_path = agent.consciousness._model_path
-    agent.consciousness.save_self_model(agent.consciousness.load_self_model())
-    raw = json.loads(model_path.read_text(encoding="utf-8"))
-    raw["pending_user_requests"] = []
-    raw["enqueued_instruction_ids"] = ["m1"]
-    model_path.write_text(json.dumps(raw), encoding="utf-8")
+    agent.loop_state.mutate(
+        lambda s: setattr(s, "enqueued_instruction_ids", ["m1"]),
+    )
     agent.message_store.save_message(Message(
         message_id="m1", timestamp="2026-01-01T00:00:00",
         sender="thomas", content="A", message_type="instruction",
     ))
 
-    with patch.object(agent.consciousness, "mutate_self_model") as mutate:
+    with patch.object(agent.loop_state, "mutate") as mutate:
         await agent._process_messages()
 
     mutate.assert_not_called()
-    assert agent.consciousness.load_self_model().pending_user_requests == []
+    assert agent.loop_state.load().pending_user_requests == []

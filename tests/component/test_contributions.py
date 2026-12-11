@@ -10,7 +10,6 @@ import pytest
 
 from maestro.contributions import ContributionTracker
 from tests.component.conftest import write_self_model
-from tests.component.sdk_mock import SDKMock
 
 
 def _git(workspace_dir, *args):
@@ -46,18 +45,11 @@ async def test_contributions_detected_in_loop(make_agent, memory_dir, workspace_
     _create_commit(workspace_dir, "external_change.py", "Thomas added a feature")
 
     agent, _code_host, _vcs = make_agent()
-    sdk = SDKMock()
-    sdk.then(
-        "Reflecting on contributions.",
-        json.dumps({"identity_statements": ["I notice others' work"]}),
-    )
     # Replace contributions tracker to point at workspace_dir
     agent.contributions = ContributionTracker(workspace_dir, memory_dir)
 
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"):
+    with patch.object(agent, "_install_signal_handlers"):
         await agent.run_loop(interval=0, max_iters=1, evolve_every=10)
-    sdk.assert_all_consumed()
 
     entries = [json.loads(line) for line in
                (memory_dir / "events.jsonl").read_text().strip().splitlines()]

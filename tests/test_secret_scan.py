@@ -5,20 +5,14 @@ These are fast, pure-function tests — no I/O outside ``mem_fs``.
 
 from __future__ import annotations
 
-from pathlib import Path
-from unittest.mock import patch
-
 import pytest
 
 from maestro.secret_scan import (
     HARD_BLOCK_PATTERNS,
     REDACT_PATTERNS,
-    ScanResult,
     _truncate_preview,
     has_hard_block,
     scan_contents,
-    scrub_file,
-    scrub_readme,
 )
 
 # ---------------------------------------------------------------------------
@@ -417,61 +411,7 @@ def test_truncate_preview_long_string_truncated_with_ellipsis() -> None:
     assert len(preview) == 15
 
 
-def test_scrub_readme_is_alias_for_scan_contents() -> None:
-    text = "/tmp/foo Maestro"
-    via_alias = scrub_readme(text)
-    via_direct = scan_contents(text)
-    assert via_alias == via_direct
-
-
 def test_pattern_tuples_are_immutable() -> None:
     """Module-level patterns must be tuples so tests can rely on identity."""
     assert isinstance(HARD_BLOCK_PATTERNS, tuple)
     assert isinstance(REDACT_PATTERNS, tuple)
-
-
-# ---------------------------------------------------------------------------
-# scrub_file
-# ---------------------------------------------------------------------------
-
-
-def test_scrub_file_utf8(mem_fs: dict[str, str]) -> None:
-    path = Path("/fake/doc.md")
-    path.write_text("Hello /tmp/foo\n", encoding="utf-8")
-    assert "/fake/doc.md" in mem_fs
-    result = scrub_file(path)
-    assert "<redacted-path>" in result.scrubbed_content
-    assert "/tmp/foo" not in result.scrubbed_content
-
-
-def test_scrub_file_binary_fallback_returns_empty(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Non-UTF-8 input must yield an empty result + warning, not raise."""
-    path = Path("/fake/blob.bin")
-    decode_err = UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte")
-    with patch.object(Path, "read_text", side_effect=decode_err), \
-            caplog.at_level("WARNING", logger="maestro"):
-        result = scrub_file(path)
-    assert result == ScanResult()
-    assert any("non-UTF-8" in rec.message for rec in caplog.records)
-
-
-def test_scrub_file_missing_file_propagates() -> None:
-    """A missing path must raise FileNotFoundError so callers can see real bugs."""
-    path = Path("/fake/missing.md")
-    with (
-        patch.object(Path, "read_text", side_effect=FileNotFoundError(path)),
-        pytest.raises(FileNotFoundError),
-    ):
-        scrub_file(path)
-
-
-def test_scrub_file_permission_error_propagates() -> None:
-    """A read-blocked path must raise PermissionError so callers see real bugs."""
-    path = Path("/fake/forbidden.md")
-    with (
-        patch.object(Path, "read_text", side_effect=PermissionError(path)),
-        pytest.raises(PermissionError),
-    ):
-        scrub_file(path)

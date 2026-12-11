@@ -208,6 +208,47 @@ def test_uncaptioned_phase_detector_flags_synthetic_phase() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Reverse guard — every ``PHASE_META`` key is a live loop phase or one of the
+# synthetic orb states, so a retired phase cannot keep a stale caption
+# (proposal 169 step 6 dropped ``review_artifacts`` and
+# ``execute_approved_publications``).
+# ---------------------------------------------------------------------------
+
+#: Orb states the public page renders that are not loop phases.
+_SYNTHETIC_PHASE_STATES: frozenset[str] = frozenset(
+    {"budget_throttle", "idle", "offline"},
+)
+
+
+def _stale_captions(
+    captioned: set[str],
+    loop_phases: tuple[str, ...],
+    synthetic: frozenset[str],
+) -> list[str]:
+    """Return the sorted captions naming neither a loop phase nor a synthetic state."""
+    return sorted(
+        key for key in captioned
+        if key not in loop_phases and key not in synthetic
+    )
+
+
+def test_every_phase_meta_key_is_live_or_synthetic() -> None:
+    """No ``PHASE_META`` caption outlives the loop phase it labelled."""
+    captioned = _phase_meta_keys(_PUBLIC_JS.read_text(encoding="utf-8"))
+    assert captioned, "Expected PHASE_META keys parsed from public.js"
+    assert _stale_captions(captioned, _LOOP_PHASES, _SYNTHETIC_PHASE_STATES) == []
+
+
+def test_stale_caption_detector_flags_seeded_key() -> None:
+    """Negative control: a seeded retired-phase caption is reported."""
+    captioned = _phase_meta_keys(_PUBLIC_JS.read_text(encoding="utf-8"))
+    seeded = captioned | {"review_artifacts"}
+    assert _stale_captions(seeded, _LOOP_PHASES, _SYNTHETIC_PHASE_STATES) == [
+        "review_artifacts",
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Retired-field drift guard — no field whose backing machinery the architecture
 # retired may be exposed by ``PublicIdentityResponse``. Modelled on the
 # frozenset-intersection guard in ``tests/test_migration_rewrite_retired.py``:

@@ -1,7 +1,7 @@
 """Tests for the public `/api/public/identity` endpoint.
 
-These tests guard the curated-subset contract: only the intended whitelist of
-SelfModel fields is exposed, and no authentication is required.
+These tests guard the frozen public contract: only ``PUBLIC_FRAMING`` plus the
+mechanical counters are exposed, and no authentication is required.
 """
 
 from __future__ import annotations
@@ -14,13 +14,14 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from maestro.config import Config
-from maestro.consciousness import Consciousness, SelfModel
+from maestro.consciousness import Consciousness
 from maestro.evolution import EvolutionEngine
 from maestro.executor import Executor
 from maestro.journal import Journal
 from maestro.memory import Memory
 from maestro.notifications.base import NullNotifier
 from maestro.planner import Planner
+from maestro.prompts.defaults import PUBLIC_FRAMING
 
 FAKE_DIR = Path("/fake/pubapi")
 
@@ -28,10 +29,6 @@ EXPECTED_KEYS = {
     "framing",
     "awakened_at",
     "evolution_count",
-    "identity_statements",
-    "values",
-    "capabilities_known",
-    "limitations_known",
     "current_phase",
 }
 
@@ -110,73 +107,15 @@ async def test_public_identity_excludes_private_fields(
 
 @pytest.mark.asyncio
 async def test_public_identity_empty_state_valid(mem_fs: dict[str, str]) -> None:
-    """Fresh SelfModel should return a valid payload with empty lists."""
+    """Fresh SelfModel should return a valid payload with the frozen framing."""
     app, _ = _make_app(mem_fs)
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test",
     ) as client:
         r = await client.get("/api/public/identity")
     data = r.json()
-    assert data["identity_statements"] == []
-    assert data["values"] == []
-    assert data["capabilities_known"] == []
-    assert data["limitations_known"] == []
     assert data["evolution_count"] == 0
-
-
-@pytest.mark.asyncio
-async def test_public_identity_caps_list_counts_at_5(
-    mem_fs: dict[str, str],
-) -> None:
-    """Identity/values/capabilities/limitations lists are truncated to 5 items."""
-    app, agent = _make_app(mem_fs)
-    many = [f"item {i}" for i in range(10)]
-    # Consciousness caps list fields to MAX_LIST_ITEMS (10) on save, so we
-    # assign 10 items and expect exactly 5 to come back from the public API.
-    agent.consciousness.save_self_model(SelfModel(
-        identity_statements=many,
-        values=many,
-        capabilities_known=many,
-        limitations_known=many,
-    ))
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        r = await client.get("/api/public/identity")
-    data = r.json()
-    assert len(data["identity_statements"]) == 5
-    assert len(data["values"]) == 5
-    assert len(data["capabilities_known"]) == 5
-    assert len(data["limitations_known"]) == 5
-
-
-@pytest.mark.asyncio
-async def test_public_identity_string_lengths_bounded(
-    mem_fs: dict[str, str],
-) -> None:
-    """Each list string is <= 200 chars.
-
-    Consciousness enforces these caps on save/load, so the public API can
-    rely on them without re-truncating.
-    """
-    app, agent = _make_app(mem_fs)
-    long_item = "x" * 500  # over the 200-char item cap
-    agent.consciousness.save_self_model(SelfModel(
-        identity_statements=[long_item],
-        values=[long_item],
-        capabilities_known=[long_item],
-        limitations_known=[long_item],
-    ))
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        r = await client.get("/api/public/identity")
-    data = r.json()
-    for key in ("identity_statements", "values", "capabilities_known", "limitations_known"):
-        for s in data[key]:
-            assert len(s) <= 200, f"{key} item exceeds 200-char cap"
+    assert data["framing"] == PUBLIC_FRAMING
 
 
 @pytest.mark.asyncio

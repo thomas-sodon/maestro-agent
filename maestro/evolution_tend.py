@@ -126,11 +126,10 @@ class TendPRsResult:
     """``(pr_number, pr_title, conflicted_files, plan_id, pr_body, pr_url, head_ref)``
     for PRs with merge conflicts.
 
-    Appended to ``SelfModel.pending_pr_requests`` by
+    Appended to ``LoopState.pending_pr_requests`` (``loop_state.json``) by
     :meth:`MaestroAgent._route_pr_feedback_to_pending_requests` (in
     ``maestro/agent.py``) so ``_run_task_phase`` drains the FIFO on the
-    next iteration and executes the remediation task — bypassing
-    ``generate_task``'s cadence and idea-generation cost. The plan_id
+    next iteration and executes the remediation task directly. The plan_id
     and PR body are snapshotted at routing time so the remediation
     prompt sees the plan even if it is later archived to cold storage.
     The trailing ``head_ref`` is the PR branch on which the remediation
@@ -288,22 +287,22 @@ def _pr_needs_conflict_resolution(merge_state_status: str, mergeable: str) -> bo
 
 
 # Matches an AI reviewer's *bug* comment: a 🐛 prefix followed by a bold
-# title — the severity ``maestro-review`` fails the build on.  The emoji and
-# bold-title shape come from the reviewer's posted-comment format; ``maestro``
-# may not import ``maestro_review`` (strict package separation), so the
+# title — the severity the Answerable reviewer fails the build on.  The emoji
+# and bold-title shape come from the reviewer's posted-comment format; the
+# reviewer is an external tool ``maestro`` does not import at runtime, so the
 # convention is pinned by ``tests/test_tend_bug_comments.py``.
 _AI_BUG_COMMENT_RE = re.compile(r"^\U0001f41b\s+\*\*(.+?)\*\*")
 
 # Reviewer-emitted icon prefixes for suggestion (💡) and nit (✏️) findings.
-# Duplicated from ``maestro_review.review`` (``maestro`` may not import it);
-# kept in sync by ``tests/test_tend_bug_comments.py``.
+# Duplicated from ``answerable.review`` (an external tool, not a runtime
+# import); kept in sync by ``tests/test_tend_bug_comments.py``.
 _AI_SUGGESTION_COMMENT_RE = re.compile(r"^\U0001f4a1\s+\*\*(.+?)\*\*")
 _AI_NIT_COMMENT_RE = re.compile(r"^✏️\s+\*\*(.+?)\*\*")
 
 # Reply markers that mean a thread already received a final verdict from the
 # comment-remediation workflow — re-flagging it would loop.  This list is the
 # authoritative core-side set for the autonomous path; ``maestro`` does not
-# import ``maestro_review``.  It recognises every marker the retired standalone
+# import the reviewer (``answerable``) at runtime.  It recognises every marker the retired standalone
 # comment processor emitted ("Could not prove this defect"/"bug", "Fixed
 # automatically", "Fixed locally with implementation-plan context.", "Tracked
 # in #"), so threads closed under the old agent are never re-routed.
@@ -330,6 +329,40 @@ _ALL_COMMENT_TERMINAL_MARKERS: tuple[str, ...] = (
     *_NON_BUG_COMMENT_TERMINAL_MARKERS,
 )
 
+# Openings of the reviewer's own thread replies.  Duplicated from
+# ``answerable.markers`` (an external tool, not a runtime import); kept in sync
+# by ``tests/test_tend_bug_comments.py``.  The reviewer posts the first before
+# unresolving a resolved thread whose defect it still finds, and the second
+# after resolving a thread whose defect it found gone.  Its reply-coverage gate
+# treats a thread whose *last* reply opens with either as unanswered, so a
+# terminal verdict posted before one of them no longer closes the thread.
+_DEFECT_PERSISTS_MARKER = "This finding was previously resolved, but the defect persists"
+_AUTO_RESOLVED_MARKER = "Resolved automatically: this defect is no longer present"
+_REVIEWER_REOPEN_MARKERS: tuple[str, ...] = (
+    _DEFECT_PERSISTS_MARKER,
+    _AUTO_RESOLVED_MARKER,
+)
+
+
+def _replies_since_reopen(reply_bodies: list[str]) -> tuple[list[str], str | None]:
+    """Split off the replies posted after the reviewer's latest own reply.
+
+    Returns ``(replies, marker)``: the replies after the last one opening with a
+    :data:`_REVIEWER_REOPEN_MARKERS` phrase, and that phrase.  With no such
+    reply, every reply comes back and the marker is ``None``.  A terminal
+    verdict before a reopen answered a defect the reviewer has since found
+    again (or a resolve someone has since undone), so only the replies after it
+    can close the thread — mirroring the reviewer's ``_is_unreplied_ai_thread``.
+    Matches by prefix, as the reviewer does, so a reply that merely quotes a
+    marker is not mistaken for one.
+    """
+    for idx in range(len(reply_bodies) - 1, -1, -1):
+        body = reply_bodies[idx]
+        for marker in _REVIEWER_REOPEN_MARKERS:
+            if body.startswith(marker):
+                return reply_bodies[idx + 1:], marker
+    return reply_bodies, None
+
 
 def _select_review_threads(
     nodes: list[dict[str, Any]], *, include_outdated: bool,
@@ -342,7 +375,9 @@ def _select_review_threads(
     :meth:`CodeHost.get_pr_review_threads`.  A thread is selected when it is
     unresolved, its root comment is an AI finding (🐛 bug, 💡 suggestion,
     ✏️ nit) or a human comment (non-bot author), and no reply already carries a
-    terminal marker for that comment type.  *include_outdated* is the only axis
+    terminal marker for that comment type — counting only the replies after the
+    reviewer's latest reopen reply (:func:`_replies_since_reopen`), so a thread
+    the reviewer reopened is routed again.  *include_outdated* is the only axis
     that differs between the two callers: fix routing excludes ``isOutdated``
     threads (the flagged code already changed, so re-routing a fix lap would
     spin the treadmill), while reply-completion includes them (an outdated
@@ -395,7 +430,9 @@ def _select_review_threads(
                     title = body.split("\n")[0][:100].strip()
                     terminal_markers = _ALL_COMMENT_TERMINAL_MARKERS
 
-        reply_bodies = [c.get("body") or "" for c in comments[1:]]
+        reply_bodies, _ = _replies_since_reopen(
+            [c.get("body") or "" for c in comments[1:]],
+        )
         if any(
             marker in reply
             for reply in reply_bodies
@@ -424,6 +461,25 @@ def _eligible_bug_comments(
     return _select_review_threads(nodes, include_outdated=False)
 
 
+def scan_eligible_threads(code_host: CodeHost, pr_number: int) -> tuple[int, bool]:
+    """Count eligible review threads and report whether the scan succeeded.
+
+    Returns ``(count, scan_ok)``: a strict-read :class:`VCSError` yields
+    ``(1, False)`` — one fail-safe blocker — so a caller that must tell a
+    failed scan's placeholder count from a real one reads both from the same
+    host read.
+    """
+    try:
+        threads = code_host.get_pr_review_threads_strict(pr_number)
+    except VCSError:
+        logger.warning(
+            "PR #%d review-thread scan failed; counting it as one blocker",
+            pr_number, exc_info=True,
+        )
+        return 1, False
+    return len(_eligible_bug_comments(threads)), True
+
+
 def count_eligible_threads_fail_safe(code_host: CodeHost, pr_number: int) -> int:
     """Count eligible review threads, reading a failed scan as one blocker.
 
@@ -433,15 +489,7 @@ def count_eligible_threads_fail_safe(code_host: CodeHost, pr_number: int) -> int
     through the fail-loud strict reader instead and surface one blocker on
     failure — the same fail-safe shape the readiness overflow oracle uses.
     """
-    try:
-        threads = code_host.get_pr_review_threads_strict(pr_number)
-    except VCSError:
-        logger.warning(
-            "PR #%d review-thread scan failed; counting it as one blocker",
-            pr_number, exc_info=True,
-        )
-        return 1
-    return len(_eligible_bug_comments(threads))
+    return scan_eligible_threads(code_host, pr_number)[0]
 
 
 def _reply_needed_threads(
@@ -477,7 +525,10 @@ def _resolvable_thread_ids(
       confirmed delivered on this remediation lap; and
     * it carries at least one non-root comment and **every** one of them carries
       a terminal marker — a marker-less reply means a human joined the
-      discussion, so the thread is left untouched.
+      discussion, so the thread is left untouched.  Only the replies after the
+      reviewer's latest reopen reply count (:func:`_replies_since_reopen`), and a
+      thread whose latest reviewer reply is the auto-resolve one is never
+      resolved: someone unresolved it after the reviewer resolved it as fixed.
 
     Requiring a visible non-root reply is a deliberate, single-shot guard, not
     an oversight.  Resolution runs exactly once — right after this lap's reply
@@ -520,7 +571,13 @@ def _resolvable_thread_ids(
         comment_id = root.get("databaseId")
         if not isinstance(comment_id, int) or comment_id not in delivered_ids:
             continue
-        reply_bodies = [c.get("body") or "" for c in comments[1:]]
+        reply_bodies, reopen = _replies_since_reopen(
+            [c.get("body") or "" for c in comments[1:]],
+        )
+        # Someone unresolved a thread the reviewer had resolved as fixed; the
+        # reviewer never resolves it again, and neither does the loop.
+        if reopen == _AUTO_RESOLVED_MARKER:
+            continue
         if not reply_bodies:
             continue
         if not all(
@@ -535,11 +592,15 @@ def _resolvable_thread_ids(
 # Stable delimiter pair wrapping the overflow-findings list in an AI review
 # body.  Overflow findings have no inline thread, so the autonomous tend phase
 # and the human-paced comment-remediation surface parse the bug-severity lines out of the body between
-# these sentinels.  Duplicated from ``maestro_review.review`` (``maestro`` may
-# not import ``maestro_review`` — strict package separation) and kept in sync by
-# ``tests/test_tend_bug_comments.py`` (proposal 064).
-_OVERFLOW_SENTINEL_OPEN = "<!-- maestro:overflow -->"
-_OVERFLOW_SENTINEL_CLOSE = "<!-- /maestro:overflow -->"
+# these sentinels.  Duplicated from ``answerable.review`` (the external
+# reviewer, never a runtime import) and kept in sync by
+# ``tests/test_tend_bug_comments.py`` (proposal 064).  A block rendered by the
+# retired in-tree reviewer carries ``maestro:overflow`` sentinels instead; it
+# still parses through the legacy-header fallback below, which that reviewer
+# rendered ahead of its sentinel with the ``of-<hash>`` handles embedded — the
+# same fallback the reviewer's own reply-coverage audit takes.
+_OVERFLOW_SENTINEL_OPEN = "<!-- answerable:overflow -->"
+_OVERFLOW_SENTINEL_CLOSE = "<!-- /answerable:overflow -->"
 
 # Legacy header that preceded the overflow list before the sentinel pair landed
 # (proposal 064 Step 1).  An interrupted upgrade can leave a review body that
@@ -551,11 +612,15 @@ _OVERFLOW_LEGACY_HEADER = "**Additional findings** (could not be placed inline):
 # reply to or resolve, so terminal verdicts are recorded as ``of-<hash> —
 # <marker>`` lines under this sentinel on a single PR comment.  A fingerprint
 # listed here against any :data:`_BUG_COMMENT_TERMINAL_MARKERS` phrase is
-# treated as addressed and dropped from the eligible set.
-_OVERFLOW_ACK_SENTINEL = "<!-- maestro:overflow-ack -->"
+# treated as addressed and dropped from the eligible set.  This must be the
+# exact sentinel the reviewer's reply-coverage audit reads, so the loop's notion
+# of "acknowledged" equals the merge gate's: a roll-up written under the retired
+# in-tree reviewer's ``maestro:overflow-ack`` sentinel is ignored by that audit,
+# so it is ignored here too and the finding is re-acknowledged under this one.
+_OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 
 # Filler words stripped from a finding title before fingerprinting.  Mirrors
-# ``maestro_review.review._TITLE_STOPWORDS``; kept in sync by the cross-package
+# ``answerable.review._TITLE_STOPWORDS``; kept in sync by the cross-package
 # stopwords test so a recomputed legacy fingerprint matches the reviewer's
 # embedded handle for the same finding.
 _OVERFLOW_TITLE_STOPWORDS: frozenset[str] = frozenset({
@@ -608,7 +673,7 @@ class OverflowBugFinding:
 def _normalize_overflow_title(title: str) -> frozenset[str]:
     """Return the significant lowercase tokens in *title*.
 
-    Mirrors ``maestro_review.review._normalize_title`` so a recomputed legacy
+    Mirrors ``answerable.review._normalize_title`` so a recomputed legacy
     fingerprint matches the reviewer's embedded handle for the same finding.
     """
     cleaned = re.sub(r"[^a-z0-9]+", " ", title.lower())
@@ -622,7 +687,7 @@ def _normalize_overflow_title(title: str) -> frozenset[str]:
 def _overflow_fingerprint(severity: str, file: str, line: int, title: str) -> str:
     """Return the ``of-<hash8>`` handle for an overflow finding's identity.
 
-    Mirrors ``maestro_review.review._overflow_fingerprint`` (which takes a
+    Mirrors ``answerable.review._overflow_fingerprint`` (which takes a
     ``ReviewFinding``); derives the same digest from ``severity|file|line``
     when *line* is a real diff line, so a legacy overflow line without an
     embedded handle dedupes against a hardened one.  *title* is then excluded
@@ -708,7 +773,7 @@ def _acking_overflow_handles(finding: OverflowBugFinding) -> set[str]:
 def _overflow_merge_key(finding: OverflowBugFinding) -> str:
     """Return the canonical cross-block dedupe key for a *parsed* finding.
 
-    Mirrors ``maestro_review.review._overflow_merge_key``.  The union merge must
+    Mirrors ``answerable.review._overflow_merge_key``.  The union merge must
     not key on the raw embedded ``of-<hash>`` handle: a block rendered before
     #3326 embedded the *title*-derived handle, re-minted on every reworded
     review, so one still-open finding carries a different handle in each
@@ -839,7 +904,7 @@ def _fetch_eligible_overflow_findings(
     every severity not yet acknowledged via
     :func:`_eligible_overflow_bug_findings`.  Terminal markers are likewise
     unioned across every sentinel-carrying comment body, matching
-    ``maestro_review.review._parse_overflow_ack``.
+    ``answerable.review._parse_overflow_ack``.
     The acknowledgement comments are fetched only when an overflow block is
     actually present; a host read error on either side returns no findings
     rather than degrading, since acting without the acknowledgement state could
@@ -883,7 +948,7 @@ def _fetch_eligible_overflow_findings(
         )
         return [], False
     # Union the terminal markers across every sentinel-carrying comment body,
-    # matching ``maestro_review.review._parse_overflow_ack``: reading only the
+    # matching ``answerable.review._parse_overflow_ack``: reading only the
     # newest roll-up dropped acks recorded on an earlier one.
     ack_body = "\n".join(
         body for body in comment_bodies if _OVERFLOW_ACK_SENTINEL in body
@@ -1142,9 +1207,9 @@ def _in_conflict_cooldown(
     """Whether a recent failed auto-merge attempt is still cooling down.
 
     Tend writes ``last_conflict_resolution_attempt_at`` every time it
-    routes a conflict into ``next_task_directive`` so the same PR is
+    routes a conflict to a remediation so the same PR is
     not re-routed on every iteration.  The cooldown bounces tend off
-    that PR until the directive has had a chance to land a fix.
+    that PR until the remediation has had a chance to land a fix.
 
     Proposal 099: a moved ``origin/main`` invalidates the cooldown exactly
     as a moved head does (#2821). The base SHA the anchor was stamped
@@ -1485,7 +1550,7 @@ async def tend_evolution_prs(
       (cooldown-throttled) — the LLM never touches a conflicted tree
       here.  :meth:`MaestroAgent._route_pr_feedback_to_pending_requests`
       (in ``maestro/agent.py``) appends that entry to
-      ``SelfModel.pending_pr_requests`` so the next
+      ``LoopState.pending_pr_requests`` (``loop_state.json``) so the next
       ``_run_task_phase`` drains it and runs the remediation task;
     * for clean-merge-followed-by-broken-gates PRs, resets the merge
       and records the gate summary onto
@@ -1746,6 +1811,17 @@ async def tend_evolution_prs(
         # lazily on demand rather than once per loop iteration.
         head_sha: str | None = None
 
+        # A non-stale CHANGES_REQUESTED decision still skips merge-tending and
+        # the catch-up merge, but the skip is *deferred* until after the bug
+        # comment routing and the owed-act observation below: those two
+        # measurements are deliberately placed before the ``is_current`` and
+        # conflict-cooldown short-circuits so a PR the walk stops tending is
+        # still measured, and the CHANGES_REQUESTED skip must not short-circuit
+        # ahead of them (otherwise a skipped PR records neither
+        # ``bug_comments_routed`` nor ``owed_acts_observed``, and a latched
+        # handoff stand-down the walk skipped goes unreleased).
+        changes_requested_skip = False
+
         if (pr.review_decision or "").upper() == "CHANGES_REQUESTED":
             head_sha = _resolve_pr_head_sha(engine, pr, branch)
             if _review_decision_is_stale(engine, pr, head_sha):
@@ -1767,7 +1843,7 @@ async def tend_evolution_prs(
                         pr.head_ref,
                     ),
                 )
-                continue
+                changes_requested_skip = True
 
         # Unresolved AI bug comments need remediation regardless of merge
         # state: the reviewer's advisory ``review`` check is excluded from
@@ -1843,6 +1919,13 @@ async def tend_evolution_prs(
         )
         result.owed_acts_observed[pr.number] = act
         result.owned_blockers_observed[pr.number] = blocker
+
+        # Deferred CHANGES_REQUESTED skip: the bug comments are routed and the
+        # owed act is observed above, but merge-tending and the catch-up merge
+        # stay skipped while the (non-stale) review asks for changes.
+        if changes_requested_skip:
+            continue
+
         is_current = staleness.commits_behind == 0
         if is_current and not _branch_has_local_commits_ahead(
             engine,
@@ -2072,8 +2155,7 @@ def _stamp_cooldown_skip(
 
     The row is stamped ``"diverged"`` on exactly that reading and
     ``"aligned"`` otherwise, through the one shared renderer
-    :func:`~maestro.remediation_tracker.format_cooldown_skip_detail` the
-    sensor parses back. Reading the already-populated observation costs
+    :func:`~maestro.remediation_tracker.format_cooldown_skip_detail`. Reading the already-populated observation costs
     nothing — no host, VCS or SDK call — and the enum member appears only as
     a comparison operand, so the owed-act chokepoint's sole-owner guard stays
     clean. Unflagged: the reading must be takeable with ``[loop]
@@ -2306,7 +2388,7 @@ async def _tend_single_pr(
     takes the gates + push path, while only a genuine local conflict
     records its conflicted file list on
     :attr:`TendPRsResult.conflicts_routed` so the LLM-driven
-    remediation runs through the normal ``generate_task`` path on
+    remediation runs through the normal ``_run_task_phase`` path on
     the next iteration.  Post-merge gate failures reset the branch
     and append to :attr:`TendPRsResult.quality_gates_routed` the
     same way.
@@ -2788,7 +2870,7 @@ async def _tend_single_pr(
     if not merge.success:
         # Unexpected conflict on a branch the host adapter called clean.
         # Abort and route the same way as the flagged-conflict path so
-        # the next iteration's ``generate_task`` produces a fix task.
+        # the next iteration's ``_run_task_phase`` runs a fix task.
         engine._vcs.abort_merge()
 
         # Deliver a gate-validated local resolution before routing the
@@ -3068,7 +3150,7 @@ def _reconcile_remote_pr_head(
     PR must stop: a hard :class:`VCSError` is recorded on
     ``result.errors``; a conflict with local work aborts the merge
     and routes ``result.conflicts_routed`` so the next
-    ``generate_task`` produces a fix task — never push a diverged
+    ``_run_task_phase`` runs a fix task — never push a diverged
     head, never force-push, never retry the rejected push. Both
     stop paths check the working tree back out to ``main``.
     """

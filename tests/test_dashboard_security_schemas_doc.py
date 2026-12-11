@@ -11,10 +11,11 @@ from maestro.dashboard import routes
 _DOC = Path(__file__).resolve().parent.parent / "docs" / "dashboard-security.md"
 _SECTION_HEADER = "## Strict Request Schemas (proposal 022)"
 _SCHEMAS = (
-    "PlanApproveBody", "PlanRejectBody", "RejectRequest", "MessageRequest",
+    "PlanApproveBody", "PlanRejectBody", "MessageRequest",
 )
 _STALE_CLAIMS = (
-    "`RejectRequest` (plan + publication reject)",
+    "`RejectRequest`",
+    "Publication approve",
     "Approve endpoints take no body by design",
     "proposal 021's scope",
 )
@@ -41,12 +42,12 @@ def test_strict_schemas_section_matches_live_schemas() -> None:
     assert "content_hash" in section
     assert "422" in section
     assert "409" in section
-    assert "`RejectRequest` covers publication reject" in section
+    assert not hasattr(routes, "RejectRequest")
     for stale in _STALE_CLAIMS:
         assert stale not in section
 
 
-def test_publication_approve_is_the_only_bodiless_approve_route() -> None:
+def test_no_approve_route_is_bodiless() -> None:
     agent = MagicMock()
     agent.config.max_page_size = 100
     agent.config.log_buffer_size = 500
@@ -56,11 +57,9 @@ def test_publication_approve_is_the_only_bodiless_approve_route() -> None:
         if isinstance(r, APIRoute) and r.path.endswith("/approve")
     }
     bodiless = sorted(path for path, r in approve.items() if r.body_field is None)
-    assert bodiless == [
-        "/api/publications/{proposal_id}/approve",
-    ]
+    assert bodiless == []
     plan_body = approve["/api/plans/{plan_id}/approve"].body_field
     assert plan_body is not None
     assert plan_body.field_info.annotation is routes.PlanApproveBody
     section = _section_body(_DOC.read_text(encoding="utf-8"))
-    assert "Publication approve is the only approve endpoint that takes no body" in section
+    assert "Every approve endpoint takes a body" in section

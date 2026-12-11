@@ -1115,48 +1115,33 @@ async def test_run_executor_sdkerror_tears_down_branch(make_agent) -> None:  # t
     agent._vcs.delete_branch.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "category", [ErrorCategory.RATE_LIMIT, ErrorCategory.UNKNOWN],
-)
 @pytest.mark.asyncio
-async def test_run_distill_findings_sdk_error_still_records_task(make_agent, category) -> None:  # type: ignore[no-untyped-def]
-    """An SDKError from _distill_findings must not discard the record.
-
-    _distill_findings runs at phase 5b, after every step has executed and the
-    branch is committed. Enrichment is best-effort, so an SDK failure there
-    degrades to ``key_findings=None`` and the TaskRecord is still built and
-    persisted — the outcome, errors, and duration of a completed task are never
-    thrown away. Parametrized over a transient (RATE_LIMIT) and a
-    non-transient (UNKNOWN) category because the 5b guard is deliberately
-    category-blind: the record must survive regardless of why the cosmetic
-    enrichment failed. VCS teardown still runs (and here the branch is deleted,
-    since has_changes defaulted to False so nothing was committed).
+async def test_run_key_findings_need_no_sdk_call(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """``key_findings`` is a pure step digest: an agent-level SDK seam that
+    raises cannot reach it, so the record persists the digest.
     """
     agent = make_agent()
     plan_response = json.dumps([{"description": "Step 1"}])
     step_response = "Done."
 
-    async def _fail_distill(**_k):  # type: ignore[no-untyped-def]
-        raise SDKError("distill stalled", category=category)
+    async def _fail(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise SDKError("agent seam reached", category=ErrorCategory.UNKNOWN)
 
     with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
          patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", side_effect=_fail_distill):
+         patch("maestro.agent.query", side_effect=_fail), \
+         patch("maestro.agent.query_on_session", side_effect=_fail):
         mock_plan.return_value = MockQueryResult(response=plan_response)
         mock_exec.return_value = MockQueryResult(response=step_response)
-        # No SDKError escapes run() — the enrichment failure is absorbed.
         record = await agent.run("goal")
 
     assert record.outcome == "success"
-    assert record.key_findings is None
-    # The completed task's record reached memory rather than being discarded.
+    assert record.key_findings is not None
+    assert record.key_findings.startswith("- [")
+    assert "Step 1" in record.key_findings
     tasks = agent.memory.get_recent_tasks()
     assert tasks[0].task_id == record.task_id
-    assert tasks[0].key_findings is None
-
-    agent._vcs.discard_changes.assert_called()
-    agent._vcs.checkout.assert_called_with("main")
-    agent._vcs.delete_branch.assert_called_once()
+    assert tasks[0].key_findings == record.key_findings
 
 
 @pytest.mark.asyncio
@@ -1222,7 +1207,8 @@ async def test_run_entry_time_reset_discards_before_branching(make_agent) -> Non
 async def test_shutdown_guard_defeated_by_run_loop_inner_finally(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Issue #189: run_loop() inner finally restores _running=True, defeating shutdown() guard.
 
-    When shutdown() is called directly during a sub-operation (e.g. contemplate),
+    When shutdown() is called directly during a sub-operation (e.g. message
+    processing),
     run_loop()'s compensating ``finally: self._running = True`` reverts the flag
     that shutdown() set to False.  The outer finally then calls shutdown() a
     second time and the idempotency guard (``if not self._running: return``)
@@ -1230,9 +1216,9 @@ async def test_shutdown_guard_defeated_by_run_loop_inner_finally(make_agent) -> 
     entries and duplicate "Maestro loop stopped." notifications.
 
     This test reproduces the exact interleaved sequence:
-      1. run_loop → contemplate phase
-      2. contemplate body calls shutdown() directly (simulating external caller)
-      3. contemplate returns → contemplate's own finally sets _running=False
+      1. run_loop → message-processing phase
+      2. _process_messages body calls shutdown() directly (simulating external caller)
+      3. _process_messages returns
       4. run_loop's compensating finally sets _running=True  ← defeats guard
       5. shutdown event check → loop breaks
       6. outer finally → shutdown() again → guard SHOULD block but doesn't
@@ -1258,8 +1244,8 @@ async def test_shutdown_guard_defeated_by_run_loop_inner_finally(make_agent) -> 
 
     agent.journal.record_event = tracking_record_event  # type: ignore[method-assign]
 
-    async def contemplate_that_triggers_shutdown(**kwargs: object) -> str:
-        """Simulate an external shutdown() call arriving mid-contemplate.
+    async def process_messages_that_triggers_shutdown(**kwargs: object) -> str:
+        """Simulate an external shutdown() call arriving mid-phase.
 
         In production this happens when application code or a test harness
         calls shutdown() directly while run_loop() is inside a sub-operation.
@@ -1270,12 +1256,12 @@ async def test_shutdown_guard_defeated_by_run_loop_inner_finally(make_agent) -> 
         agent._ensure_shutdown_event().set()
         return "reflection"
 
-    agent.contemplate = contemplate_that_triggers_shutdown  # type: ignore[method-assign]
+    agent._process_messages = process_messages_that_triggers_shutdown  # type: ignore[method-assign]
 
     # Run the loop — it will:
-    #   1. Enter contemplate phase
-    #   2. contemplate calls shutdown() → _running=False, side effects fire once
-    #   3. contemplate's own finally → _running=False (harmless)
+    #   1. Enter the message-processing phase
+    #   2. _process_messages calls shutdown() → _running=False, side effects fire once
+    #   3. _process_messages returns
     #   4. run_loop compensating finally → _running=True  (BUG: defeats guard)
     #   5. shutdown event → break
     #   6. outer finally → shutdown() again → guard SHOULD block but _running=True

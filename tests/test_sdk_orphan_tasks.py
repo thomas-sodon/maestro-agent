@@ -13,10 +13,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro.sdk import (
+    QueryOptions,
     _probe_anyio_deadline_message_format,
     configure_sdk_transcripts,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER
 from tests.test_sdk import (
     _result_msg,
 )
@@ -796,12 +798,12 @@ class TestSdkChildOwnerScoping:
             await closer
 
         async def run_a() -> str:
-            result = await query(prompt="a")
+            result = await query(prompt="a", options=QueryOptions(caller=SEAM_CALLER))
             releases["b"].set()  # B's closer finishes only after A's drain
             return result.response
 
         async def run_b() -> str:
-            return (await query(prompt="b")).response
+            return (await query(prompt="b", options=QueryOptions(caller=SEAM_CALLER))).response
 
         with patch("maestro.sdk._query", side_effect=gen):
             responses = await asyncio.gather(run_a(), run_b())
@@ -835,7 +837,7 @@ class TestSdkChildOwnerScoping:
         client.disconnect = AsyncMock()
 
         with patch("maestro.sdk.ClaudeSDKClient", return_value=client):
-            session = await create_session("hi")
+            session = await create_session("hi", options=QueryOptions(caller=SEAM_CALLER))
 
         owner = getattr(session, _SESSION_CHILD_OWNER_ATTR)
         assert spawned[0].get_context().get(_SDK_CHILD_OWNER) is owner
@@ -878,7 +880,7 @@ class TestSdkChildOwnerScoping:
         fresh.disconnect = AsyncMock()
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=[resumed, fresh]):
-            session = await create_session("hi", resume_session_id="old")
+            session = await create_session("hi", resume_session_id="old", options=QueryOptions(caller=SEAM_CALLER))
 
         assert session is fresh
         owner = getattr(session, _SESSION_CHILD_OWNER_ATTR)

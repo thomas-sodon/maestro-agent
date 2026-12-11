@@ -13,6 +13,8 @@
 
 ## Description
 
+> **Partly retired by [169](169-retirements-w-r.md).** The `MEASUREMENT-COSTUME` sensor and `investigation_observable_gate` were retired by r3 #4741 (r2 #4739 removed only their contemplation display). `assess_frame_discharge` and `bind_costume_discharge_to_partial` stay live.
+
 > Status updated to shipped on 2026-08-14 by /plan-proposal — see [README.md](../README.md#shipped) for the landing record.
 
 A task carries two shapes: the **frame** — how its goal describes it ("measure", "investigate", "probe") — and the **discharge** — what it actually produced (a tracked production file, a net diff to an existing file, or a recorded reading). Today nothing binds the two. The frame is classified from the goal string alone (`classify_task_shape`), the discharge is recorded in the completed `TaskRecord`, and no code compares them. The consequence is a reflex the running agent has named and cannot grip: it frames a task as investigation and discharges it as construction, because construction is the "safe motion that always succeeds" while a genuine investigation has no defined, loseable deliverable. The agent's own self-model calls this `measurement-costume`, `construction-default`, and `loseability-flight`; it has also correctly diagnosed why every attempted cure has failed — `sensor-not-actuator: I propose passive sensors to cure reflexes only a choice-phase actuator can change`.

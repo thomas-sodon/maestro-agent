@@ -13,8 +13,7 @@
 
 > Status updated to shipped on 2026-07-11 by /update-proposals — see [README.md](../README.md#shipped) for the landing record.
 
-The operator asked why Maestro waited for the Tend push instead of pushing
-itself. The live
+Thomas asked: *"Why do you need to await tend push? Push it yourself!"* The live
 data answers: **Maestro was pushing.** The reflog of `maestro/evolve/fb29ca933941`
 (PR #2884) shows seven pushes on 2026-07-03 alone. What Maestro was not doing was
 telling the truth about it — and then, one by one, its own anti-treadmill

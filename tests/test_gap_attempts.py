@@ -147,7 +147,7 @@ async def test_cooldown_records_issue_bearing_deferral() -> None:
     engine = _engine([rejected])
     plan = _plan("new", title="Fix gate")
     await submit_for_review(engine, plan)
-    reason = engine._memory.mark_plan_obsolete.call_args.args[1]
+    reason = engine._memory.save_refused_plan.call_args.args[1]
     assert reason.startswith(f"{DEFERRED_COOLDOWN_TAG}r1] exact title")
     assert len(reason) <= 280
 
@@ -165,7 +165,7 @@ async def test_cooldown_restatement_records_deferral() -> None:
         rationale="the gate on main is red because ruff fails",
     )
     await submit_for_review(engine, plan)
-    reason = engine._memory.mark_plan_obsolete.call_args.args[1]
+    reason = engine._memory.save_refused_plan.call_args.args[1]
     assert reason.startswith(f"{DEFERRED_COOLDOWN_TAG}r1] restatement")
 
 
@@ -183,7 +183,7 @@ async def test_exact_title_duplicate_of_live_plan_is_an_attempt() -> None:
     engine = _engine([_plan("live1", "approved", title="T")])
     plan = _plan("new", title="T")
     await submit_for_review(engine, plan)
-    reason = engine._memory.mark_plan_obsolete.call_args.args[1]
+    reason = engine._memory.save_refused_plan.call_args.args[1]
     assert reason == "Near-duplicate of live1 (exact title)"
     plan.status = "obsolete"
     plan.obsolete_reason = reason
@@ -254,3 +254,15 @@ def test_count_since_unparseable_stamp_still_counts() -> None:
     since = datetime(2026, 10, 5, tzinfo=UTC)
     plans = [_plan("bad", "rejected", created_at="not a date"), _plan("e", "rejected", created_at="")]
     assert count_gap_attempts(plans, 7, since=since) == 2
+
+
+def test_mint_chain_counts_one_attempt() -> None:
+    """A chain the mint links (``_link_proposal_chain``) spends one gap attempt."""
+    from maestro.evolution import EvolutionEngine
+
+    slices = [_plan(f"s{i}") for i in range(3)]
+    EvolutionEngine._link_proposal_chain("t", "g", slices, default_goal="g")
+    assert count_gap_attempts(slices, 7) == 0
+    for plan in slices:
+        plan.status = "rejected"
+    assert count_gap_attempts(slices, 7) == 1

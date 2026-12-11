@@ -22,6 +22,7 @@ from maestro.cost_tracking import CostSample, _cost_sample_from_dict
 from maestro.providers.openai import OpenAIProvider
 from maestro.sdk import QueryOptions, QueryUsage
 from maestro.state_store import StateStore, StateStoreSchemaError
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 
 def _result_msg(text: str = "ok") -> ResultMessage:
@@ -76,7 +77,7 @@ async def test_create_session_stamps_effort_sidecar() -> None:
     client = MagicMock()
     client.connect = AsyncMock()
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=lambda **_: client):
-        await sdk.create_session("hi", options=QueryOptions(effort="high"))
+        await sdk._create_session_impl("hi", options=QueryOptions(effort="high", caller=SEAM_CALLER))
     assert client._maestro_effort == "high"
 
 
@@ -91,7 +92,7 @@ async def test_session_turn_records_session_effort_not_turn_intent(
         _maestro_effort="high", _maestro_model="claude-opus-4-8",
         _maestro_betas=None,
     )
-    await sdk.query_on_session(session, "p", caller="introspect")  # type: ignore[arg-type]
+    await sdk.query_on_session(tag_session(session), "p", caller="planner")  # type: ignore[arg-type]
     sample = _sample(backend)
     assert sample.effort == "high"
     assert sample.model == "claude-opus-4-8"
@@ -108,7 +109,7 @@ async def test_magicmock_session_records_default_not_a_mock(
         yield _result_msg()
 
     session.receive_messages = receive
-    await sdk.query_on_session(session, "p", caller="c")
+    await sdk.query_on_session(tag_session(session), "p", caller=SEAM_CALLER)
     sample = _sample(backend)
     assert sample.effort == "default"
     assert sample.model is None
@@ -117,7 +118,7 @@ async def test_magicmock_session_records_default_not_a_mock(
 @pytest.mark.asyncio
 async def test_non_str_stamped_effort_records_default(backend: MagicMock) -> None:
     session = _FakeSession(_maestro_effort=5)
-    await sdk.query_on_session(session, "p", caller="c")  # type: ignore[arg-type]
+    await sdk.query_on_session(tag_session(session), "p", caller=SEAM_CALLER)  # type: ignore[arg-type]
     assert _sample(backend).effort == "default"
 
 
@@ -127,7 +128,7 @@ async def test_one_shot_records_call_effort(backend: MagicMock) -> None:
         yield _result_msg()
 
     with patch("maestro.sdk._query", side_effect=gen):
-        await sdk.query("p", options=QueryOptions(effort="medium"))
+        await sdk._query_impl("p", options=QueryOptions(effort="medium", caller=SEAM_CALLER))
     assert _sample(backend).effort == "medium"
 
 
@@ -137,7 +138,7 @@ async def test_one_shot_without_effort_records_default(backend: MagicMock) -> No
         yield _result_msg()
 
     with patch("maestro.sdk._query", side_effect=gen):
-        await sdk.query("p", options=QueryOptions(caller="execute_step"))
+        await sdk._query_impl("p", options=QueryOptions(caller="execute_step"))
     assert _sample(backend).effort == "default"
 
 

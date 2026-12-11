@@ -1,0 +1,13 @@
+{
+  "id": "S3_cache_prefix_carryover",
+  "tier": "S",
+  "caller": "propose_plan",
+  "k": 1,
+  "need": 1,
+  "max_usd": 2.0,
+  "input": {
+    "experiment": "cache_prefix",
+    "prompt": "This is a prompt-cache measurement, not a planning request. Reply with the single word OK."
+  },
+  "oracles": ["cache_measured"]
+}

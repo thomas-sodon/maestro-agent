@@ -13,12 +13,16 @@ endpoints on a Docker mock server.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from maestro.vcs import (
+    GIT_LOG_SEARCH_MAX_COUNT,
+    GIT_LOG_SEARCH_TIME_CAP_SECONDS,
     CommitInfo,
+    GitLogSearch,
     IssueClosure,
     IssueMeta,
     LabelRemoval,
@@ -63,8 +67,10 @@ class MockVCS:
     def get_head_hash(self) -> str | None:
         return self._real.get_head_hash()
 
-    def checkout_new_branch(self, branch: str) -> None:
-        self._real.checkout_new_branch(branch)
+    def checkout_new_branch(
+        self, branch: str, start_point: str | None = None,
+    ) -> None:
+        self._real.checkout_new_branch(branch, start_point=start_point)
 
     def checkout(self, branch: str) -> None:
         self._real.checkout(branch)
@@ -109,6 +115,27 @@ class MockVCS:
         return self._real.get_file_log_p(
             rev_range, file_path, max_chars=max_chars,
         )
+
+    def git_log_search(
+        self,
+        nouns: Sequence[str],
+        *,
+        since: str | None = None,
+        paths: Sequence[str] = (),
+        rev: str = "HEAD",
+        max_count: int = GIT_LOG_SEARCH_MAX_COUNT,
+        time_cap_seconds: float = GIT_LOG_SEARCH_TIME_CAP_SECONDS,
+    ) -> GitLogSearch:
+        return self._real.git_log_search(
+            nouns, since=since, paths=paths, rev=rev, max_count=max_count,
+            time_cap_seconds=time_cap_seconds,
+        )
+
+    def commit_exists(self, sha: str) -> bool:
+        return self._real.commit_exists(sha)
+
+    def show_path(self, sha: str, path: str) -> str | None:
+        return self._real.show_path(sha, path)
 
     # -- Remote ops (in-memory) ---------------------------------------------
 
@@ -219,13 +246,8 @@ class MockCodeHost:
     # Keyed by ``head_ref`` to mirror the SubprocessCodeHost contract.
     pr_merge_states: dict[str, PrMergeState] = field(default_factory=dict)
     next_pr_url: str | None = None
-    # Owner/repo introspection knobs for proposals 030-033.
+    # Login returned by ``resolve_owner``.
     mock_owner: str = "test-owner"
-    existing_repos: set[str] = field(default_factory=set)
-    resolve_owner_fail: bool = False
-    # Counter: when > 0, the next ``create_public_repo`` call raises VCSError
-    # and decrements. Lets tests simulate a transient ``gh repo create`` fail.
-    create_public_repo_fail_count: int = 0
     # Hard failure counter: _maybe_fail() raises VCSError (for create_pr,
     # post_pr_review).
     fail_count: int = 0
@@ -263,7 +285,6 @@ class MockCodeHost:
     reply_calls: list[dict[str, Any]] = field(default_factory=list)
     ref_check_run_reads: list[str] = field(default_factory=list)
     resolve_calls: list[str] = field(default_factory=list)
-    created_public_repos: list[dict[str, str]] = field(default_factory=list)
 
     _next_issue_number: int = field(default=1, repr=False)
     _next_pr_number: int = field(default=1, repr=False)
@@ -340,8 +361,10 @@ class MockCodeHost:
     def is_pr_closed(self, pr_number: int) -> bool:
         return pr_number in self.closed_prs
 
-    def get_issue_state(self, number: int) -> str | None:
-        return self.issue_states.get(number)
+    def is_pull_request(self, number: int) -> bool | None:
+        # Every number is a PR, so component tests keep their PR semantics.
+        return True
+
 
     def get_pr_base_branch(self, pr_number: int) -> str:
         return self.pr_base_branches.get(pr_number, "main")
@@ -581,26 +604,4 @@ class MockCodeHost:
         return None
 
     def resolve_owner(self) -> str:
-        if self.resolve_owner_fail:
-            return ""
         return self.mock_owner
-
-    def repo_exists(self, owner: str, name: str) -> bool:
-        return f"{owner}/{name}" in self.existing_repos
-
-    def create_public_repo(
-        self, name: str, description: str, *, owner: str = "",
-    ) -> str:
-        if self.create_public_repo_fail_count > 0:
-            self.create_public_repo_fail_count -= 1
-            raise VCSError("Mock create_public_repo failure")
-        resolved = owner or self.resolve_owner()
-        if not resolved:
-            raise VCSError("create_public_repo: owner not resolvable")
-        url = f"https://github.com/{resolved}/{name}"
-        self.created_public_repos.append({
-            "owner": resolved, "name": name, "description": description,
-            "url": url,
-        })
-        self.existing_repos.add(f"{resolved}/{name}")
-        return url

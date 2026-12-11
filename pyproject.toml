@@ -1,15 +1,15 @@
 [project]
 name = "maestro"
 version = "0.1.0"
-description = "Archived experiment: an autonomous agent on the Claude Agent SDK that proposes changes to its own code under human approval"
+description = "A human-gated engineering agent on the Claude Agent SDK that resolves issues a human files, with every code change behind human approval"
 requires-python = ">=3.14"
 license = "MIT"
 authors = [{ name = "Thomas Sodon" }]
 dependencies = [
-    "claude-agent-sdk>=0.2.165",
+    "claude-agent-sdk>=0.2.189",
     "mcp>=2.3.0,<3",
-    "fastapi>=0.143.0",
-    "uvicorn[standard]>=0.54.0",
+    "fastapi>=0.165.1",
+    "uvicorn[standard]>=0.55.0",
     "python-telegram-bot>=22.8",
     "jinja2>=3.1.0",
     "python-dotenv>=1.2.4",
@@ -17,7 +17,7 @@ dependencies = [
     # Already resolved transitively via pydantic v2 (FastAPI); declared explicitly
     # so the declarative config shadow parse (proposal 106 Phase A) imports a
     # first-class contract rather than an incidental transitive.
-    "pydantic-settings>=2.15.0",
+    "pydantic-settings>=2.16.4",
 ]
 
 [project.optional-dependencies]
@@ -26,28 +26,36 @@ dev = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-timeout>=2.4.0",
-    "pytest-xdist>=3.8.0",
+    # 3.9.0 is the first release whose remove_node re-queues only uncompleted work units.
+    "pytest-xdist>=3.9.0",
     # Used by tests/test_inproc_mcp.py to parse the mcp version specifier;
     # declared explicitly rather than leaned on as an incidental transitive.
-    "packaging>=26.3",
+    "packaging>=26.4",
     # Used by tests/test_workflow_action_runtime.py,
     # tests/test_workload_placement.py, and tests/test_dependabot_config.py to
     # parse checked-in workflow and Dependabot YAML; declared explicitly rather
     # than leaned on as an incidental transitive of the uvicorn[standard] runtime
     # extra.
-    "pyyaml>=6.0.3",
+    "pyyaml>=6.0.4",
     "httpx",
     "respx",
-    "ruff>=0.17.0",
-    "mypy>=2.4.0",
+    "ruff>=0.17.6",
+    "mypy>=2.4.1",
+    # The external AI reviewer CI runs on every PR (.github/workflows/
+    # code-review.yml). Maestro never imports it at runtime: the loop parses the
+    # reviewer's comments through duplicated constants in maestro/evolution_tend.py,
+    # and tests/test_tend_bug_comments.py imports this package to pin those copies
+    # to the real producer. Pinned to the same full commit SHA the workflows
+    # install, kept equal by tests/test_answerable_pin.py; bump them together.
+    "answerable @ git+https://github.com/thomas-sodon/answerable-ai-review@a8ddd89a5292db98e1a92f2e02629db00d0d1147",
 ]
 browser = [
-    "playwright>=1.63.0",
+    "playwright>=1.65.3",
     "pytest-playwright>=0.10.0",
 ]
 email = [
     "aiosmtplib>=5.1.3",
-    "aioimaplib>=2.0.1",
+    "aioimaplib>=2.0.3",
 ]
 
 [project.scripts]
@@ -57,12 +65,12 @@ maestro = "maestro.cli:main"
 Repository = "https://github.com/thomas-sodon/maestro-agent"
 
 [build-system]
-requires = ["setuptools>=84.0.0"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
-# The sibling packages maestro_review/ and maestro_sdk/ live in their own
-# source trees with their own pyproject.toml and are installed separately
-# (see docs/deployment.md + .github/workflows/quality-gates.yml). They must be
+# The sibling package maestro_sdk/ lives in its own
+# source tree with its own pyproject.toml and is installed separately
+# (see docs/deployment.md + .github/workflows/quality-gates.yml). It must be
 # excluded here: `include = ["maestro*"]` would otherwise sweep maestro_sdk into
 # maestro's editable install as a namespace mapped at the project *root* (which
 # holds no importable module — the package is under maestro_sdk/src/maestro_sdk),
@@ -70,7 +78,7 @@ build-backend = "setuptools.build_meta"
 # ModuleNotFoundError whenever the sibling is not installed first.
 [tool.setuptools.packages.find]
 include = ["maestro*"]
-exclude = ["maestro_review*", "maestro_sdk*"]
+exclude = ["maestro_sdk*"]
 
 # --- Quality Gate Configuration ---
 
@@ -95,7 +103,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["maestro", "maestro_review"]
+known-first-party = ["maestro"]
 
 [tool.mypy]
 python_version = "3.14"
@@ -130,20 +138,29 @@ ignore_missing_imports = true
 # own the site-packages .pth — which is the behaviour a per-checkout gate wants.
 pythonpath = ["maestro_sdk/src"]
 asyncio_mode = "strict"
-addopts = "--cov=maestro --cov=maestro_review --cov-report=term-missing --cov-fail-under=100 -m 'not browser' --durations=10"
+# Worker restarts are disabled (issue #4725) by tests/conftest.py's
+# `disable_worker_restart`, not here: `--max-worker-restart` is an xdist option,
+# so in addopts it would break every `-p no:xdist` run (scripts/live-check.sh)
+# with "unrecognized arguments". Why a crashed worker is not replaced: to fail
+# fast. xdist re-queues the crashed test's file, so a replacement runs the
+# crashing test again and a slow test killed by pytest-timeout crashes each
+# replacement in turn (and on a runner short of memory a replacement starts
+# into the same OOM), wasting time before the gate classifier reads the
+# "worker 'gwN' crashed while running" report as UNAVAILABLE and answers with
+# a serial re-run that prints the Timeout dump. (xdist below 3.9 also
+# deadlocked the loadfile scheduler after a replacement, hence the 3.9 floor.)
+# A worker crash here is usually pytest-timeout's thread method calling
+# os._exit(1) on a test over its budget. Its "Timeout" dump goes to the worker's
+# stdout, which execnet points at /dev/null, so only the serial re-run shows it.
+addopts = "--cov=maestro --cov-report=term-missing --cov-fail-under=100 -m 'not browser and not live' --durations=10"
 timeout = 5
 timeout_method = "thread"
 markers = [
     "browser: browser-based UI tests (require Playwright)",
     "component: component integration tests (mock external services at Python level)",
     "browser_context_args: pass browser context args to the Playwright browser context (registered by pytest-playwright at browser-run time)",
-]
-
-[tool.coverage.run]
-omit = [
-    # Integration modules tested via component tests (mocked in unit tests)
-    "maestro_review/sdk.py",
-    "maestro_review/github.py",
+    "live: real-LLM end-to-end suite under tests/live (opt-in: MAESTRO_LIVE_LLM=1 plus a real credential; never in CI; agents never run it)",
+    "live_cost(max_usd): per-test live spend ceiling (tests/live only)",
 ]
 
 [tool.coverage.report]

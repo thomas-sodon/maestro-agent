@@ -13,9 +13,8 @@ the same effects — only the receiver changed from ``self`` to a first
 positional ``agent`` argument, matching
 :func:`maestro.loop.task_outcome.classify_task_outcome` and
 :func:`maestro.loop.remediation_stamps.apply_host_state_stamp_gate`.
-``check_merge_clean`` and the ``_OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE``
-constant are imported from their defining modules; tests patch
-``check_merge_clean`` on this module.
+``check_merge_clean`` is imported from its defining module; tests patch
+it on this module.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ from typing import TYPE_CHECKING
 
 from maestro.contributions import check_merge_clean
 from maestro.evolution_tend import _resolvable_thread_ids
-from maestro.loop.pr_remediation import _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE
 from maestro.pr_remediation_state import Marker
 from maestro.remediation_tracker import (
     BranchReachability,
@@ -123,9 +121,8 @@ def apply_push_delivery_reconciliation(
     costume for ``DELIVERED_AWAITING_MERGE``; a failed push, or one never
     attempted on a branch git proves is ``OWNED_AHEAD``, records
     ``OWNED_PUSH_AVAILABLE`` (with a PUSH FAILED suffix on the failed arm)
-    and fires the bounded fire-or-close directive into an *empty*
-    ``next_task_directive`` slot — never the external-deferral costume,
-    since pushing the resolution is an owned act. Returns the possibly
+    — never the external-deferral costume, since pushing the resolution is
+    an owned act. Returns the possibly
     rewritten ``(push_delivered, push_error, remediation_note)`` for the
     downstream stages and the ``TaskRecord`` constructor to read.
     """
@@ -172,14 +169,13 @@ def apply_push_delivery_reconciliation(
     # single unconditional path: a push that failed both attempts, and a
     # push never attempted on a branch git proves is ``OWNED_AHEAD``,
     # both record ``Marker.OWNED_PUSH_AVAILABLE`` (with a PUSH FAILED
-    # suffix on the failed arm) and route a bounded fire-or-close
-    # directive — never the ``AWAITING_TEND_PUSH`` external-deferral
+    # suffix on the failed arm) — never the ``AWAITING_TEND_PUSH`` external-deferral
     # costume, because pushing the resolution is *my* act
     # (``classify_blocker_ownership`` classifies ``AWAITING_PUSH``
     # owned), so keeping it would have the loop write, in its own hand,
     # the verdict its own remediation preamble forbids for an owned
     # blocker. That deferral record is not inert: it feeds the
-    # costume-signature brake, FORCED-QUIET-RATIO, the verdict-fetch gate
+    # costume-signature brake, the verdict-fetch gate
     # and the audit rules that police narrated-but-unlanded resolutions,
     # so the honest marker keeps the loop from manufacturing the exact
     # signal its audit layer spends its budget contesting. A
@@ -249,11 +245,10 @@ def apply_push_delivery_reconciliation(
             # entered §4c (its guard is ``outcome in (success,
             # partial)``, not §4c's ``success``), and §4e/§4f rewrite
             # what they find. On such a note the replace matches
-            # nothing, so without this the directive below would fire
-            # and the warning log loudly while the *record* carried
+            # nothing, so without this the warning below would log
+            # loudly while the *record* carried
             # no owned marker at all — invisible to every sensor
             # step 6 extended (``_UNDELIVERED_PARTIAL_MARKERS``,
-            # ``_FORCED_QUIET_MARKERS``, ``_ON_BRANCH_HANDOFF_MARKERS``,
             # ``_has_unconsumed_awaiting_push_verdict``), which is
             # the precise coverage the marker swap exists to keep.
             # Append rather than replace, mirroring
@@ -269,28 +264,15 @@ def apply_push_delivery_reconciliation(
                 f"{remediation_note} PUSH FAILED: {push_error}"
             )
         if resolved_marker is Marker.OWNED_PUSH_AVAILABLE:
-            # Fail-loud on both non-delivery arms, then route the
-            # next task at the act I actually own. Deferring to a
-            # non-empty slot mirrors ``_refuse_owned_push_standdown``:
-            # a higher-precedence bridge that already spoke wins.
+            # Fail-loud on both non-delivery arms.
             logger.warning(
                 "Remediation on PR branch %s did not deliver its "
                 "push (%s) — recording an owned-push partial and "
-                "routing to fire-or-close rather than deferring to "
-                "Tend.",
+                "leaving the owned push for the next lap or Tend.",
                 pr_branch,
                 "push failed" if push_delivered is False
                 else "push never attempted, branch ahead of origin",
             )
-            if remediation_pr_num is not None and pr_branch:
-                model = agent.consciousness.load_self_model()
-                if not model.next_task_directive:
-                    model.next_task_directive = (
-                        _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE.format(
-                            pr=remediation_pr_num, branch=pr_branch,
-                        )
-                    )
-                    agent.consciousness.save_self_model(model)
     return push_delivered, push_error, remediation_note
 
 
@@ -369,9 +351,7 @@ def observe_task_completion_state(
     now structural: the merge-readiness arm fires only for an owned task
     branch (``pr_branch is None``), the readiness-snapshot arm only for a
     remediation lap (``pr_branch is not None``). Both returns are pure sinks
-    — they flow into the ``TaskRecord`` constructor (and, for
-    ``merge_clean``, ``task_record.apply_merge_clean_promotion_directive`` after the
-    record is persisted) and nowhere else — so this reads run-scoped values
+    — they flow into the ``TaskRecord`` constructor and nowhere else — so this reads run-scoped values
     only, reassigns none of them, and touches no outcome machinery: a
     behaviour-preserving delegate, not a new stage.
 
@@ -379,8 +359,7 @@ def observe_task_completion_state(
     promotion campaigns, so probe the kept branch against ``origin/main`` at
     the moment it is freshest: a zero-SDK-cost ``git merge-tree`` with no
     working-tree side effects. The verdict rides the task record so future
-    triage can see which branches were clean at completion; the clean-merge
-    promotion directive is applied later (``# 5e.``). Scoped to genuine task
+    triage can see which branches were clean at completion. Scoped to genuine task
     branches — PR remediation branches are delivered to the PR by
     run()/Tend PR and merged onto ``main`` by Tend PR, so a ``source_task_id``
     promotion is meaningless for them. Only fires for a kept (committed)
@@ -420,6 +399,7 @@ def observe_task_completion_state(
         )
     ):
         agent._pr_readiness_memo.pop(remediation_pr_num, None)
+        agent._thread_scan_failed_memo.pop(remediation_pr_num, None)
         pr_readiness_snapshot_stamp = asdict(
             agent.observe_pr_readiness(remediation_pr_num, pr_branch),
         )

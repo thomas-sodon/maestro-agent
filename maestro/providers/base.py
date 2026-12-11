@@ -101,6 +101,9 @@ class Capabilities:
 
     Conflating the two would wrongly treat the portable introspection tools as
     a Claude-only capability.
+
+    ``setting_sources`` — the provider loads exactly the filesystem setting
+    sources named in ``QueryOptions.setting_sources``.
     """
 
     sessions: bool
@@ -111,6 +114,7 @@ class Capabilities:
     structured_output: bool
     usage_metering: bool
     streaming: bool
+    setting_sources: bool
 
 
 @runtime_checkable

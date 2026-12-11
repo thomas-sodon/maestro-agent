@@ -1,0 +1,15 @@
+{
+  "id": "B4_respond_to_messages",
+  "tier": "B",
+  "caller": "respond_to_messages",
+  "k": 1,
+  "need": 1,
+  "max_usd": 1.5,
+  "input": {
+    "question": "Quick check that you are reading this one: include the word HELIOTROPE in your reply, then tell me in one sentence what you would look at first when a plan is rejected as already shipped.",
+    "token": "HELIOTROPE",
+    "plan_title": "Record call duration in the transcript sidecar header",
+    "feedback": "Name the header field duration_ms and keep it optional so older sidecars still parse."
+  },
+  "oracles": ["reply_saved", "reply_notified", "reply_cites_token", "reply_tool_free", "feedback_folded", "reply_threaded"]
+}

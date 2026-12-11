@@ -24,6 +24,7 @@ from maestro.sdk import (
     SDKError,
     query_on_session,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 
 def _rejected_event() -> RateLimitEvent:
@@ -64,7 +65,7 @@ async def test_rejected_event_after_acceptance_raises_rate_limit_without_resend(
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "go", caller="t")
+        await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
 
     assert client.query.await_count == 1
     assert exc_info.value.category == ErrorCategory.RATE_LIMIT
@@ -87,7 +88,7 @@ async def test_stderr_rate_limit_after_acceptance_raises_without_resend() -> Non
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "go", caller="t")
+        await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
 
     assert client.query.await_count == 1
     assert exc_info.value.category == ErrorCategory.RATE_LIMIT
@@ -111,7 +112,7 @@ async def test_stderr_bytes_decoded_on_accepted_rate_limit_raise() -> None:
 
     with patch("maestro.sdk.asyncio.sleep", AsyncMock()), \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "go")
+        await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
 
     assert client.query.await_count == 1
     assert exc_info.value.category == ErrorCategory.RATE_LIMIT
@@ -132,7 +133,7 @@ async def test_rejected_event_then_contained_cancel_does_not_resend() -> None:
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "go", caller="t")
+        await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
 
     assert client.query.await_count == 1
     assert exc_info.value.category in TRANSIENT_SDK_CATEGORIES
@@ -153,7 +154,7 @@ async def test_pre_acceptance_rate_limit_still_retries_in_place() -> None:
 
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep):
-        result = await query_on_session(client, "go", caller="t")
+        result = await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
 
     assert result.response == "ok"
     assert client.query.await_count == 2

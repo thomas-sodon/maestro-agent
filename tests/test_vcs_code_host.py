@@ -450,6 +450,29 @@ def test_has_merged_at_failure() -> None:
         assert host.has_merged_at(42) is False
 
 
+_NOT_A_PR_STDERR = (
+    "GraphQL: Could not resolve to a PullRequest with the number of 4756. "
+    "(repository.pullRequest)"
+)
+
+
+def test_has_merged_at_not_a_pull_request_logs_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The host's "not a pull request" answer is a classification, not a
+    failure: it logs at INFO, never WARNING (#4761)."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    err = subprocess.CalledProcessError(1, "gh", stderr=_NOT_A_PR_STDERR)
+    with caplog.at_level(logging.INFO, logger="maestro"), \
+         patch("maestro.vcs.subprocess.run", side_effect=err):
+        assert host.has_merged_at(4756) is False
+
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1
+
+
 # =====================================================================
 # post_pr_review
 # =====================================================================
@@ -560,7 +583,7 @@ def test_get_pr_review_threads() -> None:
     body = json.loads(mock_run.call_args[1]["input"])
     assert "reviewThreads" in body["query"]
     # ``isOutdated`` is requested so the tend phase can skip threads whose
-    # flagged code has changed (mirrors maestro_review's processor).
+    # flagged code has changed (mirrors the reviewer's reply-coverage audit).
     assert "isOutdated" in body["query"]
     # ``author{login}`` is requested so the tend phase can attribute human
     # threads and exclude other bots' threads.
@@ -800,7 +823,7 @@ def test_get_pr_comment_bodies() -> None:
     host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
     comments_json = json.dumps({
         "comments": [
-            {"body": "<!-- maestro:overflow-ack -->\nof-aaaaaaaa — done"},
+            {"body": "<!-- answerable:overflow-ack -->\nof-aaaaaaaa — done"},
             {"body": None},
             "not-a-dict",
         ],
@@ -811,7 +834,7 @@ def test_get_pr_comment_bodies() -> None:
         )
         bodies = host.get_pr_comment_bodies(7)
 
-    assert bodies == ["<!-- maestro:overflow-ack -->\nof-aaaaaaaa — done", ""]
+    assert bodies == ["<!-- answerable:overflow-ack -->\nof-aaaaaaaa — done", ""]
     cmd = mock_run.call_args[0][0]
     assert "--json" in cmd
     assert "comments" in cmd
@@ -909,6 +932,18 @@ def test_list_issues_with_labels() -> None:
     assert cmd.count("--label") == 2
     assert "bug" in cmd
     assert "p0" in cmd
+
+
+def test_list_issues_requests_author() -> None:
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    with patch("maestro.vcs.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="[]",
+        )
+        host.list_issues()
+
+    cmd = mock_run.call_args[0][0]
+    assert "author" in cmd[cmd.index("--json") + 1].split(",")
 
 
 def test_list_issues_failure(caplog: pytest.LogCaptureFixture) -> None:
@@ -1440,6 +1475,22 @@ def test_is_pr_closed_failure_returns_false() -> None:
         assert host.is_pr_closed(42) is False
 
 
+def test_is_pr_closed_not_a_pull_request_logs_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``is_pr_closed`` on an issue number logs at INFO, never WARNING (#4761)."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    err = subprocess.CalledProcessError(1, "gh", stderr=_NOT_A_PR_STDERR)
+    with caplog.at_level(logging.INFO, logger="maestro"), \
+         patch("maestro.vcs.subprocess.run", side_effect=err):
+        assert host.is_pr_closed(4756) is False
+
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1
+
+
 # =====================================================================
 # get_pr_base_branch
 # =====================================================================
@@ -1715,14 +1766,16 @@ def test_get_pr_check_conclusion_excludes_advisory_review() -> None:
         assert host.get_pr_check_conclusion(42) == "success"
 
 
-def test_get_pr_check_conclusion_excludes_advisory_reply_coverage() -> None:
-    """A red advisory ``reply-coverage`` check alone does not yield ``failure``.
+@pytest.mark.parametrize("gate", ["replies", "reply-coverage"])
+def test_get_pr_check_conclusion_excludes_advisory_reply_coverage(gate: str) -> None:
+    """A red advisory reply-coverage check alone does not yield ``failure``.
 
-    The reply-coverage audit shows red by design while a reviewer finding sits
+    The reply-coverage audit (the ``replies`` job, or a legacy
+    ``reply-coverage`` run) shows red by design while a reviewer finding sits
     unreplied — a signal, not a broken build — so a PR whose only red check is
-    ``reply-coverage`` (with the real ``quality`` gate green) must read
-    ``success`` and stay on the main-merge path rather than be treated as
-    CI-failed and routed into a remediation loop.
+    that gate (with the real ``quality`` gate green) must read ``success`` and
+    stay on the main-merge path rather than be treated as CI-failed and routed
+    into a remediation loop.
     """
     host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
     with patch("maestro.vcs.subprocess.run") as mock_run:
@@ -1731,7 +1784,7 @@ def test_get_pr_check_conclusion_excludes_advisory_reply_coverage() -> None:
             returncode=0,
             stdout=json.dumps({
                 "statusCheckRollup": [
-                    {"name": "reply-coverage", "conclusion": "FAILURE"},
+                    {"name": gate, "conclusion": "FAILURE"},
                     {"name": "quality", "conclusion": "SUCCESS"},
                 ],
             }),
@@ -1828,8 +1881,9 @@ def test_get_pr_failing_check_names_excludes_advisory() -> None:
         assert host.get_pr_failing_check_names(42) == ["quality"]
 
 
-def test_get_pr_failing_check_names_excludes_advisory_reply_coverage() -> None:
-    """``reply-coverage`` is never named as a failing gate for a remediation."""
+@pytest.mark.parametrize("gate", ["replies", "reply-coverage"])
+def test_get_pr_failing_check_names_excludes_advisory_reply_coverage(gate: str) -> None:
+    """The reply-coverage gate is never named as a failing gate for a remediation."""
     host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
     with patch("maestro.vcs.subprocess.run") as mock_run:
         mock_run.return_value = subprocess.CompletedProcess(
@@ -1837,7 +1891,7 @@ def test_get_pr_failing_check_names_excludes_advisory_reply_coverage() -> None:
             returncode=0,
             stdout=json.dumps({
                 "statusCheckRollup": [
-                    {"name": "reply-coverage", "conclusion": "FAILURE"},
+                    {"name": gate, "conclusion": "FAILURE"},
                     {"name": "quality", "conclusion": "FAILURE"},
                 ],
             }),
@@ -2325,176 +2379,6 @@ def test_resolve_owner_empty_stdout_not_cached() -> None:
     assert mock_run.call_count == 2
 
 
-# =====================================================================
-# repo_exists — proposal 030 read helper
-# =====================================================================
-
-
-def test_repo_exists_true_on_clean_exit() -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="",
-        )
-        assert host.repo_exists("thomas-sodon", "maestro") is True
-
-
-def test_repo_exists_passes_owner_and_name_to_gh() -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="",
-        )
-        host.repo_exists("thomas-sodon", "my-project")
-
-    cmd = mock_run.call_args[0][0]
-    assert cmd == [
-        "gh", "api", "repos/thomas-sodon/my-project", "--silent",
-    ]
-
-
-def test_repo_exists_false_on_404(caplog: pytest.LogCaptureFixture) -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run, \
-         caplog.at_level("WARNING", logger="maestro.vcs"):
-        mock_run.side_effect = subprocess.CalledProcessError(
-            1, "gh",
-            stderr=(
-                "gh: Not Found (HTTP 404)\n"
-                "The repository does not exist.\n"
-            ),
-        )
-        assert host.repo_exists("thomas-sodon", "ghost-repo") is False
-
-    # 404 is an expected outcome — no warning log.
-    assert "repo_exists inconclusive" not in caplog.text
-
-
-def test_repo_exists_false_on_404_http_marker_only(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run, \
-         caplog.at_level("WARNING", logger="maestro.vcs"):
-        mock_run.side_effect = subprocess.CalledProcessError(
-            1, "gh",
-            stderr="gh: HTTP 404\nThe repository does not exist.\n",
-        )
-        assert host.repo_exists("thomas-sodon", "ghost-repo") is False
-
-    # Either 404 marker should route to the silent-False branch — no warning.
-    assert "repo_exists inconclusive" not in caplog.text
-
-
-def test_repo_exists_false_with_warning_on_other_exit(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run, \
-         caplog.at_level("WARNING", logger="maestro.vcs"):
-        mock_run.side_effect = subprocess.CalledProcessError(
-            2, "gh", stderr="gh: network timeout",
-        )
-        result = host.repo_exists("thomas-sodon", "maestro")
-
-    assert result is False
-    assert "repo_exists inconclusive" in caplog.text
-    assert "thomas-sodon/maestro" in caplog.text
-
-
-def test_repo_exists_false_on_timeout(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run, \
-         caplog.at_level("WARNING", logger="maestro.vcs"):
-        mock_run.side_effect = subprocess.TimeoutExpired("gh", 30)
-        result = host.repo_exists("thomas-sodon", "maestro")
-
-    assert result is False
-    assert "repo_exists inconclusive" in caplog.text
-
-
-# =====================================================================
-# create_public_repo — proposal 033 publication executor
-# =====================================================================
-
-
-def test_create_public_repo_returns_canonical_url() -> None:
-    """create_public_repo issues ``gh repo create`` and returns the URL."""
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        mock_run.return_value = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="",
-        )
-        url = host.create_public_repo(
-            "demo-repo", "demo description", owner="thomas-sodon",
-        )
-
-    assert url == "https://github.com/thomas-sodon/demo-repo"
-    cmd = mock_run.call_args[0][0]
-    assert cmd == [
-        "gh", "repo", "create",
-        "thomas-sodon/demo-repo",
-        "--public",
-        "--description", "demo description",
-    ]
-    # Must NOT pass --source / --push: the publication pipeline needs
-    # repo creation split from the local push so a crash between the
-    # two does not orphan the public repo.
-    assert "--source" not in cmd
-    assert "--push" not in cmd
-
-
-def test_create_public_repo_resolves_owner_when_not_supplied() -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        mock_run.side_effect = [
-            subprocess.CompletedProcess(
-                args=[], returncode=0, stdout="thomas-sodon\n",
-            ),
-            subprocess.CompletedProcess(
-                args=[], returncode=0, stdout="",
-            ),
-        ]
-        url = host.create_public_repo("demo", "desc")
-
-    assert url == "https://github.com/thomas-sodon/demo"
-    # First call resolves owner, second call creates the repo.
-    assert mock_run.call_args_list[0][0][0] == [
-        "gh", "api", "user", "--jq", ".login",
-    ]
-    second = mock_run.call_args_list[1][0][0]
-    assert second[3] == "thomas-sodon/demo"
-
-
-def test_create_public_repo_raises_when_owner_unresolvable() -> None:
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        # resolve_owner fails → returns "" → create_public_repo must raise
-        # before any ``gh repo create`` call.
-        mock_run.side_effect = subprocess.CalledProcessError(
-            1, "gh", stderr="auth required",
-        )
-        with pytest.raises(VCSError, match="resolve_owner returned empty"):
-            host.create_public_repo("demo", "desc")
-    # Only the resolve_owner call should have run.
-    assert mock_run.call_count == 1
-
-
-def test_create_public_repo_propagates_gh_failure() -> None:
-    """A non-zero ``gh repo create`` exit must surface as VCSError."""
-    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
-    with patch("maestro.vcs.subprocess.run") as mock_run:
-        mock_run.side_effect = subprocess.CalledProcessError(
-            1, "gh", stderr="name already exists on this account",
-        )
-        with pytest.raises(VCSError, match="name already exists"):
-            host.create_public_repo(
-                "demo", "desc", owner="thomas-sodon",
-            )
-
-
 # -- Fail-loud ``*_strict`` review reads (#4065) -----------------------------
 
 
@@ -2713,6 +2597,67 @@ def test_issue_meta_unreadable_is_none() -> None:
         assert host.get_issue_meta(3) is None
     with patch("maestro.vcs.subprocess.run", return_value=_completed("[1]")):
         assert host.get_issue_meta(3) is None
+
+
+# =====================================================================
+# is_pull_request (#4761)
+# =====================================================================
+
+
+@pytest.mark.parametrize(("stdout", "expected"), [("true\n", True), ("false\n", False)])
+def test_is_pull_request_reads_issue_endpoint(stdout: str, expected: bool) -> None:
+    """The issues endpoint's ``pull_request`` key classifies a number."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    with patch("maestro.vcs.subprocess.run", return_value=_completed(stdout)) as run:
+        assert host.is_pull_request(42) is expected
+
+    cmd = run.call_args[0][0]
+    assert cmd == [
+        "gh", "api", "repos/owner/repo/issues/42", "--jq", ".pull_request != null",
+    ]
+
+
+@pytest.mark.parametrize("code", ["404", "410"])
+def test_is_pull_request_404_returns_false(
+    code: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nothing at that number is "not a PR", answered without a WARNING."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    err = subprocess.CalledProcessError(1, "gh", stderr=f"gh: Not Found (HTTP {code})")
+    with caplog.at_level(logging.INFO, logger="maestro"), \
+         patch("maestro.vcs.subprocess.run", side_effect=err):
+        assert host.is_pull_request(42) is False
+
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+
+
+def test_is_pull_request_host_failure_returns_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Any other host failure is "could not answer" (``None``) and WARNs."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    err = subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
+    with caplog.at_level(logging.INFO, logger="maestro"), \
+         patch("maestro.vcs.subprocess.run", side_effect=err):
+        assert host.is_pull_request(42) is None
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize("stdout", ["", "jq: error\n", "null\n"])
+def test_is_pull_request_unexpected_stdout_returns_none(
+    stdout: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Output that is neither ``true`` nor ``false`` is "could not answer"."""
+    host = SubprocessCodeHost("owner/repo", workspace=FAKE_DIR)
+    with caplog.at_level(logging.INFO, logger="maestro"), \
+         patch("maestro.vcs.subprocess.run", return_value=_completed(stdout)):
+        assert host.is_pull_request(42) is None
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
 
 
 # =====================================================================

@@ -213,3 +213,38 @@ def test_detect_billing_auth_warns_when_both_set(
     with caplog.at_level("WARNING", logger="maestro.config"):
         Config.detect_billing_auth()
     assert "stamped metered" in caplog.text
+
+
+def test_sqlite_old_table_gains_t0_columns_and_legacy_row_reads_defaults() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute(_OLD_DDL)
+    conn.execute(
+        "INSERT INTO cost_samples (timestamp, ts_epoch, cost_usd, input_tokens, "
+        "output_tokens, cache_read_tokens, cache_creation_tokens, caller, "
+        "duration_ms, estimated, unmetered, provider) "
+        "VALUES ('2026-10-01T00:00:00+00:00', 1.0, 0.5, 1, 2, 0, 0, 'reflect', "
+        "10, 0, 0, 'anthropic')",
+    )
+    conn.commit()
+    store = StateStore(connection=conn)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(cost_samples)")}
+    assert {"run_label", "cache_creation_1h_tokens", "output_floor_applied"} <= cols
+    [sample] = store.recent_cost_samples(5)
+    assert sample.run_label is None
+    assert sample.cache_creation_1h_tokens == 0
+    assert sample.output_floor_applied is False
+
+
+def test_sqlite_t0_fields_round_trip() -> None:
+    store = StateStore(":memory:")
+    store.append_cost_sample(dataclasses.replace(
+        _sample(),
+        run_label="plan-eval-1",
+        cache_creation_tokens=10,
+        cache_creation_1h_tokens=4,
+        output_floor_applied=True,
+    ))
+    [sample] = store.load_cost_samples_since(0.0)
+    assert sample.run_label == "plan-eval-1"
+    assert sample.cache_creation_1h_tokens == 4
+    assert sample.output_floor_applied is True

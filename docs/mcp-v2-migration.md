@@ -227,5 +227,5 @@ survives once the SDK bump lands.
 - The 2.x high-level `MCPServer` (formerly `FastMCP`) API — the shim deliberately
   uses the low-level `Server` to control the wire shape `claude-agent-sdk`
   consumes.
-- Pinning the transitive dependency closure or the sibling `maestro_sdk` /
-  `maestro_review` packages — the constraints file pins the direct set only.
+- Pinning the transitive dependency closure or the sibling `maestro_sdk`
+  package — the constraints file pins the direct set only.

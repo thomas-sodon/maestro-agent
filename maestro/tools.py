@@ -6,12 +6,12 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
 
-from maestro.conscious_workspace import build_access_profile, render_active_moment
 from maestro.diagnostics import build_diagnostic_snapshot, is_noteworthy
 from maestro.evolution_fuel import is_gap_label
 from maestro.fileutil import list_dir_safe
@@ -19,6 +19,7 @@ from maestro.inproc_mcp import InprocTool, create_inproc_mcp_server, tool
 from maestro.logs import parse_app_log_tail
 from maestro.messaging import Message, MessageStore
 from maestro.notifications.base import Notifier
+from maestro.plan_review_message import PLAN_COSTUME_REFUSAL, mimics_plan_review_message
 from maestro.prompt_caps import MAX_TASK_GOAL_BYTES, cap_utf8
 from maestro.types import VALID_JOURNAL_ENTRY_TYPES, PlanStatus
 
@@ -53,7 +54,6 @@ _JOURNAL_SEPARATOR = "\n\n---\n\n"
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from maestro.conscious_workspace import ConsciousEpisodeBackend
     from maestro.consciousness import Consciousness
     from maestro.issues import IssueTracker
     from maestro.journal import Journal, JournalEntry
@@ -100,8 +100,13 @@ def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
 def messaging_tools(
     notifier: Notifier,
     message_store: MessageStore,
+    *,
+    reply_to: Callable[[], str | None] | None = None,
 ) -> list[InprocTool]:
     """Build the messaging-server tool list (vendor-neutral).
+
+    *reply_to*, when given, is read at each send for the ``reply_to`` id the
+    saved message threads to (the source instruction of a user-request task).
 
     Returns the list of :class:`InprocTool` handlers a provider's tool adapter
     materialises into the provider's wire shape.
@@ -131,6 +136,8 @@ def messaging_tools(
         text = message.strip() if isinstance(message, str) else ""
         if not text:
             raise ValueError("Message must not be empty.")
+        if mimics_plan_review_message(text):
+            raise ValueError(PLAN_COSTUME_REFUSAL)
 
         msg = Message(
             message_id=uuid.uuid4().hex[:12],
@@ -138,6 +145,7 @@ def messaging_tools(
             sender="maestro",
             content=text,
             message_type="info",
+            reply_to=reply_to() if reply_to is not None else None,
         )
         message_store.save_message(msg)
 
@@ -195,6 +203,8 @@ def messaging_tools(
 def create_messaging_server(
     notifier: Notifier,
     message_store: MessageStore,
+    *,
+    reply_to: Callable[[], str | None] | None = None,
 ) -> Any:
     """Create an MCP server with messaging tools for the agent.
 
@@ -206,7 +216,7 @@ def create_messaging_server(
     """
     return create_inproc_mcp_server(
         name="messaging",
-        tools=messaging_tools(notifier, message_store),
+        tools=messaging_tools(notifier, message_store, reply_to=reply_to),
     )
 
 
@@ -384,14 +394,8 @@ def create_journal_server(
 
 def self_awareness_tools(
     consciousness: Consciousness,
-    conscious_episodes: ConsciousEpisodeBackend | None = None,
 ) -> list[InprocTool]:
-    """Build the self-awareness-server tool list (vendor-neutral).
-
-    *conscious_episodes* is the optional read-only conscious-episode ledger the
-    two self-inspection tools read one row from; absent (the default), those
-    tools report the workspace is not configured.
-    """
+    """Build the self-awareness-server tool list (vendor-neutral)."""
 
     @tool(
         name="read_self_model",
@@ -408,83 +412,11 @@ def self_awareness_tools(
             "text": json.dumps(asdict(model), indent=2),
         }
 
-    @tool(
-        name="read_conscious_moment",
-        description=(
-            "Read the bounded selection of current context assembled this "
-            "iteration — the admitted items with their ids and provenance, and a "
-            "count of any items withheld from this session. Reflects exactly what "
-            "a reasoning consumer receives; read-only."
-        ),
-        input_schema={"type": "object", "properties": {}},
-    )
-    async def read_conscious_moment(input: Any) -> dict[str, Any]:
-        if conscious_episodes is None:
-            return {
-                "type": "text",
-                "text": "Conscious workspace is not configured.",
-            }
-        episodes = conscious_episodes.read_recent(1)
-        if not episodes:
-            return {
-                "type": "text",
-                "text": "No conscious moment has been recorded yet.",
-            }
-        # render_active_moment returns (block, redacted_item_ids); the redaction
-        # is already reflected in the block's withheld-count line, so only the
-        # block is surfaced here. "self_inspection" is the honest label for this
-        # read-only self-awareness surface — the tool may be hosted by either the
-        # task-execution or the grounded-contemplation session, so it names no
-        # single broadcast consumer; redaction is consumer-invariant, so the block
-        # matches what any reasoning consumer would receive.
-        block, _redacted = render_active_moment(
-            episodes[0].moment, "self_inspection",
-        )
-        return {"type": "text", "text": block}
-
-    @tool(
-        name="read_conscious_access_profile",
-        description=(
-            "Read a JSON profile of the current context selection — focus, "
-            "uncertainty, capacity load, counts of omitted and withheld items by "
-            "reason, permission envelope, and blind spots. Exposes no item "
-            "content, id, or excluded id; read-only."
-        ),
-        input_schema={"type": "object", "properties": {}},
-    )
-    async def read_conscious_access_profile(input: Any) -> dict[str, Any]:
-        if conscious_episodes is None:
-            return {
-                "type": "text",
-                "text": "Conscious workspace is not configured.",
-            }
-        episodes = conscious_episodes.read_recent(1)
-        if not episodes:
-            return {
-                "type": "text",
-                "text": "No conscious moment has been recorded yet.",
-            }
-        # "self_inspection" honestly labels this read-only surface rather than a
-        # single broadcast consumer (the session hosting the tool may be
-        # task-execution or grounded contemplation); redaction is
-        # consumer-invariant, so the counts match any reasoning consumer's view.
-        return {
-            "type": "text",
-            "text": json.dumps(
-                build_access_profile(episodes[0], "self_inspection"), indent=2,
-            ),
-        }
-
-    return [
-        read_self_model,
-        read_conscious_moment,
-        read_conscious_access_profile,
-    ]
+    return [read_self_model]
 
 
 def create_self_awareness_server(
     consciousness: Consciousness,
-    conscious_episodes: ConsciousEpisodeBackend | None = None,
 ) -> Any:
     """Create an MCP server with self-awareness tools for the agent.
 
@@ -492,14 +424,10 @@ def create_self_awareness_server(
     under the key ``"self_awareness"``.  The agent can then invoke:
 
     - ``mcp__self_awareness__read_self_model`` — read current identity
-    - ``mcp__self_awareness__read_conscious_moment`` — read the current
-      context selection's admitted content
-    - ``mcp__self_awareness__read_conscious_access_profile`` — read the current
-      context selection's counts-only access profile
     """
     return create_inproc_mcp_server(
         name="self_awareness",
-        tools=self_awareness_tools(consciousness, conscious_episodes),
+        tools=self_awareness_tools(consciousness),
     )
 
 
@@ -932,16 +860,15 @@ def diagnostics_tools(
 ) -> list[InprocTool]:
     """Build the diagnostics-server tool list (vendor-neutral).
 
-    Exposes the operational-health snapshot the contemplation path already
-    injects as prose (see :func:`maestro.diagnostics.build_diagnostic_snapshot`)
+    Exposes the operational-health snapshot the planning context reads
+    (see :func:`maestro.diagnostics.build_diagnostic_snapshot`)
     so the executing agent can query its own health on demand — a rate limit,
     a quota warning, or a burst of recent ERROR-level log lines it would
-    otherwise only see if the prose happened to be injected at contemplation
-    time. ``log_path`` and ``memory_dir`` are closed over at build time (the
+    otherwise only see in a log read. ``log_path`` and ``memory_dir`` are closed over at build time (the
     same dependency-injection pattern every other ``*_tools`` builder uses);
     ``memory_dir`` is threaded into ``build_diagnostic_snapshot`` so the
     cost-trend signals (``recent_iteration_costs`` / ``cost_trend``) match the
-    contemplation path and ``is_diagnostics_noteworthy``'s advertised cost-spike
+    other snapshot readers and ``is_diagnostics_noteworthy``'s advertised cost-spike
     gate can actually fire. A ``None`` ``log_path`` yields a graceful "no log
     data" text response from every handler rather than raising — an
     absent-dependency fallback, not error-silencing.

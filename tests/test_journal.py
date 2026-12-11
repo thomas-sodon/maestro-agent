@@ -165,84 +165,6 @@ def test_full_narrative(mem_fs: dict[str, str]) -> None:
     assert "---" in narrative
 
 
-def test_get_recent_narrative_empty(mem_fs: dict[str, str]) -> None:
-    j = _make_journal(mem_fs)
-    assert j.get_recent_narrative() == ""
-
-
-def test_get_recent_narrative_limits_entries(mem_fs: dict[str, str]) -> None:
-    j = _make_journal(mem_fs)
-    for i in range(20):
-        j.write_thought(f"Entry {i}", "reflection", triggered_by="agent_tool")
-
-    # Only last 5 entries
-    narrative = j.get_recent_narrative(max_entries=5, max_chars=100000)
-    assert "Entry 19" in narrative
-    assert "Entry 15" in narrative
-    assert "Entry 14" not in narrative
-
-
-def test_get_recent_narrative_limits_chars(mem_fs: dict[str, str]) -> None:
-    j = _make_journal(mem_fs)
-    for i in range(10):
-        j.write_thought(f"Entry {i} with some extra content", "reflection", triggered_by="agent_tool")
-
-    narrative = j.get_recent_narrative(max_entries=50, max_chars=100)
-    assert len(narrative) <= 100
-
-
-def test_get_recent_narrative_defaults(mem_fs: dict[str, str]) -> None:
-    j = _make_journal(mem_fs)
-    j.write_thought("A thought", "reflection", triggered_by="agent_tool")
-    j.write_thought("Another thought", "realization", triggered_by="agent_tool")
-
-    narrative = j.get_recent_narrative()
-    assert "A thought" in narrative
-    assert "Another thought" in narrative
-    assert "---" in narrative
-
-
-def test_get_recent_narrative_chars_uses_entry_boundaries(mem_fs: dict[str, str]) -> None:
-    """get_recent_narrative must drop whole entries (not truncate mid-entry) and
-    run correctly for large max_entries values (O(n) fix regression check)."""
-    j = _make_journal(mem_fs)
-    # Write 200 entries so the old O(n^2) path would be noticeably slow if
-    # re-introduced; correctness is what we assert here.
-    for i in range(200):
-        j.write_thought(f"Entry {i:03d} content", "reflection", triggered_by="agent_tool")
-
-    narrative = j.get_recent_narrative(max_entries=200, max_chars=500)
-
-    # Result must be within the character budget.
-    assert len(narrative) <= 500
-
-    # Result must not be empty (the most recent entries should fit).
-    assert narrative != ""
-
-    # Every line in the result must come from a whole entry boundary
-    # (the separator must be intact, not cut mid-string).
-    if "---" in narrative:
-        for chunk in narrative.split("\n\n---\n\n"):
-            assert chunk.strip() != ""
-
-    # The narrative must contain the most recent entries, not oldest ones.
-    assert "Entry 199" in narrative
-
-
-def test_get_recent_narrative_single_oversized_entry_returns_truncated(
-    mem_fs: dict[str, str],
-) -> None:
-    """When even a single entry exceeds max_chars, return a truncated partial
-    entry rather than an empty string — a partial entry is more useful to an
-    LLM caller than complete silence."""
-    j = _make_journal(mem_fs)
-    j.write_thought("A" * 5000, "reflection", triggered_by="agent_tool")
-
-    result = j.get_recent_narrative(max_entries=50, max_chars=100)
-    assert result != "", "get_recent_narrative returned empty string for a single large entry"
-    assert len(result) <= 100, "Result should be bounded by max_chars"
-
-
 # ── _load_all edge cases ─────────────────────────────────────────────
 
 
@@ -341,34 +263,7 @@ def test_read_by_type_invalid_type_raises(mem_fs: dict[str, str]) -> None:
         j.read_by_type("not_a_real_type")
 
 
-# ── get_recent_narrative edge cases ──────────────────────────────────
-
-
-def test_get_recent_narrative_max_chars_zero(mem_fs: dict[str, str]) -> None:
-    """get_recent_narrative(max_chars=0) should return empty string, not full text."""
-    j = Journal(Path("/fake/journal6"))
-    j.write_thought("Hello world", entry_type="reflection", triggered_by="agent_tool")
-    result = j.get_recent_narrative(max_chars=0)
-    assert result == "", f"Expected empty string for max_chars=0, got {result!r}"
-
-
-def test_get_recent_narrative_max_chars_negative(mem_fs: dict[str, str]) -> None:
-    """get_recent_narrative with negative max_chars should return empty string."""
-    j = Journal(Path("/fake/journal6b"))
-    j.write_thought("Hello world", entry_type="reflection", triggered_by="agent_tool")
-    result = j.get_recent_narrative(max_chars=-5)
-    assert result == "", f"Expected empty string for negative max_chars, got {result!r}"
-
-
-def test_get_recent_narrative_max_entries_zero(mem_fs: dict[str, str]) -> None:
-    """get_recent_narrative(max_entries=0) should return empty string."""
-    j = Journal(Path("/fake/nzero"))
-    j.write_thought(
-        content="some thought",
-        entry_type="reflection", triggered_by="agent_tool",
-    )
-    result = j.get_recent_narrative(max_entries=0)
-    assert result == ""
+# ── narrative edge cases ──────────────────────────────────
 
 
 # ── search edge cases ────────────────────────────────────────────────
@@ -807,7 +702,7 @@ def test_record_event_writes_events_file_not_journal(mem_fs: dict[str, str]) -> 
     assert str(FAKE_DIR / "journal.jsonl") not in mem_fs
     assert "Shutting down gracefully." in mem_fs[str(FAKE_DIR / "events.jsonl")]
     assert j.read_recent() == []
-    assert j.get_recent_narrative() == ""
+    assert j.get_full_narrative() == ""
     assert [e.entry_id for e in j.read_recent_events()] == [entry.entry_id]
     assert entry.triggered_by == "shutdown"
 
@@ -829,7 +724,6 @@ def test_legacy_operational_rows_move_to_event_view(mem_fs: dict[str, str]) -> N
     later = j.record_event("Waking up.", entry_type="milestone", triggered_by="startup")
 
     assert [e.entry_id for e in j.read_recent()] == ["e2"]
-    assert "Merged PRs" not in j.get_recent_narrative()
     assert "Merged PRs" not in j.get_full_narrative()
     assert j.search("deploy") == []
     # Legacy rows come first, then events.jsonl's own rows.
@@ -851,10 +745,6 @@ def test_event_readers(mem_fs: dict[str, str]) -> None:
     assert [e.entry_id for e in j.read_recent_events(1)] == [audit.entry_id]
     assert len(j.read_events_by_type("milestone")) == 2
     assert len(j.read_events_by_type("audit_observation")) == 1
-    in_range = j.events_by_date_range(
-        datetime(2025, 3, 1, tzinfo=UTC), datetime(2025, 3, 3, tzinfo=UTC),
-    )
-    assert [e.entry_id for e in in_range] == ["e1"]
 
 
 def test_production_write_thought_callers_use_inner_sources() -> None:
@@ -924,3 +814,20 @@ def test_write_doors_take_no_stage_parameter() -> None:
 
     assert "stage" not in inspect.signature(Journal.write_thought).parameters
     assert "stage" not in inspect.signature(Journal.record_event).parameters
+
+
+def test_read_split_events_by_type_skips_legacy_file(mem_fs: dict[str, str]) -> None:
+    """Only ``events.jsonl`` is read: a legacy operational row is not returned."""
+    j = _make_journal(mem_fs)
+    mem_fs[str(FAKE_DIR / "journal.jsonl")] = (
+        '{"entry_id":"e0","timestamp":"2025-01-01T00:00:00Z",'
+        '"stage":"awakening","entry_type":"audit_observation",'
+        '"triggered_by":"audit","content":"legacy row"}\n'
+    )
+    j.record_event("new row", entry_type="audit_observation", triggered_by="audit")
+    j.record_event("other", entry_type="milestone", triggered_by="audit")
+
+    split = j.read_split_events_by_type("audit_observation")
+
+    assert [e.content for e in split] == ["new row"]
+    assert len(j.read_events_by_type("audit_observation")) == 2

@@ -1,0 +1,20 @@
+{
+  "id": "A5_mint_fix_turn",
+  "tier": "A",
+  "caller": "mint",
+  "k": 5,
+  "need": 5,
+  "max_usd": 20.0,
+  "input": {
+    "fuel": "operator",
+    "issue_number": 9105,
+    "title": "maestro:capability \u2014 the refresh restamp row does not name its trigger",
+    "body": "In maestro/plan_refresh.py the restamped gate-activation row written by the refresh restamp step lists the trigger set, but the revise-owed row names only the winning trigger. Make both rows name every trigger that fired so the ledger reads the same way for each rung, and test it.",
+    "max_usd_per_repeat": 4.0
+  },
+  "oracles": [
+    "fix_turns_at_most_one",
+    "ends_valid_or_invalid_v4",
+    "cost_at_most"
+  ]
+}

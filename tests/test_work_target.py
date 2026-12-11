@@ -21,7 +21,6 @@ def _sample() -> WorkTarget:
         gate_source_path="maestro/",
         gate_tests_path="tests/",
         gate_lint_extra_paths=("scripts/",),
-        task_framing="self_evolution",
         focus_profile="self_evolution",
     )
 
@@ -34,7 +33,6 @@ def test_work_target_holds_all_facets() -> None:
     assert target.gate_source_path == "maestro/"
     assert target.gate_tests_path == "tests/"
     assert target.gate_lint_extra_paths == ("scripts/",)
-    assert target.task_framing == "self_evolution"
     assert target.focus_profile == "self_evolution"
 
 

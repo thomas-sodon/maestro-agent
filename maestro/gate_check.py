@@ -77,36 +77,30 @@ def build_gate_commands(
 
 
 def build_sibling_gate_commands() -> tuple[tuple[str, tuple[str, ...], str | None], ...]:
-    """Build the six sibling-package gate commands CI's ``package-quality`` job runs.
+    """Build the three sibling-package gate commands CI's ``package-quality`` job runs.
 
     Each entry is ``(name, argv, cwd)``: ``argv`` is appended to
     ``[sys.executable, "-m", ...]`` exactly as :func:`build_gate_commands`'
-    entries are, and *cwd* is the directory the gate runs from — ``None`` for
-    the three ``maestro_review`` gates (repo root, as CI runs them) and
-    ``"maestro_sdk"`` for the three CI runs under ``working-directory:
-    maestro_sdk``. Names are package-qualified (``ruff:maestro_review``,
+    entries are, and *cwd* is the directory the gate runs from —
+    ``"maestro_sdk"``, as CI runs them under ``working-directory:
+    maestro_sdk``. Names are package-qualified (``ruff:maestro_sdk``,
     ``mypy:maestro_sdk``, …) so the breakdown and the ``--json`` payload stay
     unambiguous once these share one ``exit_codes`` dict with the maestro gates.
 
     Unlike :func:`build_gate_commands` these paths are *not* sourced from the
     :class:`WorkTarget` atoms: the atoms owner names the package under gate
     (maestro's own source + tests), whereas this set is a fixed mirror of the
-    two standalone sibling packages CI checks in a separate job. The two bare
+    standalone sibling package CI checks in a separate job. The two bare
     ``tests`` atoms are deliberately spelled without a trailing slash: ruff and
     pytest treat them identically to CI's ``tests/``, but the literal ``tests/``
     is one of the two atoms ``tests/test_gate_command_owner.py`` reads as the
     hardcoded-path signature, so spelling it that way here would trip that guard
-    on a command that is not a maestro gate at all. The ``maestro_review/`` and
-    ``tests/test_maestro_review`` atoms carry no such constraint — neither is in
-    that guard's set — and are spelled exactly as CI spells them.
+    on a command that is not a maestro gate at all.
 
     ``tests/test_gate_check.py`` pins this set against the workflow file itself,
     so a ``package-quality`` edit cannot silently desync the mirror.
     """
     return (
-        ("ruff:maestro_review", ("ruff", "check", "maestro_review/", "tests/test_maestro_review"), None),
-        ("mypy:maestro_review", ("mypy", "maestro_review/"), None),
-        ("pytest:maestro_review", ("pytest", "tests/test_maestro_review", "-q", "--no-cov"), None),
         ("ruff:maestro_sdk", ("ruff", "check", "src", "tests"), "maestro_sdk"),
         ("mypy:maestro_sdk", ("mypy", "src"), "maestro_sdk"),
         ("pytest:maestro_sdk", ("pytest", "tests", "-q"), "maestro_sdk"),

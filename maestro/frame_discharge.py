@@ -77,20 +77,6 @@ def classify_frame(goal: str) -> TaskShape:
     return classify_task_shape(goal)
 
 
-def is_investigation_frame(goal: str) -> bool:
-    """Return ``True`` when *goal*'s frame is a read-only investigation shape.
-
-    The single seam through which both the record-time verdict
-    (:func:`assess_frame_discharge`) and the choice-phase task-generation gate
-    ask "is this an investigation frame?", so the frame notion has exactly one
-    home. Reuses :func:`classify_frame` and tests membership in
-    :data:`_INVESTIGATION_FRAMES`, the same frozenset ``assess_frame_discharge``
-    reads — a later increment can widen the set (e.g. to ``measurement``)
-    without forking the predicate. Pure, deterministic, no I/O.
-    """
-    return classify_frame(goal) in _INVESTIGATION_FRAMES
-
-
 def classify_discharge(record: TaskRecord) -> Discharge:
     """Classify what *record* actually produced from its ``branch`` watermark.
 
@@ -129,52 +115,3 @@ def assess_frame_discharge(record: TaskRecord) -> FrameDischargeVerdict:
     return FrameDischargeVerdict(verdict=verdict, frame=frame, discharge=discharge)
 
 
-def measure_frame_discharge_costumes(records: list[TaskRecord]) -> list[str]:
-    """Return the ``task_id``s in *records* whose frame↔discharge verdict is COSTUME.
-
-    Runs the owner's :func:`assess_frame_discharge` over each record in window
-    order and collects the ``task_id`` of every one stamped ``COSTUME`` — an
-    investigation-framed goal discharged as tracked construction. Window order is
-    preserved and ``task_id``s are deduplicated (a repeated id keeps its first
-    position). Reads the owner verdict, never re-deriving the frame↔discharge
-    relation, so the sole-owner guard stays green. Returns ``[]`` when no record
-    is a costume — the empty case the display sensor self-extinguishes on. Pure
-    function, zero SDK cost, no I/O — mirrors
-    :func:`~maestro.audit_checks.measure_undefined_coinages`.
-    """
-    seen: set[str] = set()
-    costume_ids: list[str] = []
-    for record in records:
-        if assess_frame_discharge(record).verdict != "COSTUME":
-            continue
-        if record.task_id in seen:
-            continue
-        seen.add(record.task_id)
-        costume_ids.append(record.task_id)
-    return costume_ids
-
-
-def format_measurement_costume_summary(
-    costume_task_ids: list[str],
-    max_ids: int = 5,
-) -> str:
-    """Build a ``MEASUREMENT-COSTUME`` line naming the costume-discharged tasks.
-
-    Names up to *max_ids* task ids (window order preserved by
-    :func:`measure_frame_discharge_costumes`) whose investigation frame was
-    discharged as tracked construction, so contemplation can see exactly which
-    recent tasks wore an investigation costume. Returns ``""`` when
-    *costume_task_ids* is empty or *max_ids* < 1, so the caller injects the line
-    only when non-empty — self-extinguishing the moment no task is a costume,
-    mirroring :func:`~maestro.audit_checks.format_undefined_coinage_summary` /
-    :func:`~maestro.audit_checks.format_task_shape_summary`. Pure function, zero
-    SDK cost.
-    """
-    if not costume_task_ids or max_ids < 1:
-        return ""
-    ids = ", ".join(costume_task_ids[:max_ids])
-    return (
-        f"MEASUREMENT-COSTUME: recent tasks framed as read-only investigation but "
-        f"discharged as tracked construction: {ids}. An investigation has no "
-        f"loseable deliverable — name what was actually built or reframe the goal."
-    )

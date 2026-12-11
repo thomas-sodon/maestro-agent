@@ -15,7 +15,6 @@ from maestro.deed_ledger import (
     JsonlDeedLedger,
     build_deed,
     count_deeds,
-    format_terminal_deeds_summary,
     load_all_deeds,
     recent_deeds,
     record_deed,
@@ -153,29 +152,6 @@ class TestCorruptedTail:
         record_deed(_DATA, DeedType.MERGE, 1, "reachable")
         mem_fs[_LEDGER] += '{"deed_type": "merge"}\n'
         assert count_deeds(_DATA, max_corrupt=3) == 1
-
-
-class TestFormatTerminalDeeds:
-    def test_reports_fired_vs_laps(self) -> None:
-        assert (
-            format_terminal_deeds_summary(2, 5)
-            == "TERMINAL-DEEDS: 2 fired vs 5 laps"
-        )
-
-    def test_zero_deeds_with_laps_still_surfaces(self) -> None:
-        assert (
-            format_terminal_deeds_summary(0, 3)
-            == "TERMINAL-DEEDS: 0 fired vs 3 laps"
-        )
-
-    def test_both_zero_self_suppresses(self) -> None:
-        assert format_terminal_deeds_summary(0, 0) == ""
-
-    def test_deeds_without_laps_surfaces(self) -> None:
-        assert (
-            format_terminal_deeds_summary(4, 0)
-            == "TERMINAL-DEEDS: 4 fired vs 0 laps"
-        )
 
 
 def test_deed_type_values() -> None:

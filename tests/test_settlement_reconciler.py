@@ -16,14 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from maestro.audit_checks import (
-    AuditFinding,
-)
-from maestro.audit_checks_phantom import (
-    _UNCONFIRMED_LANDING_SIDECAR,
-    JsonUnconfirmedOwnLandingStore,
-    check_unconfirmed_own_landing,
-)
 from maestro.audit_checks_settlement import (
     _SETTLED_VERDICTS_LEDGER,
     JsonlSettledVerdictsLedger,
@@ -37,7 +29,6 @@ from maestro.audit_checks_settlement import (
 from maestro.audit_checks_settlement import (
     upsert_settled_pr as _upsert_settled_pr_impl,
 )
-from maestro.memory import PlanStep, TaskRecord
 from maestro.pr_facts import MergeTruth
 
 _DATA_DIR = Path("/fake/data")
@@ -177,8 +168,8 @@ def test_reconcile_scrolled_out_pr_stays_prefiltered_without_reappend(
     This is the durable contract at the heart of the increment: before it, the
     returned set was built purely from the PRs matched *in this cycle's window*,
     so a settled PR dropped out of the pre-filter the moment its ``Remediate PR
-    #N`` record scrolled off the tail, and the phantom sensors keyed on summary
-    text re-fired for as long as the claiming record survived.
+    #N`` record scrolled off the tail, and the settled-PR pre-filtered rule
+    re-fired for as long as the claiming record survived.
     """
     _seed_history(mem_fs, [
         {"task_id": "t1", "goal": "Remediate PR #100: Fix widget"},
@@ -550,7 +541,7 @@ def test_load_settled_prs_damaged_retraction_row_is_skipped_not_a_settle(
 
     The load-bearing case is PR 100: a valid retraction already voided it, and a
     following corrupt ``true`` row must not resurrect it. Reading a damaged
-    retraction as a settle would silently darken both phantom rules for that
+    retraction as a settle would silently darken the orphaned-cure rule for that
     PR, which is the failure direction that actually hurts. PRs 200/300 cover
     the no-prior-state case: a damaged retraction alone leaves the PR absent
     rather than conjuring a settlement out of a corrupt row.
@@ -702,10 +693,10 @@ def test_upsert_settle_row_superseded_by_later_windowed_retraction(
 #
 # The standing settlement reconciler (``reconcile_settled_verdicts``) records
 # every settled PR to ``settled_verdicts.jsonl``, and ``_audit_self_model``
-# threads that set into the two PR-keyed phantom audit rules as their
-# ``settled_prs`` pre-filter, so a settled PR's phantom finding self-extinguishes
+# threads that set into the PR-keyed orphaned-cure audit rule as its
+# ``settled_prs`` pre-filter, so a settled PR's finding self-extinguishes
 # even after its verdict record has frozen in append-only history. The structural
-# guards below pin that contract — every PR-keyed phantom rule *carries* the
+# guards below pin that contract — every PR-keyed rule *carries* the
 # pre-filter, actually *consumes* it, and the reconciler reaches merge-truth
 # *solely* through its injected ``is_pr_settled`` chokepoint (never a bare git
 # subprocess). Modeled on ``tests/test_merge_truth_chokepoint.py``.
@@ -717,27 +708,14 @@ _AUDIT_CHECKS_PATHS = tuple(
     sorted((Path(__file__).resolve().parent.parent / "maestro").glob("audit_checks*.py"))
 )
 
-# The PR-keyed rules that MUST carry the ``settled_prs`` pre-filter.
-# ``check_orphaned_cure`` (rule 11) joins the two phantom rules: its plan's
-# ``pr_url`` binds it to a PR, so a settled cure must self-extinguish even while
-# the plan's ``implemented`` → ``merged`` status flip lags behind a real merge.
-# Deliberate exclusion (kept out by design, not oversight — the drift guard
-# asserts the registry matches *exactly*): ``check_phantom_partial_prune``
-# (rule 19, keyed on ``plan_id`` — no PR to filter).
+# The PR-keyed rules that MUST carry the ``settled_prs`` pre-filter. Since the
+# phantom rules (12/14) were retired in proposal 169 step 7, the sole member is
+# ``check_orphaned_cure`` (rule 11): its plan's ``pr_url`` binds it to a PR, so a
+# settled cure must self-extinguish even while the plan's ``implemented`` →
+# ``merged`` status flip lags behind a real merge. The drift guard asserts the
+# registry matches the declared set *exactly*.
 _SETTLED_PR_RULES: frozenset[str] = frozenset({
-    "check_phantom_escalation",
-    "check_unconfirmed_own_landing",
     "check_orphaned_cure",
-})
-
-# The subset of :data:`_SETTLED_PR_RULES` that *has* a merge predicate to gate.
-# ``check_phantom_escalation`` is excluded because it is git-free — it
-# cross-references outbound messages and declares no ``is_pr_merged`` param —
-# and the registry-consistency guard below proves that exclusion by measurement
-# (the declared-param set) rather than by hand, so a rule gaining or losing a
-# merge predicate fails the build until the registry follows.
-_PREDICATE_BEARING_RULES: frozenset[str] = frozenset({
-    "check_unconfirmed_own_landing",
 })
 
 
@@ -855,7 +833,7 @@ def test_settled_pr_registry_matches_declared_prefilter_rules() -> None:
     Bidirectional drift guard: a registered rule that drops the pre-filter param,
     and a newly-added rule that adds the param without registering it, both fail.
     This is the structural spine of proposal 097's self-extinguish contract —
-    every PR-keyed phantom rule must carry the settlement pre-filter, and only
+    every PR-keyed audit rule must carry the settlement pre-filter, and only
     those. ``@timeout(15)`` per the full-file AST-scan convention.
     """
     tree = _parse_audit_checks()
@@ -870,7 +848,7 @@ def test_settled_pr_registry_matches_declared_prefilter_rules() -> None:
 
     assert declared == _SETTLED_PR_RULES, (
         f"settled_prs pre-filter drift — declared {sorted(declared)} != "
-        f"registry {sorted(_SETTLED_PR_RULES)}. Every PR-keyed phantom rule must "
+        f"registry {sorted(_SETTLED_PR_RULES)}. Every PR-keyed audit rule must "
         "carry a keyword-only settled_prs=frozenset() param and be registered in "
         "_SETTLED_PR_RULES (proposal 097); update the registry to match, or "
         "restore the dropped param."
@@ -892,7 +870,7 @@ def test_each_registered_rule_consumes_settled_prs() -> None:
     ]
 
     assert not ignored, (
-        f"registered phantom rule declares settled_prs but never reads it: "
+        f"registered PR-keyed rule declares settled_prs but never reads it: "
         f"{ignored} — the pre-filter is inert (proposal 097)."
     )
 
@@ -934,154 +912,6 @@ def test_settled_pr_registry_names_real_functions() -> None:
     missing = sorted(_SETTLED_PR_RULES - top_level)
 
     assert not missing, f"registry names non-existent functions: {missing}"
-
-
-@pytest.mark.timeout(15)
-def test_predicate_bearing_registry_matches_declared_merge_predicates() -> None:
-    """``_PREDICATE_BEARING_RULES`` is exactly the registered rules taking ``is_pr_merged``.
-
-    Measured, not hand-maintained: the git-free ``check_phantom_escalation`` is
-    excluded because it declares no merge predicate, and a registered rule that
-    gains or loses one fails here until the sub-registry follows — keeping the
-    ordering guard below aimed at every rule that actually has a predicate to
-    gate. ``@timeout(15)`` per the full-file AST-scan convention.
-    """
-    tree = _parse_audit_checks()
-    declared = {
-        name
-        for name in _SETTLED_PR_RULES
-        if "is_pr_merged" in _kwonly_defaults(_find_function(tree, name))
-    }
-
-    assert declared == _PREDICATE_BEARING_RULES, (
-        f"predicate-bearing drift — declared {sorted(declared)} != registry "
-        f"{sorted(_PREDICATE_BEARING_RULES)}. A registered phantom rule gained "
-        "or lost its is_pr_merged predicate; update _PREDICATE_BEARING_RULES so "
-        "the settled-set ordering guard still covers every rule with a "
-        "predicate to gate (proposal 097)."
-    )
-    assert set(_RULE_FIXTURES) == _PREDICATE_BEARING_RULES, (
-        "every predicate-bearing rule needs a fixture in _RULE_FIXTURES so the "
-        "ordering guard exercises it"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Behavioral ordering guard: a settled PR costs zero merge-predicate calls
-# ---------------------------------------------------------------------------
-#
-# The structural guards above prove each rule *declares* and *reads*
-# ``settled_prs`` — both of which a rule satisfies while still consulting the
-# merge predicate first (an earlier phantom rule did exactly that until
-# proposal 097's second increment). The contract the ``[audit]
-# settlement_reconciler_enabled`` comment states is an *ordering* one: the
-# settled set is consulted **before** the predicate, so a settled PR costs no
-# merge-oracle read — in the live dispatch that predicate is
-# ``MaestroAgent._host_or_git_pr_merged``, one code-host round-trip per call.
-# A call-counting fake encodes that contract directly: it survives refactors of
-# the rule bodies (unlike an AST domination check, which is brittle) and it
-# fails on the exact regression the declare-and-read guards let through.
-
-# The PR every fixture below cites, and the sole member of the settled set.
-_SETTLED_PR = 4242
-
-# An own committed SHA for the rule-14 handoff fixture; matches
-# ``COMMITTED_SHA_RE`` (7-40 hex chars including at least one letter).
-_HANDOFF_SHA = "ac48a769"
-
-
-def _task_record(task_id: str, goal: str, outcome: str, summary: str) -> TaskRecord:
-    """A minimal ``TaskRecord`` for the rules that take a task list."""
-    return TaskRecord(
-        task_id=task_id,
-        goal=goal,
-        plan=[PlanStep(step_id="s1", description="x", status="done")],
-        outcome=outcome,  # type: ignore[arg-type]
-        result_summary=summary,
-        errors=[],
-        duration_secs=0.5,
-        timestamp="2025-01-01T00:00:00Z",
-    )
-
-
-def _invoke_unconfirmed_own_landing(
-    mem_fs: dict[str, str],
-    settled: frozenset[int],
-    predicate: Callable[[int], bool],
-) -> list[AuditFinding]:
-    """Rule 14 over an aged on-branch handoff bound to :data:`_SETTLED_PR`."""
-    mem_fs[str(_DATA_DIR / _UNCONFIRMED_LANDING_SIDECAR)] = json.dumps(
-        {_HANDOFF_SHA: 0},
-    )
-    tasks = [
-        _task_record(
-            "t1",
-            f"Remediate PR #{_SETTLED_PR}: Fix the widget",
-            "partial",
-            f"Resolved on branch for PR #{_SETTLED_PR}; committed {_HANDOFF_SHA}.",
-        ),
-    ]
-    return check_unconfirmed_own_landing(
-        tasks, JsonUnconfirmedOwnLandingStore(_DATA_DIR), 5, age_cycles=3,
-        is_ancestor=lambda sha: False,
-        is_pr_merged=predicate, settled_prs=settled,
-    )
-
-
-# Per-rule ``(invoker, predicate reply that makes the fixture fire)``. Rule 14
-# fires on an *unmerged* PR — so the control call's fake answers
-# ``False`` per rule for the fixture to emit its finding.
-_RULE_FIXTURES: dict[
-    str,
-    tuple[
-        Callable[
-            [dict[str, str], frozenset[int], Callable[[int], bool]],
-            list[AuditFinding],
-        ],
-        bool,
-    ],
-] = {
-    "check_unconfirmed_own_landing": (_invoke_unconfirmed_own_landing, False),
-}
-
-
-@pytest.mark.parametrize("rule_name", sorted(_PREDICATE_BEARING_RULES))
-def test_settled_pr_costs_zero_merge_predicate_calls(
-    mem_fs: dict[str, str], rule_name: str,
-) -> None:
-    """A PR in ``settled_prs`` never reaches the rule's merge predicate.
-
-    The settled pre-filter must precede the predicate, not merely suppress the
-    finding after it: the ledger exists so the audit layer stops re-litigating
-    facts git has settled, and a post-predicate filter still pays a code-host
-    round-trip per settled PR to compute a verdict it then discards.
-
-    The control half — the same fixture with an empty settled set — asserts the
-    predicate *is* consulted and the finding *does* fire, so a fixture that
-    silently stopped matching its rule cannot make the zero-call assertion pass
-    vacuously.
-    """
-    invoke, merged_reply = _RULE_FIXTURES[rule_name]
-    calls: list[int] = []
-
-    def _counting(pr_number: int) -> bool:
-        calls.append(pr_number)
-        return merged_reply
-
-    findings = invoke(mem_fs, frozenset({_SETTLED_PR}), _counting)
-
-    assert calls == [], (
-        f"{rule_name} consulted the merge predicate for settled PR "
-        f"#{_SETTLED_PR} — the settled pre-filter must precede the predicate "
-        "(proposal 097)."
-    )
-    assert findings == []
-
-    calls.clear()
-    findings = invoke(mem_fs, frozenset(), _counting)
-
-    assert calls == [_SETTLED_PR]
-    assert len(findings) == 1
 
 
 def test_guards_flag_a_synthetic_bypass() -> None:

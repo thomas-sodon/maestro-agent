@@ -8,7 +8,10 @@ on the host during fetch, reset, clean or diff. Every key outside
 ``DEPLOY_GIT_CONFIG_ALLOWLIST`` is refused, as is a non-empty
 ``.git/info/attributes`` and a ``.git/commondir`` or ``.git/config.worktree``
 (both redirect what git reads). The reader fails closed: any line it cannot parse is
-a refusal. Stdlib only, no syntax newer than Python 3.10.
+a refusal. ``--expected-origin`` may repeat: every ``remote.origin.url`` entry
+must equal one of the given origins. The set lets a repository move deploy
+while a host remote still names the old home; ``safe-deploy.sh`` passes a
+single origin. Stdlib only, no syntax newer than Python 3.10.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 DEPLOY_GIT_CONFIG_ALLOWLIST = frozenset(
@@ -124,8 +128,15 @@ def _key_allowed(key: str) -> bool:
     )
 
 
-def check_repo(repo: Path, expected_origin: str) -> list[str]:
+def check_repo(repo: Path, expected_origins: Collection[str]) -> list[str]:
     """Return the reasons ``repo`` must be refused; empty means it passes."""
+    if isinstance(expected_origins, str):
+        return ["expected origins must be a collection of URLs, not one string"]
+    allowed = frozenset(expected_origins)
+    if not allowed:
+        return ["no expected origin given"]
+    if any(not origin.strip() for origin in allowed):
+        return ["blank expected origin given"]
     git_dir = repo / ".git"
     redirects = [git_dir / name for name in _REDIRECT_FILES if (git_dir / name).exists()]
     if redirects:
@@ -142,8 +153,8 @@ def check_repo(repo: Path, expected_origin: str) -> list[str]:
     urls = [value for key, value in entries if key == "remote.origin.url"]
     if not urls:
         reasons.append("remote.origin.url is missing")
-    elif any(url != expected_origin for url in urls):
-        reasons.append("remote.origin.url differs from the expected origin")
+    elif any(url not in allowed for url in urls):
+        reasons.append("remote.origin.url differs from every expected origin")
     attributes = repo / ".git" / "info" / "attributes"
     if attributes.exists() and attributes.read_text(encoding="utf-8").strip():
         reasons.append(f"{attributes} is non-empty")
@@ -153,10 +164,10 @@ def check_repo(repo: Path, expected_origin: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".")
-    parser.add_argument("--expected-origin", required=True)
+    parser.add_argument("--expected-origin", action="append", required=True, dest="expected_origins")
     args = parser.parse_args(argv)
     try:
-        reasons = check_repo(Path(args.repo), args.expected_origin)
+        reasons = check_repo(Path(args.repo), args.expected_origins)
     except (OSError, UnicodeDecodeError) as exc:
         reasons = [f"cannot read the repo config: {type(exc).__name__}"]
     for reason in reasons:

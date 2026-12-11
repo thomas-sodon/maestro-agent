@@ -17,12 +17,12 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import (
     STALLED_REMEDIATION_LAP_CAP,
     _is_stalled_remediation_lineage,
     _same_base_partial_streak,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import PRReadiness, PrStaleness, Salvage
 
 # Reuse the stall-detection lap factory (extended with ``base_head_sha`` for 099).

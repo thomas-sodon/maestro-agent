@@ -3,8 +3,7 @@
 Holds the four stages ``MaestroAgent.run`` executes around step execution and
 before the PR-remediation stamping stretch: the lap-start head watermark read
 (``capture_lap_start_head_watermark``, which runs *before* step execution, so
-before any in-lap push — #4567), outcome classification (``# 4.`` / ``# 4a.``
-/ ``# 4b.``), the post-session watermark capture (``# 4b-i.``), and the
+before any in-lap push — #4567), outcome classification (``# 4.`` / ``# 4a.``), the post-session watermark capture (``# 4b-i.``), and the
 post-session mechanical landing actuator (``# 4b-ii.``). They form one
 concern — answering "what is this lap's verdict, and which head SHAs did it
 start from" before any stamping stage speaks — and ``run`` is their sole caller.
@@ -28,7 +27,6 @@ from maestro.loop.pr_remediation import _REMEDIATION_DEDUP_PREFIX
 if TYPE_CHECKING:
     from maestro.agent import MaestroAgent
     from maestro.memory import PlanStep
-    from maestro.providers.base import Session
     from maestro.types import TaskOutcome
 
 logger = logging.getLogger("maestro")
@@ -36,8 +34,9 @@ logger = logging.getLogger("maestro")
 
 # Known API/transport error prefixes that, when a step output starts with
 # one, indicate the "successful" step actually captured an infrastructure
-# error rather than meaningful work output.  Deterministic pre-check fires
-# before any LLM-based outcome classification at zero SDK cost.
+# error rather than meaningful work output.  This deterministic guard
+# overrides the step-derived verdict (pass/fail/skip counts) at zero SDK
+# cost.
 #
 # These specific transport-shaped prefixes are unique enough that any
 # step output starting with one is overwhelmingly an infrastructure error
@@ -85,36 +84,25 @@ def _is_api_error_finding(finding: str) -> bool:
     )
 
 
-async def classify_task_outcome(
-    agent: MaestroAgent,
+def classify_task_outcome(
     *,
     steps: list[PlanStep],
     all_output: list[str],
-    acceptance_criteria: list[str] | None,
-    goal: str,
-    session: Session | None,
-) -> tuple[TaskOutcome, list[dict[str, str]] | None, int]:
+) -> tuple[TaskOutcome, int]:
     """Classify a completed task's outcome verdict — the verbatim lift of
-    ``run``'s ``# 4.`` + ``# 4a.`` + ``# 4b.`` blocks (proposal 106).
+    ``run``'s ``# 4.`` + ``# 4a.`` blocks (proposal 106).
 
     A behaviour-preserving delegate: it reads every run-scoped value as a
     keyword param, reassigns none of the caller's locals, and returns the
-    ``(outcome, criteria_verdicts, failed)`` trio the enclosing scope reads
-    back — ``outcome`` into every downstream stamping stage,
-    ``criteria_verdicts`` onto the ``TaskRecord``, and ``failed`` into the
-    post-task reflection. The two purely-internal locals (``skipped`` and
-    ``api_error_guard_tripped``) never escape the block, so they stay
-    confined here.
+    ``(outcome, failed)`` pair the enclosing scope reads back — ``outcome``
+    into every downstream stamping stage and ``failed`` into the post-task
+    reflection. The purely-internal ``skipped`` count never escapes.
 
     ``# 4.`` derives the base outcome from the step pass/fail/skip counts
     (empty plan or all-failed/skipped → ``failure``; none failed or skipped
     → ``success``; otherwise ``partial``). ``# 4a.`` is the API-error guard
     (``_is_api_error_finding``), which forces ``failure`` at zero SDK cost
     when a "successful" step output is actually a raw transport error.
-    ``# 4b.`` is the criteria-anchored override: when *acceptance_criteria*
-    exist and the guard did not trip, per-criterion MET/UNMET assessment
-    (``_assess_criteria_outcome``, still session-attached) gates the final
-    outcome so narrative framing cannot corrupt downstream consumers.
     """
     # 4. Determine outcome
     failed = sum(1 for s in steps if s.status == "failed")
@@ -133,10 +121,9 @@ async def classify_task_outcome(
 
     # 4a. API-error outcome guard: force failure when any
     # "successful" step output actually starts with a known
-    # API/transport error prefix.  Fires at zero SDK cost before
-    # criteria-based classification to prevent error messages from
-    # passing through the outcome classifier unchallenged.
-    api_error_guard_tripped = False
+    # API/transport error prefix.  Fires at zero SDK cost to prevent
+    # error messages from passing through the outcome classifier
+    # unchallenged.
     if outcome != "failure":
         for output_text in all_output:
             if _is_api_error_finding(output_text):
@@ -146,24 +133,9 @@ async def classify_task_outcome(
                     output_text[:100],
                 )
                 outcome = "failure"
-                api_error_guard_tripped = True
                 break
 
-    # 4b. Criteria-anchored override: when acceptance_criteria
-    # exist, per-criterion MET/UNMET assessment gates the overall
-    # outcome so narrative framing cannot corrupt downstream
-    # consumers (health_check, audit, contemplation, rejection).
-    # Skipped when the API-error guard already forced failure —
-    # otherwise the LLM's MET/UNMET verdicts (assessed against an
-    # error-message step output) could overturn the guard.
-    criteria_verdicts: list[dict[str, str]] | None = None
-    if acceptance_criteria and not api_error_guard_tripped:
-        outcome, criteria_verdicts = await agent._assess_criteria_outcome(
-            outcome, acceptance_criteria, goal, steps,
-            session=session,
-        )
-
-    return outcome, criteria_verdicts, failed
+    return outcome, failed
 
 
 def capture_lap_start_head_watermark(

@@ -121,70 +121,6 @@
     text-align: center;
   }
 
-  .quote {
-    background: var(--surface);
-    border-left: 3px solid var(--accent);
-    padding: 18px 24px;
-    border-radius: 0 8px 8px 0;
-    margin-bottom: 10px;
-    font-size: 0.98em;
-    color: var(--text);
-  }
-  .quote::before { content: "“"; color: var(--accent); font-size: 1.4em; margin-right: 4px; }
-  .quote::after { content: "”"; color: var(--accent); font-size: 1.4em; margin-left: 2px; }
-
-  .values-list {
-    list-style: none;
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: 10px;
-  }
-  .values-list li {
-    padding: 10px 14px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    font-size: 0.88em;
-    color: var(--text);
-  }
-
-  .self-portrait {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 32px;
-    max-width: 760px;
-    margin: 0 auto;
-  }
-  @media (max-width: 640px) {
-    .self-portrait { grid-template-columns: 1fr; gap: 24px; }
-  }
-  .portrait-group h4 {
-    font-size: 0.72em;
-    color: var(--text-mute);
-    text-transform: uppercase;
-    letter-spacing: 2px;
-    margin-bottom: 12px;
-    font-weight: normal;
-    text-align: center;
-  }
-  .portrait-group ul { list-style: none; }
-  .portrait-group li {
-    font-size: 0.9em;
-    padding: 7px 0;
-    border-bottom: 1px solid var(--border);
-    color: var(--text);
-  }
-  .portrait-group li:last-child { border-bottom: none; }
-  .portrait-group li::before {
-    content: "›";
-    color: var(--accent);
-    margin-right: 8px;
-  }
-  /* Asymmetry: limitations carry full weight; capabilities sit slightly back. */
-  .portrait-group.capabilities { opacity: 0.78; }
-  .portrait-group.capabilities li { font-size: 0.85em; }
-  .portrait-group.limitations { opacity: 1; }
-
   .journey-strip {
     max-width: 640px;
     margin: 0 auto;
@@ -350,12 +286,10 @@
     50%      { filter: blur(var(--orb-blur)) hue-rotate(40deg) saturate(1.35); }
   }
 
-  .phase-orb[data-phase="contemplate"]           { --orb-hue: 260; --orb-speed: 5s;   --orb-amp: 0.6; }
   .phase-orb[data-phase="process_messages"]      { --orb-hue: 230; --orb-speed: 3s;   --orb-amp: 1; }
   .phase-orb[data-phase="respond_to_messages"]   { --orb-hue: 200; --orb-speed: 2s;   --orb-amp: 1; }
   .phase-orb[data-phase="check_contributions"]   { --orb-hue: 190; --orb-speed: 2.2s; --orb-amp: 1; }
   .phase-orb[data-phase="implement_approved_plans"] { --orb-hue: 140; --orb-speed: 1.4s; --orb-amp: 1.2; }
-  .phase-orb[data-phase="generate_task"]         { --orb-hue: 50;  --orb-speed: 1.8s; --orb-amp: 1; }
   .phase-orb[data-phase="evolve"]                { --orb-hue: 290; --orb-speed: 3s;   --orb-amp: 1.4; }
   .phase-orb[data-phase="dream"]                 { --orb-hue: 210; --orb-speed: 9s;   --orb-amp: 0.3; }
   .phase-orb[data-phase="ensure_main_branch"],

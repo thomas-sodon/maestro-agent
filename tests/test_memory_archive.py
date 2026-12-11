@@ -9,7 +9,7 @@ import json
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast, get_args
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,7 +23,6 @@ from maestro.cost_tracking import (
     cost_for_task,
 )
 from maestro.memory import (
-    FINISHED_PUBLICATION_STATUSES,
     EvolutionPlan,
     EvolutionProposal,
     Memory,
@@ -31,11 +30,9 @@ from maestro.memory import (
     _plan_row_archivable,
 )
 from maestro.sdk import IterationUsage
-from maestro.types import ProposalStatus
 from tests.test_memory import (
     FAKE_DIR,
     _make_memory,
-    _make_proposal,
     _sample_plan,
 )
 
@@ -592,98 +589,6 @@ def test_archive_keeps_task_row_cited_by_live_plan_hot(
     approved = mem.get_task_record("t_approved")
     assert approved is not None
     assert approved.task_id == "t_approved"
-
-
-@pytest.mark.parametrize(
-    ("status", "stays_hot"),
-    [
-        ("pending_approval", True),
-        ("approved", True),
-        ("executing", True),
-        ("published", False),
-        ("rejected", False),
-        ("failed", False),
-    ],
-)
-def test_archive_keeps_task_row_cited_by_open_publication_hot(
-    mem_fs: dict[str, str], status: ProposalStatus, stays_hot: bool,
-) -> None:
-    """An unfinished publication pins its source task hot (#4326).
-
-    No ``evolution_plans.jsonl`` exists, so the hold must not hinge on it.
-    """
-    mem = _make_memory(mem_fs)
-    mem.record_task(_task_at("t_pub", days_ago=60))
-    proposal = _make_proposal(task_id="t_pub")
-    proposal.status = status
-    mem.write_publication_proposal(proposal)
-
-    mem.archive(threshold_days=30)
-
-    tasks_path = str(FAKE_DIR / "task_history.jsonl")
-    hot = [json.loads(line)["task_id"] for line in mem_fs.get(tasks_path, "").splitlines()]
-    record = mem.get_task("t_pub")
-    if stays_hot:
-        assert hot == ["t_pub"]
-        assert record is not None
-        assert tasks_path + ".archive.jsonl" not in mem_fs
-    else:
-        assert hot == []
-        assert record is None
-        assert tasks_path + ".archive.jsonl" in mem_fs
-
-
-def test_archive_publication_and_plan_holds_combine(
-    mem_fs: dict[str, str],
-) -> None:
-    """Plan and publication holds apply together; an empty task_id holds nothing."""
-    mem = _make_memory(mem_fs)
-    for tid in ("t_plan", "t_pub", "t_free"):
-        mem.record_task(_task_at(tid, days_ago=60))
-    plan = _plan_at("p_live", days_ago=1, status="approved")
-    plan.source_task_id = "t_plan"
-    mem.save_evolution_plan(plan)
-    mem.write_publication_proposal(_make_proposal(proposal_id="pub1", task_id="t_pub"))
-    mem.write_publication_proposal(_make_proposal(proposal_id="pub2", task_id=""))
-
-    mem.archive(threshold_days=30)
-
-    tasks_path = str(FAKE_DIR / "task_history.jsonl")
-    hot = [json.loads(line)["task_id"] for line in mem_fs[tasks_path].splitlines()]
-    assert hot == ["t_plan", "t_pub"]
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "stays_hot"),
-    [
-        ("task_id", ["t_pub"], False),
-        ("status", ["published"], True),
-    ],
-)
-def test_archive_publication_hold_tolerates_malformed_rows(
-    mem_fs: dict[str, str], field: str, value: object, stays_hot: bool,
-) -> None:
-    """A non-str task_id holds nothing; a non-str status fails safe and holds."""
-    mem = _make_memory(mem_fs)
-    mem.record_task(_task_at("t_pub", days_ago=60))
-    proposal = _make_proposal(task_id="t_pub")
-    proposal.status = "published"
-    setattr(proposal, field, value)
-    mem.write_publication_proposal(proposal)
-
-    mem.archive(threshold_days=30)
-
-    tasks_path = str(FAKE_DIR / "task_history.jsonl")
-    hot = [json.loads(line)["task_id"] for line in mem_fs.get(tasks_path, "").splitlines()]
-    if stays_hot:
-        assert hot == ["t_pub"]
-    else:
-        assert hot == []
-
-
-def test_finished_publication_statuses_are_proposal_statuses() -> None:
-    """A renamed ``ProposalStatus`` must not silently read as unfinished."""
-    assert FINISHED_PUBLICATION_STATUSES.issubset(get_args(ProposalStatus))
 
 
 def _archive_with_citing_plan(

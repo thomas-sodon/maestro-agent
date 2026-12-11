@@ -79,3 +79,24 @@ def test_auth_section_omits_unused_gh() -> None:
         "The auth section must name `git push` — the command does push the merged "
         f"commits. Auth line:\n{auth_line}"
     )
+
+
+def test_originating_plan_keys_on_lane_branch() -> None:
+    """A lane branch resolves `lane-<key>.md` first; the proposal glob never picks the newest."""
+    doc = _MERGE_MAIN_DOC.read_text(encoding="utf-8")
+    section = doc[doc.index("## Originating plan") : doc.index("## Safety")]
+    assert "~/.claude/plans/lane-<key>.md" in section
+    assert section.index("lane-<key>.md") < section.index("proposal-<NNN>-*.md")
+    assert "**exactly one** file" in section
+    assert "never pick the newest" in section
+    assert "newest match if several" not in section
+
+
+def test_lane_plan_must_name_this_proposal() -> None:
+    """A `lane-<key>.md` is trusted only when its `Lane:` line names this proposal `NNN`."""
+    doc = _MERGE_MAIN_DOC.read_text(encoding="utf-8")
+    section = doc[doc.index("## Originating plan") : doc.index("## Safety")]
+    lane_rule = section[section.index("**Lane branch (try first)**") : section.index("**Proposal-derived**")]
+    assert "`Lane:` header line" in lane_rule
+    assert "names this proposal `NNN`" in lane_rule
+    assert "fall through to the proposal glob" in lane_rule

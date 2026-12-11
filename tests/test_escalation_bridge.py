@@ -1,7 +1,6 @@
 """Unit tests for the no-escalation-bridge gate (``maestro.escalation_bridge``).
 
-Covers :func:`detect_unlanded_cure_handoff` (lap budget, oldest-first,
-git-merge-truth, ``pr_number``-keyed standdown skip), :func:`deliver_handoff`
+Covers :func:`deliver_handoff`
 (exactly-once delivery, no-op on repeat, persisted ``pr_number`` standdown),
 and the proposal-080 Phase 3 standdown helpers (:func:`has_standdown`,
 :func:`clear_standdown`, :func:`prune_resolved_standdowns`, legacy-key
@@ -11,6 +10,7 @@ migration). All I/O runs through the ``mem_fs`` fixture — no real filesystem.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -18,30 +18,22 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from maestro.audit_checks_phantom import (
-    check_phantom_escalation,
-)
-from maestro.config import Config
 from maestro.escalation_bridge import (
-    _CLAIMED_ESCALATION_EXPIRY,
     _HANDOFF_CAPABILITY_CAP,
     _HANDOFF_ID_PROBE_CAP,
     EscalationLedgerBackend,
     JsonEscalationLedger,
     RefutedReleaseOutcome,
+    StanddownRecord,
     UnlandedCureHandoff,
     _fresh_handoff_message_id,
     _handoff_message,
     active_standdown_prs,
     clear_standdown,
     count_refutation_releases,
-    deliver_claimed_escalation,
     deliver_handoff,
-    deliver_handoff_cfg,
-    deliver_reality_refutation,
     deliver_retirement_disposition,
     deliver_unwinnable_race,
-    detect_unlanded_cure_handoff,
     has_standdown,
     load_all_escalation_standdowns,
     mark_comment_ids_serviced,
@@ -49,11 +41,9 @@ from maestro.escalation_bridge import (
     prune_refuted_standdowns,
     prune_resolved_standdowns,
     reconcile_serviced_comment_ids,
-    standdown_claims,
-    standdown_delivery_times,
     unserviced_comment_ids,
 )
-from maestro.memory import EvolutionPlan, PlanStep, TaskRecord
+from maestro.memory import EvolutionPlan
 from maestro.messaging import Message, MessageStore
 from maestro.pr_owed_act import OwedAct
 from maestro.remediation_tracker import MERGE_BLOCK_NONE
@@ -95,14 +85,6 @@ def _record_standdown(
     mem_fs[path] = json.dumps(existing)
 
 
-def _seed_history(
-    mem_fs: dict[str, str], records: list[dict[str, object]],
-) -> None:
-    """Write *records* as ``task_history.jsonl`` lines under ``_DIR``."""
-    path = str(_DIR / "task_history.jsonl")
-    mem_fs[path] = "".join(json.dumps(r) + "\n" for r in records)
-
-
 def _remediation(
     pr: int,
     *,
@@ -127,11 +109,6 @@ def _always_merged(_pr: int) -> bool:
     return True
 
 
-def _always_settled(_pr: int) -> bool:
-    """Settled (merged OR closed-unmerged) — the #2967 closed-PR guard input."""
-    return True
-
-
 def _messages(mem_fs: dict[str, str]) -> list[dict[str, object]]:
     raw = mem_fs.get(str(_DIR / "messages.jsonl"), "")
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -140,283 +117,6 @@ def _messages(mem_fs: dict[str, str]) -> list[dict[str, object]]:
 def _ledger(mem_fs: dict[str, str]) -> dict[str, object]:
     raw = mem_fs.get(str(_DIR / "escalation_handoffs.json"), "")
     return json.loads(raw) if raw else {}
-
-
-# ---------------------------------------------------------------------------
-# detect_unlanded_cure_handoff
-# ---------------------------------------------------------------------------
-
-
-def test_detect_fires_at_threshold(mem_fs: dict[str, str]) -> None:
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff == UnlandedCureHandoff(
-        pr_number=100, head_sha="abc12345", stamp_count=3,
-    )
-
-
-def test_detect_silent_below_threshold(mem_fs: dict[str, str]) -> None:
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(2)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_detect_silent_when_merged(mem_fs: dict[str, str]) -> None:
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(5)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_always_merged,
-        )
-        is None
-    )
-
-
-def test_detect_progress_aware_fires_on_no_progress_count(
-    mem_fs: dict[str, str],
-) -> None:
-    """With ``no_progress_laps`` supplied, the count it carries drives the
-    trigger — the head SHA still comes from the task history."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    handoff = detect_unlanded_cure_handoff(
-        _DIR,
-        backend=_BE, threshold=3,
-        is_pr_merged=_never_merged,
-        no_progress_laps={100: 4},
-    )
-    assert handoff == UnlandedCureHandoff(
-        pr_number=100, head_sha="abc12345", stamp_count=4,
-    )
-
-
-def test_detect_progress_aware_empty_means_no_handoff(
-    mem_fs: dict[str, str],
-) -> None:
-    """A PR clearing a blocker every lap never appears in ``no_progress_laps``
-    (the sensor returns only non-empty runs), so no handoff fires even though
-    the gross history is well past the budget."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(9)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR,
-            backend=_BE, threshold=3,
-            is_pr_merged=_never_merged,
-            no_progress_laps={},
-        )
-        is None
-    )
-
-
-def test_detect_progress_aware_skips_merged_pr(
-    mem_fs: dict[str, str],
-) -> None:
-    """In progress-aware mode a merged PR is guarded out via ``is_pr_merged``
-    even though the no-progress sensor does not itself consult merge-truth."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR,
-            backend=_BE, threshold=3,
-            is_pr_merged=_always_merged,
-            no_progress_laps={100: 5},
-        )
-        is None
-    )
-
-
-def test_detect_skips_settled_closed_pr_no_reknock(
-    mem_fs: dict[str, str],
-) -> None:
-    """A closed-unmerged PR is settled, so it is never re-handed-off (#2967).
-
-    The re-knock: Thomas closes PR #100 exactly as the handoff asked, the Tend
-    route's ``prune_resolved_standdowns`` clears the ``pr_number``-keyed
-    standdown on the settled (closed) verdict, and the next ``generate_task``
-    re-detects #100 — its unlanded laps still in-window, no standdown, and
-    ``is_pr_merged`` reporting it *not merged* (closed ≠ merged) — so the
-    merged-only guard lets it through and a fresh merge-or-close message fires
-    every iteration. The symmetric ``is_pr_settled`` guard closes it: a settled
-    (merged **or** closed) PR is skipped, mirroring the release predicate.
-
-    Both detection modes are driven. The control (settled guard absent) shows
-    the re-knock still fires, proving the guard is what suppresses it.
-    """
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    # --- Gross-lap path -----------------------------------------------------
-    # Control: without the settled guard, a closed-unmerged (not merged) PR
-    # with no standdown re-knocks — the bug.
-    reknock = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert reknock == UnlandedCureHandoff(
-        pr_number=100, head_sha="abc12345", stamp_count=3,
-    )
-    # Fix: the settled guard skips the closed PR — no handoff.
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3,
-            is_pr_merged=_never_merged,
-            is_pr_settled=_always_settled,
-        )
-        is None
-    )
-    # --- Progress-aware path ------------------------------------------------
-    # Control: consecutive no-progress laps at threshold, not merged, no
-    # standdown — re-knocks without the settled guard.
-    reknock_pa = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3,
-        is_pr_merged=_never_merged,
-        no_progress_laps={100: 3},
-    )
-    assert reknock_pa == UnlandedCureHandoff(
-        pr_number=100, head_sha="abc12345", stamp_count=3,
-    )
-    # Fix: the settled guard skips the closed PR in progress-aware mode too.
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3,
-            is_pr_merged=_never_merged,
-            is_pr_settled=_always_settled,
-            no_progress_laps={100: 3},
-        )
-        is None
-    )
-
-
-def test_detect_picks_oldest_unlanded(mem_fs: dict[str, str]) -> None:
-    records = (
-        [_remediation(300, head_sha="three") for _ in range(3)]
-        + [_remediation(150, head_sha="one50") for _ in range(4)]
-    )
-    _seed_history(mem_fs, records)
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    assert handoff.pr_number == 150
-
-
-def test_detect_skips_when_standdown_recorded(mem_fs: dict[str, str]) -> None:
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    # Pre-record a pr_number-keyed standdown for #100.
-    _record_standdown(mem_fs, 100, head_sha="abc12345")
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_detect_standdown_sticks_across_new_head(mem_fs: dict[str, str]) -> None:
-    """A fresh head SHA does NOT re-knock once a standdown is recorded.
-
-    Proposal 080 Phase 3: the standdown is keyed on ``pr_number``, so a new
-    commit on a still-unmerged PR no longer resurfaces a handoff (the pre-080
-    per-head keying re-knocked here).
-    """
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="newhead9") for _ in range(3)],
-    )
-    # Standdown recorded against an OLD head; the new head must not re-knock.
-    _record_standdown(mem_fs, 100, head_sha="oldhead0")
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_detect_non_positive_threshold_is_none(mem_fs: dict[str, str]) -> None:
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=0, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_detect_none_when_no_history(mem_fs: dict[str, str]) -> None:
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_detect_tolerates_non_dict_ledger(mem_fs: dict[str, str]) -> None:
-    """A corrupt (non-dict) ledger is treated as empty, not a crash."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps([1, 2, 3])
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    assert handoff.pr_number == 100
-
-
-def test_detect_head_sha_from_title_fallback(mem_fs: dict[str, str]) -> None:
-    """Head SHA is recovered from the ``title`` field and junk rows skipped."""
-    records: list[dict[str, object]] = [
-        _remediation(100) for _ in range(2)
-    ]
-    # A record carrying its goal only in ``title`` plus the head SHA.
-    records.append(
-        {
-            "task_id": "t-title",
-            "title": "Remediate PR #100: via title",
-            "outcome": "success",
-            "pr_head_sha": "titlehead",
-        },
-    )
-    # A junk record with no goal/title — skipped by the head-SHA scan.
-    records.append({"foo": "bar"})
-    _seed_history(mem_fs, records)
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    assert handoff.head_sha == "titlehead"
-    assert handoff.stamp_count == 3
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +214,7 @@ def test_every_production_handoff_site_passes_an_explicit_claim() -> None:
     against a ``**kwargs`` passthrough that would hide the premise choice.
     """
     sites = _deliver_handoff_call_sites()
-    assert len(sites) >= 7
+    assert len(sites) >= 6
     missing = [
         where for where, _, call in sites
         if not any(kw.arg == "claim" for kw in call.keywords)
@@ -524,7 +224,7 @@ def test_every_production_handoff_site_passes_an_explicit_claim() -> None:
 
 # Innermost enclosing function of each production site -> the premise it must
 # stamp. Readiness sites hand off a green PR; exhaustion sites hand off a PR
-# whose lap / no-op / unlanded-grace budget ran out with owned work remaining.
+# whose lap / no-op budget ran out with owned work remaining.
 _EXPECTED_SITE_CLAIMS: dict[tuple[str, str], str] = {
     ("pr_remediation.py", "_escalate_stuck_pr"): "StanddownClaim.LAP_BUDGET_EXHAUSTED",
     ("escalation_bridge.py", "deliver_handoff_cfg"): "claim",
@@ -532,8 +232,6 @@ _EXPECTED_SITE_CLAIMS: dict[tuple[str, str], str] = {
     ("pr_remediation.py", "_deliver"): "StanddownClaim.HANDOFF_READY",
     ("record_binds.py", "_deliver_merge_request"): "StanddownClaim.HANDOFF_READY",
     ("self_audit.py", "_deliver"): "StanddownClaim.HANDOFF_READY",
-    ("self_audit.py", "audit_self_model"): "StanddownClaim.LAP_BUDGET_EXHAUSTED",
-    ("task_gates.py", "_escalation_bridge_run"): "StanddownClaim.LAP_BUDGET_EXHAUSTED",
 }
 
 
@@ -549,26 +247,6 @@ def test_each_production_handoff_site_stamps_its_premise() -> None:
         claims = [ast.unparse(kw.value) for kw in call.keywords if kw.arg == "claim"]
         observed[(file_name, scope)] = claims[0]
     assert observed == _EXPECTED_SITE_CLAIMS
-
-
-def test_deliver_then_detect_is_noop(mem_fs: dict[str, str]) -> None:
-    """End-to-end: a delivered handoff is no longer detected."""
-    _seed_history(
-        mem_fs,
-        [_remediation(2579, head_sha="abc12345") for _ in range(3)],
-    )
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    assert deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-12T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-    # After delivery, the same condition no longer surfaces a handoff.
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
 
 
 def test_deliver_empty_head_uses_nohead_id(mem_fs: dict[str, str]) -> None:
@@ -765,308 +443,6 @@ def test_deliver_handoff_capability_line_truncated_to_cap(
     assert long_criterion not in content
 
 
-def test_progress_aware_converging_pr_never_handed_off_end_to_end(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 094 end-to-end: a salvageable PR advancing its readiness each lap
-    never appears in ``no_progress_laps`` (empty), so the detector returns no
-    handoff — no message, no standdown — despite a gross history past the budget."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(9)],
-    )
-    handoff = detect_unlanded_cure_handoff(
-        _DIR,
-        backend=_BE, threshold=3,
-        is_pr_merged=_never_merged,
-        no_progress_laps={},
-    )
-    assert handoff is None
-    # Nothing is delivered when there is no handoff.
-    assert _messages(mem_fs) == []
-    assert has_standdown(_BE, 100) is False
-
-
-def test_progress_aware_stuck_pr_handoff_end_to_end(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 094 end-to-end: a progress-exhausted PR (no-progress laps at the
-    budget) yields exactly one ``sender="maestro"`` merge-or-close message and a
-    ``pr_number``-keyed standdown, with no PR-close side effect — ``deliver_handoff``
-    takes no code host and closes nothing."""
-    _seed_history(
-        mem_fs,
-        [_remediation(100, head_sha="abc12345") for _ in range(3)],
-    )
-    handoff = detect_unlanded_cure_handoff(
-        _DIR,
-        backend=_BE, threshold=3,
-        is_pr_merged=_never_merged,
-        no_progress_laps={100: 3},
-    )
-    assert handoff == UnlandedCureHandoff(
-        pr_number=100, head_sha="abc12345", stamp_count=3,
-    )
-    assert deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-12T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-
-    # Exactly one human merge-or-close message reached messages.jsonl.
-    messages = _messages(mem_fs)
-    assert len(messages) == 1
-    assert messages[0]["sender"] == "maestro"
-    assert "#100" in messages[0]["content"]
-    # In progress-aware mode ``stamp_count`` is the no-progress lap count, not the
-    # success/partial stamp count, so the message describes it as unlanded
-    # remediation laps and never claims a "stamped success/partial Nx" count that
-    # would undercount the real stamps (ledger r2).
-    assert "3 unlanded remediation lap(s)" in messages[0]["content"]
-    assert "stamped success/partial" not in messages[0]["content"]
-    # A durable pr_number-keyed standdown is recorded; the deliverer closed no PR
-    # (it takes no code host — the only artifacts are the message and the ledger).
-    assert has_standdown(_BE, 100) is True
-    assert set(mem_fs) == {
-        str(_DIR / "task_history.jsonl"),
-        str(_DIR / "messages.jsonl"),
-        str(_DIR / "escalation_handoffs.json"),
-    }
-    # Re-running the detector after delivery is a no-op (idempotent human knock).
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR,
-            backend=_BE, threshold=3,
-            is_pr_merged=_never_merged,
-            no_progress_laps={100: 3},
-        )
-        is None
-    )
-
-
-# ---------------------------------------------------------------------------
-# deliver_reality_refutation (proposal 088 Phase 2)
-# ---------------------------------------------------------------------------
-
-
-def test_deliver_reality_refutation_writes_message_exactly_once(
-    mem_fs: dict[str, str],
-) -> None:
-    """First call delivers one message; a second is a no-op (idempotent per PR)."""
-    first = deliver_reality_refutation(
-        _DIR, 4242, 3, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    second = deliver_reality_refutation(
-        _DIR, 4242, 5, backend=_BE, now="2026-06-21T01:00:00+00:00",
-    )
-    assert first is True
-    assert second is False
-    messages = _messages(mem_fs)
-    assert len(messages) == 1
-    assert messages[0]["sender"] == "maestro"
-    assert messages[0]["message_type"] == "question"
-    assert messages[0]["message_id"] == "reality-refutation-4242"
-    assert "#4242" in messages[0]["content"]
-    assert "git" in messages[0]["content"].lower()
-    # The first timestamp is preserved; the no-op never overwrites it.
-    assert messages[0]["timestamp"] == "2026-06-21T00:00:00+00:00"
-
-
-def test_deliver_reality_refutation_persists_pr_keyed_standdown(
-    mem_fs: dict[str, str],
-) -> None:
-    """Delivery records a durable ``pr_number``-keyed standdown (empty head)."""
-    deliver_reality_refutation(_DIR, 4242, 3, backend=_BE, now="2026-06-21T00:00:00+00:00")
-    ledger = _ledger(mem_fs)
-    assert ledger["4242"] == {
-        "head_sha": "",
-        "delivered_at": "2026-06-21T00:00:00+00:00",
-        "serviced_comment_ids": [],
-        "claim": "reality-refuted",
-    }
-    assert has_standdown(_BE, 4242) is True
-
-
-def test_deliver_reality_refutation_noop_when_standdown_exists(
-    mem_fs: dict[str, str],
-) -> None:
-    """A pre-existing standdown (e.g. from a handoff) suppresses delivery."""
-    _record_standdown(mem_fs, 4242, head_sha="deadbeef")
-    delivered = deliver_reality_refutation(
-        _DIR, 4242, 9, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    assert delivered is False
-    assert _messages(mem_fs) == []
-    # The pre-existing record is untouched.
-    assert _ledger(mem_fs)["4242"]["head_sha"] == "deadbeef"
-
-
-def test_deliver_reality_refutation_released_by_prune(
-    mem_fs: dict[str, str],
-) -> None:
-    """A merged/closed verdict clears the standdown via the shared prune path."""
-    assert deliver_reality_refutation(
-        _DIR, 4242, 3, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    cleared = prune_resolved_standdowns(_BE, _always_merged)
-    assert cleared == [4242]
-    assert has_standdown(_BE, 4242) is False
-    # With the standdown released, a fresh dispute can earn a new knock.
-    assert deliver_reality_refutation(
-        _DIR, 4242, 3, backend=_BE, now="2026-06-21T02:00:00+00:00",
-    )
-    assert len(_messages(mem_fs)) == 2
-
-
-def test_deliver_reality_refutation_injected_store(
-    mem_fs: dict[str, str],
-) -> None:
-    """An injected MessageStore receives the message (the test-seam path)."""
-    store = MessageStore(_DIR)
-    assert deliver_reality_refutation(
-        _DIR, 7, 4, backend=_BE, message_store=store, now="2026-06-21T00:00:00+00:00",
-    )
-    delivered = store.get_recent()
-    assert len(delivered) == 1
-    assert "#7" in delivered[0].content
-
-
-# ---------------------------------------------------------------------------
-# Regression guard: the #2579 lineage reaches the delivery branch
-# ---------------------------------------------------------------------------
-#
-# The no-escalation bridge (#2613) was once unable to fire for the #2579
-# UNLANDED-REMEDIATION lineage — not because of any predicate in this module,
-# but because the git-merge-truth oracle ``_git_pr_merged_default`` false-cleared
-# #2579 by matching a bare ``#2579`` substring in an unrelated merge commit
-# subject, starving :func:`measure_unlanded_remediations` of the lineage. PR
-# #2619 fixed the oracle (subject-only merge-truth contract), after which the
-# bridge delivered two real handoffs for #2579. These tests reconstruct the
-# realistic #2579 lineage — many ``partial`` ``[merge-block]`` laps past
-# threshold, git-merge-truth unmerged — and lock in that the bridge emits exactly
-# one Thomas-addressed merge-or-close handoff keyed on ``(pr, head_sha)`` and
-# then goes quiet. They pass against today's tree (the cure is landed); they are
-# a guard, not a fix-verification.
-#
-# SCOPE — what these tests do and do NOT cover. Both tests inject
-# ``is_pr_merged=_never_merged``, which replaces the real ``_git_pr_merged_default``
-# oracle entirely. So they guard only the *bridge predicate* (detect → deliver →
-# idempotency) given a known-unmerged lineage; they do NOT exercise the oracle.
-# The oracle's subject-only merge-truth contract — the actual #2619 root cause,
-# that a bare ``#2579`` substring in an unrelated merge subject must NOT clear the
-# PR — is guarded separately by ``test_git_pr_merged_default_body_only_mention_not_merged``
-# in ``tests/test_audit_checks.py``. A regression there would be caught by that
-# suite, not by these tests. (Project testing rules forbid invoking real git in a
-# unit test, so the oracle cannot be driven from here.)
-
-
-def _merge_block_lap(pr: int, head_sha: str) -> dict[str, object]:
-    """A realistic Tend-clearable ``partial`` remediation lap for *pr*."""
-    return {
-        "task_id": f"lap-{pr}-{head_sha}",
-        "goal": f"Remediate PR #{pr}: [Maestro] Readmission->construction",
-        "outcome": "partial",
-        "result_summary": (
-            f"[merge-block] PR #{pr} remediation skipped at zero SDK cost "
-            "on branch maestro/evolve/db83d0d763b9"
-        ),
-        "pr_head_sha": head_sha,
-    }
-
-
-def test_2579_lineage_reaches_delivery_branch(mem_fs: dict[str, str]) -> None:
-    """The reconstructed #2579 lineage fires exactly one handoff, then quiet."""
-    head = "db83d0d763b9aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    _seed_history(mem_fs, [_merge_block_lap(2579, head) for _ in range(34)])
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    assert handoff.pr_number == 2579
-    assert handoff.head_sha == head
-    assert handoff.stamp_count == 34
-    # Exactly one Thomas-addressed merge-or-close message is emitted.
-    assert deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-14T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-    messages = _messages(mem_fs)
-    assert len(messages) == 1
-    assert messages[0]["sender"] == "maestro"
-    assert messages[0]["message_type"] == "question"
-    assert "#2579" in messages[0]["content"]
-    assert "2579" in _ledger(mem_fs)
-    # After delivery the lineage no longer surfaces a handoff — the bridge
-    # stands down rather than minting another remediation lap for this head.
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-
-
-def test_2579_lineage_idempotent_at_same_head(mem_fs: dict[str, str]) -> None:
-    """A second delivery at the same #2579 head SHA writes no duplicate."""
-    head = "db83d0d763b9aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    _seed_history(mem_fs, [_merge_block_lap(2579, head) for _ in range(34)])
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-    first = deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-14T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-    second = deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-14T02:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-    assert first is True
-    assert second is False
-    assert len(_messages(mem_fs)) == 1
-
-
-def _escalation_prose_lap(pr: int, task_id: str = "esc-lap") -> TaskRecord:
-    """A ``partial`` lap whose summary asserts escalation (the ``escalat`` stem)
-    for *pr* — the shape phantom-escalation rule 12 flags absent a message."""
-    return TaskRecord(
-        task_id=task_id,
-        goal=f"Remediate PR #{pr}: land or retire the cure",
-        plan=[PlanStep(step_id="s1", description="x", status="done")],
-        outcome="partial",
-        result_summary=(
-            f"[branch-resolved] escalating PR #{pr} once — the cure is "
-            "committed but unlanded; handing off."
-        ),
-        errors=[],
-        duration_secs=0.1,
-        timestamp="2026-06-14T00:00:00+00:00",
-    )
-
-
-def test_delivered_handoff_extinguishes_phantom_escalation_rule12(
-    mem_fs: dict[str, str],
-) -> None:
-    """Acceptance criterion #3: after the bridge delivers, phantom-escalation
-    audit rule 12 finds a referencing message and no longer flags the #2579
-    lineage. This ties the *delivered message content* to rule 12's
-    ``extract_issue_numbers`` extinction — the load-bearing, otherwise-unguarded
-    contract that ``_handoff_message`` must embed a ``#<pr>`` token. Reword
-    ``_handoff_message`` to drop the literal ``#2579`` and this test fails.
-    """
-    head = "db83d0d763b9aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    _seed_history(mem_fs, [_merge_block_lap(2579, head) for _ in range(34)])
-    handoff = detect_unlanded_cure_handoff(
-        _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-    )
-    assert handoff is not None
-
-    # An escalation-prose lap referencing #2579: rule 12 flags it while no
-    # outbound message references the issue.
-    prose = [_escalation_prose_lap(2579)]
-    flagged = check_phantom_escalation(prose, [])
-    assert len(flagged) == 1
-    assert "#2579" in flagged[0].statement
-
-    # Deliver the bridge's merge-or-close handoff, then read the real delivered
-    # message back through the store (not a hand-built stand-in).
-    assert deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-14T00:00:00+00:00", claim=StanddownClaim.LAP_BUDGET_EXHAUSTED)
-    delivered_messages = MessageStore(_DIR).get_recent()
-    assert len(delivered_messages) == 1
-    assert "#2579" in delivered_messages[0].content
-
-    # With the delivered message present, rule 12 self-extinguishes for #2579.
-    assert check_phantom_escalation(prose, delivered_messages) == []
-
-
 # ---------------------------------------------------------------------------
 # Standdown helpers (proposal 080 Phase 3)
 # ---------------------------------------------------------------------------
@@ -1219,28 +595,6 @@ def test_prune_does_not_swallow_predicate_error(
         assert "host down" in str(exc)
     else:
         raise AssertionError("expected the predicate error to propagate")
-
-
-def test_legacy_key_migrated_to_standdown(mem_fs: dict[str, str]) -> None:
-    """A pre-080 ``<pr>@<head>`` entry is treated as a standdown for that PR."""
-    mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps(
-        {"2579@oldhead0": "2026-01-01T00:00:00+00:00"},
-    )
-    assert has_standdown(_BE, 2579) is True
-    # Detection is suppressed for the migrated PR even on a fresh head.
-    _seed_history(
-        mem_fs,
-        [_remediation(2579, head_sha="newhead9") for _ in range(4)],
-    )
-    assert (
-        detect_unlanded_cure_handoff(
-            _DIR, backend=_BE, threshold=3, is_pr_merged=_never_merged,
-        )
-        is None
-    )
-    # Clearing the migrated entry drops the legacy key.
-    assert clear_standdown(_BE, 2579) is True
-    assert has_standdown(_BE, 2579) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1409,179 +763,24 @@ def test_prune_drops_serviced_set(mem_fs: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Claimed-escalation delivery + expiry pruning (proposal 090)
+# Legacy claimed-escalation expiry pruning (proposal 090)
 # ---------------------------------------------------------------------------
 
 
 def _expiring_record(
     expires_at: str, *, delivered_at: str = "2026-01-01T00:00:00+00:00",
 ) -> dict[str, object]:
-    """An issue-keyed claimed-escalation standdown carrying *expires_at*."""
+    """A legacy issue-keyed claimed-escalation standdown carrying *expires_at*.
+
+    Its writer was retired (proposal 169 step 7); rows already on disk are
+    seeded directly and still age out through :func:`prune_expired_standdowns`.
+    """
     return {
         "head_sha": "",
         "delivered_at": delivered_at,
         "serviced_comment_ids": [],
         "expires_at": expires_at,
     }
-
-
-def test_deliver_claimed_escalation_writes_message_and_standdown(
-    mem_fs: dict[str, str],
-) -> None:
-    """First call delivers one message + one standdown carrying ``expires_at``
-    (delivered_at + 30d); a second call is a no-op (idempotent per issue)."""
-    first = deliver_claimed_escalation(
-        _DIR, 321, 2, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    second = deliver_claimed_escalation(
-        _DIR, 321, 4, backend=_BE, now="2026-06-21T01:00:00+00:00",
-    )
-    assert first.delivered is True
-    assert first.reason == ""
-    assert second.delivered is False
-    assert second.reason == "[already-stood-down]"
-    messages = _messages(mem_fs)
-    assert len(messages) == 1
-    assert messages[0]["sender"] == "maestro"
-    assert messages[0]["message_type"] == "question"
-    # The id folds the delivery timestamp in so a post-expiry re-escalation
-    # earns a distinct id rather than colliding with this row.
-    assert (
-        messages[0]["message_id"]
-        == "claimed-escalation-321-2026-06-21T00:00:00+00:00"
-    )
-    assert "#321" in messages[0]["content"]
-    assert "at least 2" in messages[0]["content"]
-    # The standdown carries the empty head, empty serviced set, and the
-    # age-based expiry 30 days past the delivery timestamp.
-    ledger = _ledger(mem_fs)
-    assert ledger["321"] == {
-        "head_sha": "",
-        "delivered_at": "2026-06-21T00:00:00+00:00",
-        "serviced_comment_ids": [],
-        "expires_at": "2026-07-21T00:00:00+00:00",
-        "claim": "escalation-claimed",
-    }
-    assert has_standdown(_BE, 321) is True
-
-
-def test_deliver_claimed_escalation_message_lets_rule12_self_extinguish(
-    mem_fs: dict[str, str],
-) -> None:
-    """The delivered message names the issue so ``extract_issue_numbers``
-    recovers it — the handle by which rule 12 goes quiet next cycle."""
-    from maestro.audit_checks import extract_issue_numbers
-
-    deliver_claimed_escalation(_DIR, 777, 3, backend=_BE, now="2026-06-21T00:00:00+00:00")
-    content = _messages(mem_fs)[0]["content"]
-    assert 777 in extract_issue_numbers(content)
-
-
-def test_deliver_claimed_escalation_message_states_expiry_bound(
-    mem_fs: dict[str, str],
-) -> None:
-    """The suppression promise names the ``expires_at`` time bound rather than
-    claiming an open-ended hold. Unlike the non-expiring handoff/reality-refutation
-    standdowns, this arm's standdown is also cleared by ``prune_expired_standdowns``
-    after :data:`_CLAIMED_ESCALATION_EXPIRY`, so a PR left open past the deadline
-    resumes minting — the message must not promise suppression *only* until
-    merge/close, or it misstates the system's own behaviour."""
-    deliver_claimed_escalation(_DIR, 88, 2, backend=_BE, now="2026-06-21T00:00:00+00:00")
-    content = _messages(mem_fs)[0]["content"]
-    assert f"~{_CLAIMED_ESCALATION_EXPIRY.days} days" in content
-    assert "or until it merges or closes" in content
-    # Pin the current constant so the rendered figure is exercised concretely.
-    assert "~30 days" in content
-
-
-def test_deliver_claimed_escalation_injected_store(
-    mem_fs: dict[str, str],
-) -> None:
-    """An injected MessageStore receives the message (the test-seam path)."""
-    store = MessageStore(_DIR)
-    assert deliver_claimed_escalation(
-        _DIR, 9, 2, backend=_BE, message_store=store, now="2026-06-21T00:00:00+00:00",
-    ).delivered
-    delivered = store.get_recent()
-    assert len(delivered) == 1
-    assert "#9" in delivered[0].content
-
-
-def test_deliver_claimed_escalation_reescalation_after_expiry_distinct_id(
-    mem_fs: dict[str, str],
-) -> None:
-    """After :func:`prune_expired_standdowns` ages the 30-day record out, a
-    fresh escalation re-delivers with a *distinct* id (the delivery timestamp is
-    folded in) rather than colliding with the prior row — so ``mark_read`` and
-    ``get_thread`` are not conflated across the two knocks."""
-    assert deliver_claimed_escalation(
-        _DIR, 44, 2, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    ).delivered
-    # Age the standdown out (well past delivered_at + 30d) so a new knock is
-    # admitted, then re-escalate at a later timestamp.
-    assert prune_expired_standdowns(_BE, now="2026-09-01T00:00:00+00:00") == [44]
-    assert deliver_claimed_escalation(
-        _DIR, 44, 3, backend=_BE, now="2026-09-02T00:00:00+00:00",
-    ).delivered
-    ids = [m["message_id"] for m in _messages(mem_fs)]
-    assert ids == [
-        "claimed-escalation-44-2026-06-21T00:00:00+00:00",
-        "claimed-escalation-44-2026-09-02T00:00:00+00:00",
-    ]
-    assert len(set(ids)) == 2
-
-
-def test_deliver_claimed_escalation_present_row_on_reread_delivered(
-    mem_fs: dict[str, str],
-) -> None:
-    """(a) When the post-write re-read finds the keyed row, delivered=True with
-    an empty reason — the delivery-truth bind confirms the durable ledger row,
-    not merely the send-call return."""
-    result = deliver_claimed_escalation(
-        _DIR, 404, 2, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    assert result.delivered is True
-    assert result.reason == ""
-    assert has_standdown(_BE, 404) is True
-
-
-def test_deliver_claimed_escalation_row_missing_on_reread_not_delivered(
-    mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """(b) A simulated row-write failure leaving no persisted row yields
-    delivered=False with a '[row-missing]' reason — never a silent success."""
-    import maestro.escalation_bridge as eb
-
-    # Suppress the ledger write so the standdown row never persists, simulating
-    # a failed/lost row write while the message-send path still runs.
-    monkeypatch.setattr(eb, "_write_standdowns", lambda *a, **k: None)
-    result = deliver_claimed_escalation(
-        _DIR, 555, 2, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    assert result.delivered is False
-    assert "[row-missing]" in result.reason
-    # No standdown row persisted (the write was suppressed).
-    assert _ledger(mem_fs) == {}
-    assert has_standdown(_BE, 555) is False
-
-
-def test_deliver_claimed_escalation_message_sent_without_row_not_delivered(
-    mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """(c) Exercising the message-send path alone — with no persisted keyed row
-    — does not by itself flip delivered to True (delivery-truth bind)."""
-    import maestro.escalation_bridge as eb
-
-    monkeypatch.setattr(eb, "_write_standdowns", lambda *a, **k: None)
-    result = deliver_claimed_escalation(
-        _DIR, 606, 3, backend=_BE, now="2026-06-21T00:00:00+00:00",
-    )
-    # The message-send path ran (the merge-or-close message was persisted)...
-    messages = _messages(mem_fs)
-    assert len(messages) == 1
-    assert "#606" in messages[0]["content"]
-    # ...yet delivered stays False because the re-read found no keyed row.
-    assert result.delivered is False
 
 
 def test_prune_expired_clears_expired_leaves_unexpired_and_expiryless(
@@ -1714,48 +913,6 @@ def test_load_ignores_naive_string_expires_at(
     assert prune_expired_standdowns(_BE, now="2999-01-01T00:00:00+00:00") == []
     assert has_standdown(_BE, 5) is True
     assert has_standdown(_BE, 7) is True
-
-
-def test_deliver_claimed_escalation_rejects_naive_now(
-    mem_fs: dict[str, str],
-) -> None:
-    """A tz-naive injected ``now`` is refused with a ``ValueError`` naming it.
-
-    The deadline is derived from ``now``, so a naive ``now`` mints a naive
-    ``expires_at`` that the loader silently drops — leaving an issue-keyed
-    record ``prune_resolved_standdowns`` can never release (an issue never
-    "merges as a PR") and ``prune_expired_standdowns`` never sees. Enforcing
-    tz-awareness where the deadline is established fails loudly instead.
-    """
-    with pytest.raises(ValueError, match="now must be timezone-aware"):
-        deliver_claimed_escalation(
-            _DIR, 321, 2, backend=_BE, now="2026-06-21T00:00:00",
-        )
-
-
-def test_deliver_claimed_escalation_naive_now_writes_nothing(
-    mem_fs: dict[str, str],
-) -> None:
-    """The naive-``now`` rejection precedes the ``mutate`` closure, so neither a
-    message nor a ledger row is written — no half-delivered escalation."""
-    with pytest.raises(ValueError, match="now must be timezone-aware"):
-        deliver_claimed_escalation(
-            _DIR, 321, 2, backend=_BE, now="2026-06-21T00:00:00",
-        )
-    assert _messages(mem_fs) == []
-    assert _ledger(mem_fs) == {}
-
-
-def test_deliver_claimed_escalation_rejects_malformed_now(
-    mem_fs: dict[str, str],
-) -> None:
-    """An unparseable injected ``now`` raises a ``ValueError`` naming the
-    parameter rather than a bare ``fromisoformat`` message."""
-    with pytest.raises(ValueError, match="now must be an ISO timestamp"):
-        deliver_claimed_escalation(
-            _DIR, 321, 2, backend=_BE, now="not-a-timestamp",
-        )
-    assert _ledger(mem_fs) == {}
 
 
 def test_prune_expired_rejects_naive_now(mem_fs: dict[str, str]) -> None:
@@ -2035,8 +1192,7 @@ def test_deliver_retirement_disposition_row_missing_on_dropped_write(
     The post-write re-read bind confirms a ``pr_number`` row is present before
     returning ``True``. When the backend's ``mutate`` claims success but its
     ``read`` never reflects the standdown, the delivery is reported
-    not-delivered (fail-closed: the sweep leaves the plan ``implemented``),
-    mirroring :func:`deliver_claimed_escalation`'s ``[row-missing]`` bind.
+    not-delivered (fail-closed: the sweep leaves the plan ``implemented``).
     """
     poster = _RecordingPoster()
     delivered = deliver_retirement_disposition(
@@ -2240,7 +1396,7 @@ def test_escalation_json_and_sqlite_backends_are_object_parity(
     """The same op sequence yields identical reads through both backends.
 
     Drives ``deliver_handoff`` (+ idempotent repeat) → ``mark_comment_ids_serviced``
-    → ``deliver_claimed_escalation`` (expiry) → ``deliver_unwinnable_race`` (no
+    → a seeded legacy claimed-escalation row (expiry) → ``deliver_unwinnable_race`` (no
     standdown) → ``prune_expired_standdowns`` → ``prune_resolved_standdowns``
     through a JSON-backed and a SQLite-backed set of module functions, asserting
     ``active_standdown_prs`` / ``has_standdown`` / ``unserviced_comment_ids`` agree
@@ -2274,10 +1430,18 @@ def test_escalation_json_and_sqlite_backends_are_object_parity(
         mark_comment_ids_serviced(be, 100, {1})
     _assert_parity()  # #100 now excludes 1 from the unserviced carve-out
 
-    for be, d in pairs:
-        result = deliver_claimed_escalation(d, 321, 2, backend=be, now=now)
-        assert result.delivered is True
-        assert result.reason == ""
+    for be, _d in pairs:
+        # A legacy issue-keyed claimed-escalation row (its writer was retired in
+        # proposal 169 step 7) seeded directly through the backend seam.
+        def _seed(records: dict[int, StanddownRecord]) -> None:
+            records[321] = {
+                "head_sha": "",
+                "delivered_at": now,
+                "serviced_comment_ids": [],
+                "expires_at": "2026-07-12T00:00:00+00:00",
+                "claim": "escalation-claimed",
+            }
+        be.mutate(_seed)
     _assert_parity()
 
     for be, d in pairs:
@@ -2330,7 +1494,7 @@ class TestLoadAllEscalationStanddowns:
 
 
 # ---------------------------------------------------------------------------
-# claim stamping and the standdown_claims/standdown_delivery_times views (135)
+# claim stamping (135)
 # ---------------------------------------------------------------------------
 
 
@@ -2346,21 +1510,6 @@ class TestStanddownClaims:
         deliver_handoff(_DIR, handoff, backend=_BE, now="2026-06-12T00:00:00+00:00", claim=StanddownClaim.HANDOFF_READY)
         assert _ledger(mem_fs)["2579"]["claim"] == "handoff-ready"
 
-    def test_deliver_reality_refutation_stamps_reality_refuted(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        deliver_reality_refutation(
-            _DIR, 4242, 3, backend=_BE, now="2026-06-21T00:00:00+00:00",
-        )
-        assert _ledger(mem_fs)["4242"]["claim"] == "reality-refuted"
-
-    def test_deliver_claimed_escalation_stamps_escalation_claimed(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        deliver_claimed_escalation(
-            _DIR, 321, 2, backend=_BE, now="2026-06-21T00:00:00+00:00",
-        )
-        assert _ledger(mem_fs)["321"]["claim"] == "escalation-claimed"
 
     def test_deliver_retirement_disposition_stamps_retirement_pending(
         self, mem_fs: dict[str, str],
@@ -2444,7 +1593,6 @@ class TestStanddownClaims:
         _record_standdown(mem_fs, 555, head_sha="old", serviced=[1])
         before = _ledger(mem_fs)
         assert "claim" not in _BE.read()[555]
-        assert standdown_claims(_BE.read()) == {}
         assert _ledger(mem_fs) == before
 
     def test_non_string_claim_degrades_to_unclaimed(
@@ -2462,62 +1610,6 @@ class TestStanddownClaims:
             },
         )
         assert "claim" not in _BE.read()[606]
-
-    def test_standdown_claims_returns_only_claimed_records(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        """The accessor surfaces raw claim strings, skipping unclaimed rows."""
-        deliver_handoff(
-            _DIR,
-            UnlandedCureHandoff(pr_number=11, head_sha="h", stamp_count=4),
-            backend=_BE,
-            now="2026-06-12T00:00:00+00:00",
-            claim=StanddownClaim.HANDOFF_READY,
-        )
-        deliver_reality_refutation(
-            _DIR, 12, 3, backend=_BE, now="2026-06-21T00:00:00+00:00",
-        )
-        _record_standdown(mem_fs, 13, head_sha="legacy")
-        records = _BE.read()
-        assert standdown_claims(records) == {
-            11: "handoff-ready",
-            12: "reality-refuted",
-        }
-        # The sibling view over the *same* read supplies each latch's delivery
-        # time, the staleness floor below which a readiness snapshot cannot
-        # refute the claim it predates.
-        assert standdown_delivery_times(records)[11] == "2026-06-12T00:00:00+00:00"
-        assert set(standdown_delivery_times(records)) == {11, 12, 13}
-        # Every number still carries a standdown — the claims view is narrower
-        # than the presence view, and only presence gates minting.
-        assert active_standdown_prs(_BE) == {11, 12, 13}
-
-    def test_standdown_delivery_times_skips_a_missing_or_corrupt_stamp(
-        self,
-    ) -> None:
-        """A hand-edited row without a usable ``delivered_at`` yields no floor.
-
-        Absent from the map means *unfiltered* downstream, which is the tolerant
-        direction: an unreadable stamp must not blank a PR's reading.
-        """
-        records: dict[int, object] = {
-            1: {"head_sha": "h", "delivered_at": "", "serviced_comment_ids": []},
-            2: {"head_sha": "h", "delivered_at": 17, "serviced_comment_ids": []},
-            3: {"head_sha": "h", "serviced_comment_ids": []},
-            4: {
-                "head_sha": "h",
-                "delivered_at": "2026-06-12T00:00:00+00:00",
-                "serviced_comment_ids": [],
-            },
-        }
-        assert standdown_delivery_times(records) == {  # type: ignore[arg-type]
-            4: "2026-06-12T00:00:00+00:00",
-        }
-
-    def test_standdown_claims_empty_without_a_ledger(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        assert standdown_claims(_BE.read()) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -2827,8 +1919,8 @@ def test_refuted_release_second_cycle_sends_the_second_withdrawal(
     """A second handoff→refutation cycle on the same PR earns its own id.
 
     The release index is folded into the id so a re-release cannot collide with
-    the prior row — a collision would break ``mark_read`` (which stops at the
-    first id match) and conflate ``get_thread``.
+    the prior row — a collision would conflate ``get_thread`` and let
+    ``mark_read_many`` flip both rows together.
     """
     mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps({
         "5": _claimed_record("handoff-ready"),
@@ -2964,7 +2056,6 @@ def test_refuted_release_budgeted_path_on_the_sqlite_backend(
             _DIR,
             UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
             backend=backend,
-            release_cap=2,
             claim=StanddownClaim.HANDOFF_READY,
         )
         assert _refute(mem_fs, cap=2, backend=backend).released == [5]
@@ -2975,7 +2066,6 @@ def test_refuted_release_budgeted_path_on_the_sqlite_backend(
         _DIR,
         UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
         backend=backend,
-        release_cap=2,
         claim=StanddownClaim.HANDOFF_READY,
     )
     assert _refute(mem_fs, cap=2, backend=backend) == ([], [5])
@@ -3000,86 +2090,16 @@ def test_count_refutation_releases_stops_at_the_first_gap(
     assert count_refutation_releases(store, 6, cap=5) == 0
 
 
-def test_deliver_handoff_stamps_the_refutation_release_projection(
-    mem_fs: dict[str, str],
-) -> None:
-    """The successor record shows how many times this latch has been taken back.
-
-    Read-only projection, explicitly not the cap authority: the release deletes
-    the record, so a counter living on it would be destroyed by the event it
-    counts.
-    """
-    mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps({
-        "5": _claimed_record("handoff-ready"),
-    })
-    assert _refute(mem_fs).released == [5]
-    deliver_handoff(
-        _DIR,
-        UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
-        backend=_BE,
-        release_cap=2,
-        claim=StanddownClaim.HANDOFF_READY,
-    )
-    record = _ledger(mem_fs)["5"]
-    assert isinstance(record, dict)
-    assert record["refutation_releases"] == 1
-
-
-def test_deliver_handoff_cfg_derives_both_arguments_from_config(
-    mem_fs: dict[str, str],
-) -> None:
-    """The config-aware door wires ``memory_dir`` and the *derived* budget.
-
-    Every production handoff site goes through this wrapper precisely so the
-    ``refutation_releases`` projection cannot be silently omitted by a site that
-    forgot to thread the cap by hand.
-    """
-    mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps({
-        "5": _claimed_record("handoff-ready"),
-    })
-    assert _refute(mem_fs).released == [5]
-    config = Config(
-        memory_dir=_DIR,
-        refutable_standdown_enabled=True,
-        standdown_refutation_release_cap=2,
-    )
-    assert deliver_handoff_cfg(
-        config,
-        UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
-        backend=_BE,
-        claim=StanddownClaim.HANDOFF_READY,
-    ) is True
-    record = _ledger(mem_fs)["5"]
-    assert isinstance(record, dict)
-    assert record["refutation_releases"] == 1
-
-
-def test_deliver_handoff_cfg_skips_the_probe_while_the_flag_is_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """A configured cap with the master flag off derives 0, so the record is
-    written byte-identically to the pre-135 shape."""
-    config = Config(
-        memory_dir=_DIR,
-        refutable_standdown_enabled=False,
-        standdown_refutation_release_cap=5,
-    )
-    assert deliver_handoff_cfg(
-        config,
-        UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
-        backend=_BE,
-        claim=StanddownClaim.HANDOFF_READY,
-    ) is True
-    record = _ledger(mem_fs)["5"]
-    assert isinstance(record, dict)
-    assert "refutation_releases" not in record
-
-
 def test_deliver_handoff_omits_the_projection_when_unbudgeted(
     mem_fs: dict[str, str],
 ) -> None:
-    """The default ``release_cap=0`` skips the probe, so every existing caller
-    writes the record byte-identically to today's."""
+    """``deliver_handoff`` takes no ``release_cap`` and writes no projection.
+
+    The write-only ``refutation_releases`` key was retired (proposal 135): the
+    delivered record carries no such field, and the signature no longer accepts
+    a budget argument.
+    """
+    assert "release_cap" not in inspect.signature(deliver_handoff).parameters
     deliver_handoff(
         _DIR,
         UnlandedCureHandoff(pr_number=5, head_sha="abc", stamp_count=7),
@@ -3089,27 +2109,6 @@ def test_deliver_handoff_omits_the_projection_when_unbudgeted(
     record = _ledger(mem_fs)["5"]
     assert isinstance(record, dict)
     assert "refutation_releases" not in record
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [(3, 3), (0, 0), (True, None), ("2", None), (None, None)],
-)
-def test_refutation_releases_round_trips_through_the_parser(
-    mem_fs: dict[str, str], raw: object, expected: int | None,
-) -> None:
-    """A real ``int`` carries through; a bool (an ``int`` subclass) or a string
-    is dropped, and a legacy row lacking the key loads unchanged."""
-    record: dict[str, object] = {
-        "head_sha": "abc",
-        "delivered_at": "2026-01-01T00:00:00+00:00",
-        "serviced_comment_ids": [],
-    }
-    if raw is not None:
-        record["refutation_releases"] = raw
-    mem_fs[str(_DIR / "escalation_handoffs.json")] = json.dumps({"5": record})
-    loaded = load_all_escalation_standdowns(_DIR)[5]
-    assert loaded.get("refutation_releases") == expected
 
 
 def test_ready_claim_handoff_states_readiness_not_lap_exhaustion(

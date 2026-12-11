@@ -6,101 +6,106 @@ End-to-end documentation for the automated code review pipeline.
 
 The review pipeline has two stages:
 
-1. **AI Reviewer** — runs in CI on every pull request: posts inline comments for bugs, nits, and suggestions; on re-runs, escalates previously disputed findings
+1. **AI Reviewer** — runs in CI on every pull request: posts inline comments for bugs, nits, and suggestions; on re-runs, resolves its threads whose defect is fixed, reopens resolved threads whose defect persists, and escalates previously disputed findings
 2. **Comment Remediation** — for each unresolved finding, either fixes it, files an issue, or replies that the defect could not be proven. This stage no longer runs in CI: the human-paced surface is the `/process-comments` slash command (`.claude/commands/process-comments.md`), which addresses every unresolved comment on the PR in one run and adds the prior session's implementation plan as context; the unattended surface is Maestro's autonomous loop, which routes unresolved review threads of every severity (🐛 bug, 💡 suggestion, ✏️ nit), human inline threads, and overflow findings (all severities) into remediation tasks (`maestro/evolution_tend.py::tend_evolution_prs`).
 
 Every inline comment terminates in one of three outcomes: fixed, linked
 to an issue, or dismissed by mutual agreement between the reviewer and the
 remediation workflow.
 
-## Stage 1: AI Reviewer (`maestro-review`)
+## Stage 1: AI Reviewer (Answerable)
 
-### Flow
+The reviewer is [Answerable](https://github.com/thomas-sodon/answerable-ai-review),
+an external tool that replaced the in-tree `maestro_review` package. Its flow
+(diff fetch and truncation, the read-only Claude query, issue-tracked filtering,
+disputed-finding escalation, thread deduplication, posting), its exit codes, and
+its configuration are documented in that repository's `README.md` and
+`docs/REFERENCE.md`; they are not restated here. In outline: it posts one review
+of inline 🐛 bug / 💡 suggestion / ✏️ nit comments plus an *Additional findings*
+block for findings it cannot anchor to a diff line, and exits `1` whenever it
+posts something new (or reopens a resolved thread whose defect persists), so the
+`review` check goes red. Before posting, fresh read-only sessions verify each
+finding, drop ones that repeat feedback already on the PR, and check the
+reviewer's open threads against the current code: a thread whose defect is gone
+is resolved with a reply opening "Resolved automatically: this defect is no
+longer present", and a resolved thread whose defect persists gets a reply
+opening "This finding was previously resolved, but the defect persists" and is
+unresolved.
 
-1. Fetch the **full branch diff** and PR metadata
-2. Truncate diff to stay within token budget
-3. Query Claude with the diff and PR context
-4. Parse structured findings (file, line, severity, title, description, fix plan)
-5. **Filter**: Remove findings already tracked by open GitHub issues (any severity)
-6. **Escalate disagreements**: For each finding whose matching thread ends with
-   a `Could not prove this defect` reply (the remediation workflow's
-   disagreement marker, `maestro_review/markers.py`) and has no existing issue
-   link, file an `ai-review` issue with labels `["ai-review", "<severity>"]` and
-   reply `Tracked in #<n>` — the reviewer's second look confirms the disputed
-   defect. Disputed findings are removed from the in-flight list
-   so they are not re-posted as new comments.
-7. **Deduplicate**: Match remaining findings against existing PR review threads
-   - Unresolved thread exists → skip (don't re-post)
-   - Resolved thread with issue link → skip (already tracked)
-   - Resolved thread without issue link → reply noting defect persists (bugs only)
-   - Nits/suggestions in resolved threads → skip
-8. Post the review with inline comments for any remaining new findings
+### How Maestro runs it
 
-### Exit Code (CI Pass/Fail)
+Every review workflow installs the `answerable` CLI from a **full commit SHA**
+(`uv pip install "answerable @ git+https://github.com/thomas-sodon/answerable-ai-review@<sha>"`)
+after the shared `py-setup` composite, then run it directly. A SHA rather than a
+tag because the job hands it `CLAUDE_CODE_OAUTH_TOKEN`; the CLI rather than
+Answerable's composite action so the job keeps the repository's single
+`setup-python` pin and Node 24 action floor
+(`tests/test_workflow_action_runtime.py`). `pyproject.toml`'s `[dev]` extra pins
+the same SHA, and `tests/test_answerable_pin.py` fails if any copy differs —
+bump them together. Answerable's built-in defaults (diff and file caps, `gh`
+timeout) are the values Maestro used to set in `maestro.toml`'s retired
+`[review]` table, so no `answerable.toml` is needed.
 
-The review job **fails whenever the reviewer produces a comment**. Every finding
-describes an actual defect (the prompt forbids stylistic-only notes), so any
-comment — bug, suggestion, or nit — must be addressed before the PR proceeds:
+### The wire contract the loop depends on
 
-- **Exit 1** (job fails) — one or more findings of **any** severity (bug,
-  suggestion, or nit) were newly posted or reopened this run
-- **Exit 0** (job passes) — no comment was produced: the diff was clean, or
-  every finding was already tracked by an open issue, escalated to an issue, or
-  deduplicated against an existing review thread (so nothing fresh was posted)
-- **Exit 1** — infrastructure failures (API errors, SDK crashes) also fail the
-  job so a broken review run surfaces rather than silently passing
+Maestro never imports Answerable at runtime. The autonomous loop reads the
+reviewer's output through constants duplicated in `maestro/evolution_tend.py`:
+the comment icons and bold-title shape, the terminal reply markers, the
+`<!-- answerable:overflow -->` sentinel pair around the overflow block, the
+legacy `**Additional findings**` header, the `of-<hash>` fingerprint scheme and
+title stop-list, the `<!-- answerable:overflow-ack -->` acknowledgement
+sentinel, and the openings of the reviewer's own "defect persists" and
+"resolved automatically" replies. The loop counts a terminal verdict only when
+it comes after the reviewer's latest such reply
+(`maestro/evolution_tend.py::_replies_since_reopen`), so a thread the reviewer
+reopens is routed again, and it never resolves a thread someone unresolved after
+the reviewer resolved it as fixed. `tests/test_tend_bug_comments.py` imports the pinned `answerable` dev
+dependency and asserts each copy equals the producer's, so a reviewer bump that
+changes the contract fails the suite instead of silently blinding the loop. Because the
+suite depends on that package, `maestro/gate_environment.py`'s
+`_PINNED_DEV_DEPENDENCIES` and `deploy/runtime_contract.toml` both declare it: a
+container without it reads as `UNPROVISIONED` (repaired by the `[dev]` install)
+rather than as a red charged to the diff.
 
-Deduplication means a finding blocks the run that first posts it; a later re-run
-that matches the same still-open thread skips it and does not re-block. Fixing
-the code so the finding no longer reproduces — or resolving the thread — is what
-keeps subsequent runs green. Comments are addressed in Stage 2 (the local
-`/process-comments` command and the autonomous loop).
+PRs reviewed before the switch carry the retired reviewer's
+`<!-- maestro:overflow -->` blocks. Both sides read those through the legacy
+header fallback (that reviewer rendered the header ahead of its sentinel, with
+the `of-<hash>` handles embedded), so they yield the same fingerprints. A
+roll-up written under the retired `<!-- maestro:overflow-ack -->` sentinel is
+ignored by Answerable's audit, so the loop ignores it too and re-acknowledges
+those findings under the live sentinel.
 
 ### Reply-Coverage Gate (`--require-comment-replies`)
 
-This opt-in, default-off flag turns the reply discipline into a non-zero exit
-code. It is **check-only**: when set, the run skips the diff review and posting
-entirely and instead audits the PR's current comment state via
-`PRReviewer.find_unreplied_comments`. The audit makes **no Claude call and posts
-nothing** — it is deterministic and zero-SDK-cost.
+This flag turns the reply discipline into a non-zero exit code. It is
+**check-only**: the run skips the diff review and posting entirely and audits
+the PR's current comment state via Answerable's
+`PRReviewer.find_unreplied_comments`. The audit makes **no Claude call and
+posts nothing**.
 
 A finding is "answered" by kind:
 
-- **Inline** — an AI review thread is *unreplied* iff its root comment is an AI
-  finding (the reviewer's icon + bold title), the thread is neither resolved nor
-  outdated (both exempt, matching `/process-comments` eligibility), and it
-  carries no reply.
+- **Inline** — an open, non-outdated thread (both exempt, matching
+  `/process-comments` eligibility) is *unreplied* iff its root comment is an AI
+  finding (the reviewer's icon + bold title) and it carries no reply, or its
+  last reply is the reviewer's own "defect persists" or "resolved automatically"
+  reply — the reviewer's own reply never counts as the answer.
 - **Overflow** — a thread-less finding listed in the review body is *unreplied*
-  iff its `of-<hash>` fingerprint is absent from the `<!-- maestro:overflow-ack -->`
-  acknowledgement roll-up (parsed by `_parse_overflow_ack`).
+  iff its `of-<hash>` fingerprint is absent from the `<!-- answerable:overflow-ack -->`
+  acknowledgement roll-up on a line carrying a terminal verdict.
 
 The gate covers the **reviewer's own findings only** — human comments are out of
-scope. It exits `1` if any such finding is still unanswered, `0` otherwise. The
-audit **fails closed**: a `gh`/GraphQL outage exits `1` rather than being
-mistaken for "all comments replied" (connectivity is probed first). Because the
-flag is default-off, the existing diff-review CI job keeps its bug-only exit
-semantics (above) untouched.
+scope. It exits `1` if any such finding is still unanswered, `0` otherwise, and
+**fails closed**: a `gh`/GraphQL outage exits `1` rather than being mistaken for
+"all comments replied".
 
-In a review workflow the gate runs as an **advisory step** ahead of the diff
-review: `maestro-review --require-comment-replies` reads the comment state as of
-this push *before* the reviewer posts this push's findings, so it is typically
-red while the reviewer's prior-push findings sit unreplied (before the
-remediation surfaces, the autonomous loop and `/process-comments`, have replied)
-and green on a later push once those replies land. The audit makes no Claude
-call (see [docs/ci.md](ci.md)). This repository's own CI runs no review
-workflow.
-
-### Deduplication
-
-Findings are matched to existing review threads by comparing:
-- **File path** — must match exactly
-- **Title** — first an exact `**bold**`-block substring check on the thread's
-  root comment; if that misses, a normalized token-overlap fallback (overlap
-  coefficient ≥ 0.6 after dropping a small filler stop-list, with ≥ 2
-  significant tokens on each side) catches the same defect when Claude's
-  wording drifts across runs
-
-This prevents duplicate comments across re-runs.
+In CI the audit is the `replies` check of Answerable's two-part workflow: the
+`replies` job of `code-review.yml` runs after each push's review (so threads the
+review just resolved as fixed count as answered), and `code-review-replies.yml`
+re-runs it on every reply or review, so answering a finding turns the gate green
+without another push. It also survives as the `workflow_dispatch`-only
+`reply-coverage.yml` for ad-hoc audits of an arbitrary PR (see
+[docs/ci.md](ci.md)).
 
 ## Stage 2: Comment Remediation (`/process-comments` and the autonomous loop)
 
@@ -123,7 +128,9 @@ discipline (`maestro/agent.py::_format_bug_comments_problem`).
 4. Skip **terminally processed** findings (already received "Could not prove",
    "Fixed automatically", "Fixed locally", or "Tracked in #").
    The legacy phrase "Could not prove this bug" is still recognized so threads
-   closed under the old wording stay closed.
+   closed under the old wording stay closed. A verdict posted before the
+   reviewer's latest "defect persists" or "resolved automatically" reply no
+   longer counts: the reviewer reopened the thread, so it needs a new answer.
 5. **Validate**: Try to build a failing test that proves the defect exists.
    If a test cannot practically be written, fall back to static analysis.
    - If validation fails: reply `Could not prove this defect …`, leave the
@@ -134,7 +141,8 @@ discipline (`maestro/agent.py::_format_bug_comments_problem`).
    cannot land files a deduplicated tracking issue and replies `Tracked in #N`.
 7. **Ship and reply**: Merge upstream changes, push to the PR branch, and only
    then post the per-thread replies, using the canonical marker wording from
-   `maestro_review/markers.py`. In the autonomous path the remediation task
+   the reviewer's `answerable/markers.py` (duplicated in
+   `maestro/evolution_tend.py`). In the autonomous path the remediation task
    commits and run() pushes the PR branch directly; the tend phase is the
    fallback deliverer.
 
@@ -155,12 +163,24 @@ This applies uniformly across severities.
 
 ## CI Workflows
 
-No review workflow ships in this repository's CI; the reviewer needs a Claude
-credential as a repository secret. A workflow an operator adds should run one
-`review` job per pull request with `cancel-in-progress: true` (safe to cancel and
-re-run) and `issues: write` (to escalate disputed findings to GitHub issues),
-running the reply-coverage audit (`maestro-review --require-comment-replies`)
-*before* the diff review.
+### `code-review.yml` and `code-review-replies.yml`
+
+```
+pull_request           → [review job: AI diff review] → [replies job: reply-coverage gate]
+review / review comment → [replies job: reply-coverage gate]
+```
+
+- **review job**: `cancel-in-progress: true` — safe to cancel and re-run.
+  Requires `pull-requests: write` to post reviews and reopen or resolve threads,
+  and `issues: write` to escalate disputed findings to GitHub issues. Checks out
+  the PR head.
+- **replies job** (`code-review.yml`): `needs: review`, and runs unless the
+  review was cancelled; runs `answerable --require-comment-replies` under a
+  read-only token with no Claude credential.
+- **replies job** (`code-review-replies.yml`): the same gate on
+  `pull_request_review_comment` / `pull_request_review` events for
+  `main`-targeted PRs, under the same job name so it updates the same check;
+  per-event concurrency groups, never cancelled in progress.
 
 ### Comment processing is human-paced, not CI-triggered
 

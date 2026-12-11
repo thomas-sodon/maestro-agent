@@ -1,0 +1,1452 @@
+{
+ "plans": [
+  {
+   "plan_id": "plan00",
+   "title": "Plan 0",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "merged",
+   "created_at": "2026-08-16T00:00:00+00:00",
+   "reviewed_at": "2026-08-16T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan01",
+   "title": "Plan 1",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "approved",
+   "created_at": "2026-08-17T01:00:00+00:00",
+   "reviewed_at": "2026-08-17T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan02",
+   "title": "Plan 2",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "implemented",
+   "created_at": "2026-08-18T02:00:00+00:00",
+   "reviewed_at": "2026-08-18T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan03",
+   "title": "Plan 3",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "blocked",
+   "created_at": "2026-08-19T03:00:00+00:00",
+   "reviewed_at": "2026-08-19T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan04",
+   "title": "Plan 4",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "failed",
+   "created_at": "2026-08-20T04:00:00+00:00",
+   "reviewed_at": "2026-08-20T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan05",
+   "title": "Plan 5",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-21T05:00:00+00:00",
+   "rejection_reason": "PR closed without merging (#9)",
+   "reviewed_at": "2026-08-21T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan06",
+   "title": "Plan 6",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-22T06:00:00+00:00",
+   "rejection_reason": "already exists in tree",
+   "reviewed_at": "2026-08-22T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan07",
+   "title": "Plan 7",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-23T07:00:00+00:00",
+   "rejection_reason": "false premise about the gate",
+   "reviewed_at": "2026-08-23T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan08",
+   "title": "Plan 8",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-24T08:00:00+00:00",
+   "rejection_reason": "re-mint of a prior idea",
+   "reviewed_at": "2026-08-24T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan09",
+   "title": "Plan 9",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-25T09:00:00+00:00",
+   "rejection_reason": "cites an undefined symbol",
+   "reviewed_at": "2026-08-25T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan10",
+   "title": "Plan 10",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-26T10:00:00+00:00",
+   "rejection_reason": "duplicate of the in-flight PR",
+   "reviewed_at": "2026-08-26T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan11",
+   "title": "Plan 11",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-27T11:00:00+00:00",
+   "rejection_reason": "front-runs the cutover",
+   "reviewed_at": "2026-08-27T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan12",
+   "title": "Plan 12",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-28T12:00:00+00:00",
+   "rejection_reason": "unsafe change",
+   "reviewed_at": "2026-08-28T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan13",
+   "title": "Plan 13",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-08-29T13:00:00+00:00",
+   "rejection_reason": "I simply disagree",
+   "reviewed_at": "2026-08-29T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan14",
+   "title": "Plan 14",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-09-15T00:00:00+00:00",
+   "rejection_reason": "unsafe and already exists",
+   "reviewed_at": "2026-09-15T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan15",
+   "title": "Plan 15",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-09-16T00:00:00+00:00",
+   "obsolete_reason": "[ungrounded:duplicate] probe",
+   "reviewed_at": "2026-09-16T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan16",
+   "title": "Plan 16",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-09-17T00:00:00+00:00",
+   "obsolete_reason": "Near-duplicate of abc",
+   "reviewed_at": "2026-09-17T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan17",
+   "title": "Plan 17",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-09-18T00:00:00+00:00",
+   "obsolete_reason": "Admission gate refused net-new mint: full",
+   "reviewed_at": "2026-09-18T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan18",
+   "title": "Plan 18",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-09-19T00:00:00+00:00",
+   "obsolete_reason": "[value-refused:low]",
+   "reviewed_at": "2026-09-19T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan19",
+   "title": "Plan 19",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-09-20T00:00:00+00:00",
+   "obsolete_reason": "curator: stale",
+   "reviewed_at": "2026-09-20T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan20",
+   "title": "Plan 20",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "merged",
+   "created_at": "2026-10-01T20:00:00+00:00",
+   "reviewed_at": "2026-10-01T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan21",
+   "title": "Plan 21",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "approved",
+   "created_at": "2026-10-02T21:00:00+00:00",
+   "reviewed_at": "2026-10-02T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan22",
+   "title": "Plan 22",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "implemented",
+   "created_at": "2026-10-03T22:00:00+00:00",
+   "reviewed_at": "2026-10-03T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan23",
+   "title": "Plan 23",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "blocked",
+   "created_at": "2026-10-04T23:00:00+00:00",
+   "reviewed_at": "2026-10-04T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan24",
+   "title": "Plan 24",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "failed",
+   "created_at": "2026-10-05T00:00:00+00:00",
+   "reviewed_at": "2026-10-05T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan25",
+   "title": "Plan 25",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-06T01:00:00+00:00",
+   "rejection_reason": "PR closed without merging (#9)",
+   "reviewed_at": "2026-10-06T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan26",
+   "title": "Plan 26",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-07T02:00:00+00:00",
+   "rejection_reason": "already exists in tree",
+   "reviewed_at": "2026-10-07T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan27",
+   "title": "Plan 27",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-08T03:00:00+00:00",
+   "rejection_reason": "false premise about the gate",
+   "reviewed_at": "2026-10-08T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan28",
+   "title": "Plan 28",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-09T04:00:00+00:00",
+   "rejection_reason": "re-mint of a prior idea",
+   "reviewed_at": "2026-10-09T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan29",
+   "title": "Plan 29",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-10T05:00:00+00:00",
+   "rejection_reason": "cites an undefined symbol",
+   "reviewed_at": "2026-10-10T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan30",
+   "title": "Plan 30",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-01T06:00:00+00:00",
+   "rejection_reason": "duplicate of the in-flight PR",
+   "reviewed_at": "2026-10-01T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan31",
+   "title": "Plan 31",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-02T07:00:00+00:00",
+   "rejection_reason": "front-runs the cutover",
+   "reviewed_at": "2026-10-02T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan32",
+   "title": "Plan 32",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-03T08:00:00+00:00",
+   "rejection_reason": "unsafe change",
+   "reviewed_at": "2026-10-03T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan33",
+   "title": "Plan 33",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-04T09:00:00+00:00",
+   "rejection_reason": "I simply disagree",
+   "reviewed_at": "2026-10-04T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan34",
+   "title": "Plan 34",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "rejected",
+   "created_at": "2026-10-05T10:00:00+00:00",
+   "rejection_reason": "unsafe and already exists",
+   "reviewed_at": "2026-10-05T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan35",
+   "title": "Plan 35",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-10-06T11:00:00+00:00",
+   "obsolete_reason": "[ungrounded:duplicate] probe",
+   "reviewed_at": "2026-10-06T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan36",
+   "title": "Plan 36",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "pending_review",
+   "created_at": "2026-11-01T00:00:00+00:00"
+  },
+  {
+   "plan_id": "plan37",
+   "title": "Plan 37",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "sliced",
+   "created_at": "2026-09-10T00:00:00+00:00"
+  },
+  {
+   "plan_id": "plan38",
+   "title": "Plan 38",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "merged",
+   "created_at": "garbage",
+   "reviewed_at": null
+  },
+  {
+   "plan_id": "plan39",
+   "title": "Plan 39",
+   "category": "capability",
+   "rationale": "r",
+   "proposed_changes": [
+    "c"
+   ],
+   "files_affected": [
+    "maestro/x.py",
+    "missing/y.py"
+   ],
+   "expected_impact": "i",
+   "acceptance_criteria": [
+    "adds x"
+   ],
+   "status": "obsolete",
+   "created_at": "2026-08-10T00:00:00+00:00",
+   "obsolete_reason": "curator: stale",
+   "reviewed_at": "2026-08-10T23:00:00+00:00"
+  }
+ ],
+ "rejections": [
+  {
+   "plan_id": "plan05",
+   "title": "Plan 5",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "PR closed without merging (#9)",
+   "timestamp": "2026-08-21T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan06",
+   "title": "Plan 6",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "already exists in tree",
+   "timestamp": "2026-08-22T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan07",
+   "title": "Plan 7",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "false premise about the gate",
+   "timestamp": "2026-08-23T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan08",
+   "title": "Plan 8",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "re-mint of a prior idea",
+   "timestamp": "2026-08-24T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan09",
+   "title": "Plan 9",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "cites an undefined symbol",
+   "timestamp": "2026-08-25T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan10",
+   "title": "Plan 10",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "duplicate of the in-flight PR",
+   "timestamp": "2026-08-26T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan11",
+   "title": "Plan 11",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "front-runs the cutover",
+   "timestamp": "2026-08-27T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan12",
+   "title": "Plan 12",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "unsafe change",
+   "timestamp": "2026-08-28T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan13",
+   "title": "Plan 13",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "I simply disagree",
+   "timestamp": "2026-08-29T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan14",
+   "title": "Plan 14",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "unsafe and already exists",
+   "timestamp": "2026-09-15T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan25",
+   "title": "Plan 25",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "PR closed without merging (#9)",
+   "timestamp": "2026-10-06T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan26",
+   "title": "Plan 26",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "already exists in tree",
+   "timestamp": "2026-10-07T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan27",
+   "title": "Plan 27",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "false premise about the gate",
+   "timestamp": "2026-10-08T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan28",
+   "title": "Plan 28",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "re-mint of a prior idea",
+   "timestamp": "2026-10-09T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan29",
+   "title": "Plan 29",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "cites an undefined symbol",
+   "timestamp": "2026-10-10T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan30",
+   "title": "Plan 30",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "duplicate of the in-flight PR",
+   "timestamp": "2026-10-01T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan31",
+   "title": "Plan 31",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "front-runs the cutover",
+   "timestamp": "2026-10-02T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan32",
+   "title": "Plan 32",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "unsafe change",
+   "timestamp": "2026-10-03T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan33",
+   "title": "Plan 33",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "I simply disagree",
+   "timestamp": "2026-10-04T23:00:00+00:00"
+  },
+  {
+   "plan_id": "plan34",
+   "title": "Plan 34",
+   "category": "capability",
+   "priority": "capability",
+   "rejection_reason": "unsafe and already exists",
+   "timestamp": "2026-10-05T23:00:00+00:00"
+  }
+ ],
+ "messages": [
+  {
+   "message_id": "d1",
+   "timestamp": "2026-08-15T00:00:00+00:00",
+   "sender": "maestro",
+   "content": "Pre-deploy notice: deployment starting (ref=aaaaaaa, run=1). x",
+   "message_type": "status_update"
+  },
+  {
+   "message_id": "d2",
+   "timestamp": "2026-09-15T00:00:00+00:00",
+   "sender": "maestro",
+   "content": "Pre-deploy notice: deployment starting (ref=bbbbbbb, run=2). x",
+   "message_type": "status_update"
+  },
+  {
+   "message_id": "d3",
+   "timestamp": "2026-10-05T00:00:00+00:00",
+   "sender": "maestro",
+   "content": "Pre-deploy notice: deployment starting (ref=unknown, run=3). x",
+   "message_type": "status_update"
+  }
+ ],
+ "history": [
+  {
+   "timestamp": "2026-08-21T23:00:00+00:00",
+   "plan_id": "plan05",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "PR closed without merging (#9)",
+   "reviewed_at": "2026-08-21T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-22T23:00:00+00:00",
+   "plan_id": "plan06",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "already exists in tree",
+   "reviewed_at": "2026-08-22T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-23T23:00:00+00:00",
+   "plan_id": "plan07",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "false premise about the gate",
+   "reviewed_at": "2026-08-23T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-24T23:00:00+00:00",
+   "plan_id": "plan08",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "re-mint of a prior idea",
+   "reviewed_at": "2026-08-24T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-25T23:00:00+00:00",
+   "plan_id": "plan09",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "cites an undefined symbol",
+   "reviewed_at": "2026-08-25T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-26T23:00:00+00:00",
+   "plan_id": "plan10",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "duplicate of the in-flight PR",
+   "reviewed_at": "2026-08-26T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-27T23:00:00+00:00",
+   "plan_id": "plan11",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "front-runs the cutover",
+   "reviewed_at": "2026-08-27T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-28T23:00:00+00:00",
+   "plan_id": "plan12",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "unsafe change",
+   "reviewed_at": "2026-08-28T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-08-29T23:00:00+00:00",
+   "plan_id": "plan13",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "I simply disagree",
+   "reviewed_at": "2026-08-29T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-09-15T23:00:00+00:00",
+   "plan_id": "plan14",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "unsafe and already exists",
+   "reviewed_at": "2026-09-15T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-06T23:00:00+00:00",
+   "plan_id": "plan25",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "PR closed without merging (#9)",
+   "reviewed_at": "2026-10-06T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-07T23:00:00+00:00",
+   "plan_id": "plan26",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "already exists in tree",
+   "reviewed_at": "2026-10-07T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-08T23:00:00+00:00",
+   "plan_id": "plan27",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "false premise about the gate",
+   "reviewed_at": "2026-10-08T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-09T23:00:00+00:00",
+   "plan_id": "plan28",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "re-mint of a prior idea",
+   "reviewed_at": "2026-10-09T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-10T23:00:00+00:00",
+   "plan_id": "plan29",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "cites an undefined symbol",
+   "reviewed_at": "2026-10-10T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-01T23:00:00+00:00",
+   "plan_id": "plan30",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "duplicate of the in-flight PR",
+   "reviewed_at": "2026-10-01T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-02T23:00:00+00:00",
+   "plan_id": "plan31",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "front-runs the cutover",
+   "reviewed_at": "2026-10-02T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-03T23:00:00+00:00",
+   "plan_id": "plan32",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "unsafe change",
+   "reviewed_at": "2026-10-03T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-04T23:00:00+00:00",
+   "plan_id": "plan33",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "I simply disagree",
+   "reviewed_at": "2026-10-04T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  },
+  {
+   "timestamp": "2026-10-05T23:00:00+00:00",
+   "plan_id": "plan34",
+   "kind": "status",
+   "from_status": "pending_review",
+   "to_status": "rejected",
+   "reason": "unsafe and already exists",
+   "reviewed_at": "2026-10-05T23:00:00+00:00",
+   "content_hash": "",
+   "refused_at_submission": false
+  }
+ ],
+ "expected_plan_eval": {
+  "keep-all": [
+   {
+    "validator": "keep-all",
+    "split": "tune",
+    "cutoff_mode": "created_at",
+    "kept": {
+     "ACCEPT": 4,
+     "ACCEPT_IMPL_FAIL": 2,
+     "DOOR_REFUSED": 2,
+     "REJECT": 9
+    },
+    "refused": {},
+    "unpinned": 0,
+    "refined_after_cutoff": 0,
+    "catch_rate_by_tag": {
+     "A": {
+      "caught": 0,
+      "total": 2,
+      "rate": 0.0
+     },
+     "B": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "C": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "D": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "E": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "F": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "G": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     }
+    },
+    "false_refusal_rate": 0.0,
+    "accept_rate": 0.3076923076923077,
+    "accept_rate_interval": [
+     0.17319025116571424,
+     0.4853350768830808
+    ]
+   },
+   {
+    "validator": "keep-all",
+    "split": "heldout",
+    "cutoff_mode": "created_at",
+    "kept": {
+     "ACCEPT": 4,
+     "ACCEPT_IMPL_FAIL": 2,
+     "DOOR_REFUSED": 1,
+     "REJECT": 9
+    },
+    "refused": {},
+    "unpinned": 0,
+    "refined_after_cutoff": 0,
+    "catch_rate_by_tag": {
+     "A": {
+      "caught": 0,
+      "total": 2,
+      "rate": 0.0
+     },
+     "B": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "C": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "D": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "E": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "F": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "G": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     }
+    },
+    "false_refusal_rate": 0.0,
+    "accept_rate": 0.3076923076923077,
+    "accept_rate_interval": [
+     0.17319025116571424,
+     0.4853350768830808
+    ]
+   }
+  ],
+  "files-exist": [
+   {
+    "validator": "files-exist",
+    "split": "tune",
+    "cutoff_mode": "created_at",
+    "kept": {
+     "ACCEPT": 2,
+     "ACCEPT_IMPL_FAIL": 2,
+     "DOOR_REFUSED": 1,
+     "REJECT": 6
+    },
+    "refused": {
+     "ACCEPT": 2,
+     "DOOR_REFUSED": 1,
+     "REJECT": 3
+    },
+    "unpinned": 0,
+    "refined_after_cutoff": 0,
+    "catch_rate_by_tag": {
+     "A": {
+      "caught": 1,
+      "total": 2,
+      "rate": 0.5
+     },
+     "B": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "C": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "D": {
+      "caught": 1,
+      "total": 1,
+      "rate": 1.0
+     },
+     "E": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "F": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "G": {
+      "caught": 1,
+      "total": 1,
+      "rate": 1.0
+     }
+    },
+    "false_refusal_rate": 0.5,
+    "accept_rate": 0.25,
+    "accept_rate_interval": [
+     0.10887074683495992,
+     0.47629367141089063
+    ]
+   },
+   {
+    "validator": "files-exist",
+    "split": "heldout",
+    "cutoff_mode": "created_at",
+    "kept": {
+     "ACCEPT": 3,
+     "ACCEPT_IMPL_FAIL": 1,
+     "DOOR_REFUSED": 1,
+     "REJECT": 6
+    },
+    "refused": {
+     "ACCEPT": 1,
+     "ACCEPT_IMPL_FAIL": 1,
+     "REJECT": 3
+    },
+    "unpinned": 0,
+    "refined_after_cutoff": 0,
+    "catch_rate_by_tag": {
+     "A": {
+      "caught": 0,
+      "total": 2,
+      "rate": 0.0
+     },
+     "B": {
+      "caught": 1,
+      "total": 1,
+      "rate": 1.0
+     },
+     "C": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "D": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "E": {
+      "caught": 1,
+      "total": 1,
+      "rate": 1.0
+     },
+     "F": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     },
+     "G": {
+      "caught": 0,
+      "total": 1,
+      "rate": 0.0
+     }
+    },
+    "false_refusal_rate": 0.25,
+    "accept_rate": 0.3333333333333333,
+    "accept_rate_interval": [
+     0.17208933803305107,
+     0.5460186815711654
+    ]
+   }
+  ]
+ }
+}

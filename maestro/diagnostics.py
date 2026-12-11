@@ -1,4 +1,4 @@
-"""Operational diagnostics — aggregate log signals into a snapshot for contemplation."""
+"""Operational diagnostics — aggregate log signals into an operational snapshot."""
 
 from __future__ import annotations
 

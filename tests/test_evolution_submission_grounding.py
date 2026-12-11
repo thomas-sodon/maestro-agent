@@ -1,4 +1,4 @@
-"""Submission-door premise grounding, admission backstop and rejection cooldown
+"""Submission-door premise grounding, restatement guards and rejection cooldown
 (``maestro/evolution_submission.py``); split out of
 ``tests/test_evolution.py``.
 """
@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from maestro.config import Config
-from maestro.consciousness import Consciousness
 from maestro.evolution import (
     _GROUNDING_LOCATOR_MAX_CHARS,
     _LINT_PROBE_TIMEOUT_SECONDS,
@@ -30,14 +29,13 @@ from maestro.memory import (
 from maestro.plan_grounding import GroundingProbe
 from tests.conftest import MockQueryResult
 from tests.support.gap_fuel import GAP
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import (
     _SIMILAR_RATIONALE,
     _engine_with,
     _make,
     _make_engine,
     _RecordingGateBackend,
-    _themed_candidate,
-    _themed_obsolete,
 )
 
 
@@ -66,7 +64,7 @@ async def test_propose_plan_grounding_probe_is_flag_gated(
     # the returned plan carries no probe even though the reply included one.
     e_off, _m, _c, _j = _make(mem_fs)
     e_off._config = replace(e_off._config, plan_grounding_enabled=False)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_off:
+    with patch_evolution_calls() as mock_off:
         mock_off.return_value = MockQueryResult(response=plan_json)
         plan_off = await e_off.propose_plan(gap=GAP)
     prompt_off = str(mock_off.call_args.kwargs["prompt"])
@@ -79,7 +77,7 @@ async def test_propose_plan_grounding_probe_is_flag_gated(
     # defect-framed reply's probe is parsed onto the plan.
     e_on, _m2, _c2, _j2 = _make(mem_fs)
     e_on._config = replace(e_on._config, plan_grounding_enabled=True)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_on:
+    with patch_evolution_calls() as mock_on:
         mock_on.return_value = MockQueryResult(response=plan_json)
         plan_on = await e_on.propose_plan(gap=GAP)
     prompt_on = str(mock_on.call_args.kwargs["prompt"])
@@ -89,114 +87,6 @@ async def test_propose_plan_grounding_probe_is_flag_gated(
     assert plan_on.grounding is not None
     assert plan_on.grounding.kind == "SYMBOL_ABSENT"
     assert plan_on.grounding.locator == "brand_new_gate"
-
-
-@pytest.mark.asyncio
-async def test_propose_plan_workspace_citation_is_moment_gated(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 130: plan-proposal citation is gated on a broadcast moment.
-
-    No moment → the prompt carries no citation instruction, the schema has no
-    ``workspace_item_ids`` property, and the returned plan's citation fields are
-    ``None`` even if the reply declares ids. A moment present → the instruction
-    and property appear, the moment block is prepended, the moment id is stamped,
-    a declared *admitted* id lands on the plan, and a declared *non-admitted*
-    (hallucinated) id is dropped by the in-producer resolve filter. When a moment
-    is present but the reply declares no ids, ``workspace_item_ids`` is ``[]``
-    (saw the moment, cited nothing) — distinct from ``None``.
-    """
-    plan_json = json.dumps({
-        "title": "Cite it", "category": "capability", "priority": "capability",
-        "rationale": "test", "proposed_changes": ["change"],
-        "files_affected": [], "expected_impact": "",
-        "acceptance_criteria": ["x"],
-        "workspace_item_ids": ["wi-a", "wi-bogus"],
-    })
-
-    # No moment — byte-identical to today: no instruction, no schema property,
-    # citation fields None even though the reply declared ids.
-    e_off, _m, _c, _j = _make(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_off:
-        mock_off.return_value = MockQueryResult(response=plan_json)
-        plan_off = await e_off.propose_plan(gap=GAP)
-    prompt_off = str(mock_off.call_args.kwargs["prompt"])
-    schema_off = mock_off.call_args.kwargs["options"].output_format["schema"]
-    assert "CONSCIOUS-ACCESS CITATION" not in prompt_off
-    assert "workspace_item_ids" not in schema_off["properties"]
-    assert plan_off.workspace_moment_id is None
-    assert plan_off.workspace_item_ids is None
-
-    # Moment present — instruction + property appear, the block is prepended, the
-    # moment id is stamped, the admitted id survives, the hallucinated id is
-    # filtered out by the in-producer resolve.
-    e_on, _m2, _c2, _j2 = _make(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_on:
-        mock_on.return_value = MockQueryResult(response=plan_json)
-        plan_on = await e_on.propose_plan(
-            gap=GAP,
-            workspace_moment="## Conscious moment\n- wi-a [audit/x] a summary",
-            workspace_moment_id="cm-1",
-            admitted_item_ids=frozenset({"wi-a"}),
-        )
-    prompt_on = str(mock_on.call_args.kwargs["prompt"])
-    schema_on = mock_on.call_args.kwargs["options"].output_format["schema"]
-    assert "CONSCIOUS-ACCESS CITATION" in prompt_on
-    assert prompt_on.startswith("## Conscious moment")
-    assert "workspace_item_ids" in schema_on["properties"]
-    assert plan_on.workspace_moment_id == "cm-1"
-    assert plan_on.workspace_item_ids == ["wi-a"]
-
-    # Moment present but the reply declares no ids → [] (distinct from None).
-    plan_json_no_ids = json.dumps({
-        "title": "Cite nothing", "category": "capability",
-        "priority": "capability", "rationale": "test",
-        "proposed_changes": ["change"], "files_affected": [],
-        "expected_impact": "", "acceptance_criteria": ["x"],
-    })
-    e_none, _m3, _c3, _j3 = _make(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_none:
-        mock_none.return_value = MockQueryResult(response=plan_json_no_ids)
-        plan_none = await e_none.propose_plan(
-            gap=GAP,
-            workspace_moment="## Conscious moment\n- wi-a [audit/x] a summary",
-            workspace_moment_id="cm-2",
-            admitted_item_ids=frozenset({"wi-a"}),
-        )
-    assert plan_none.workspace_moment_id == "cm-2"
-    assert plan_none.workspace_item_ids == []
-
-
-@pytest.mark.asyncio
-async def test_propose_plan_workspace_citation_dedups_declared_ids(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 130: a reply repeating an admitted id persists exactly one copy.
-
-    The in-producer resolve filter is order-preserving *and* de-duplicating
-    (mirroring the finalized episode's ``cited_plan_ids``), so a model reply naming
-    ``wi-a`` three times and ``wi-b`` once lands ``["wi-a", "wi-b"]`` on the plan —
-    never the four-element list with duplicates the pre-de-dup filter would keep.
-    """
-    plan_json = json.dumps({
-        "title": "Cite it thrice", "category": "capability",
-        "priority": "capability", "rationale": "test",
-        "proposed_changes": ["change"], "files_affected": [],
-        "expected_impact": "", "acceptance_criteria": ["x"],
-        "workspace_item_ids": ["wi-a", "wi-a", "wi-b", "wi-a"],
-    })
-    e, _m, _c, _j = _make(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response=plan_json)
-        plan = await e.propose_plan(
-            gap=GAP,
-            workspace_moment=(
-                "## Conscious moment\n- wi-a [audit/x] a\n- wi-b [audit/x] b"
-            ),
-            workspace_moment_id="cm-dup",
-            admitted_item_ids=frozenset({"wi-a", "wi-b"}),
-        )
-    assert plan.workspace_item_ids == ["wi-a", "wi-b"]
 
 
 @pytest.mark.asyncio
@@ -1279,11 +1169,9 @@ async def test_submit_for_review_non_themed_plan_mints_despite_cluster(
 ) -> None:
     """A distinct plan still mints normally even amid a themed cluster."""
     e, m, _c, j = _make(mem_fs)
-    # Pin the saturation submit-block above the seeded backlog so this test
-    # isolates the theme-cluster guard: a distinct plan must still mint even
-    # when five themed plans already sit pending, independent of the committed
-    # production cap.
-    e._config = Config(loop_pending_plan_submit_block_threshold=20)
+    # A distinct plan must still mint even when five themed plans already sit
+    # pending: the theme-cluster guard refuses only a clustering candidate.
+    e._config = Config()
     _seed_themed_pending(m)
 
     distinct = EvolutionPlan(
@@ -1406,49 +1294,6 @@ async def test_submit_for_review_cluster_stop_disabled_when_max_non_positive(
     assert cand.status == "pending_review"
 
 
-def _distinct_pending(i: int) -> EvolutionPlan:
-    """A pending_review plan with vocabulary unique to ``i``.
-
-    Distinct title and content words per index so seeded plans never trip the
-    title-exact dedup, the duplicate-pending guard, or the theme-cluster stop —
-    isolating the backlog-saturation submit-block under test.
-    """
-    return EvolutionPlan(
-        plan_id=f"sat{i}", title=f"Saturation seed number {i}",
-        category="capability",
-        rationale=f"topic{i} subject{i} matter{i} area{i} field{i} scope{i}",
-        proposed_changes=["change"], files_affected=[], expected_impact="",
-        status="pending_review", created_at=f"2025-01-0{i}T00:00:00Z",
-    )
-
-
-def _saturation_candidate() -> EvolutionPlan:
-    """A wholly distinct candidate that only the total-count cap can block."""
-    return EvolutionPlan(
-        plan_id="newcand", title="Wholly novel forward proposal",
-        category="capability",
-        rationale="unique novel fresh original independent unrelated wording",
-        proposed_changes=["change"], files_affected=[], expected_impact="",
-        created_at="2025-02-01T00:00:00Z",
-    )
-
-
-def _implemented_open_pr_plan() -> EvolutionPlan:
-    """An implemented plan behind an open PR — live, but not pending_review.
-
-    Its vocabulary is distinct from every saturation seed and the candidate, so
-    it counts toward the *live* corpus without tripping any content guard.
-    """
-    return EvolutionPlan(
-        plan_id="impl-open", title="Implemented plan behind an open PR",
-        category="capability",
-        rationale="delta epsilon zeta eta theta iota kappa lambda",
-        proposed_changes=["change"], files_affected=[], expected_impact="",
-        status="implemented", created_at="2025-01-20T00:00:00Z",
-        pr_url="https://github.com/o/r/pull/321",
-    )
-
-
 def _approved_twin() -> EvolutionPlan:
     """An approved plan — live, but out of the pending_review corpus."""
     return EvolutionPlan(
@@ -1473,200 +1318,6 @@ def _restatement_candidate() -> EvolutionPlan:
         proposed_changes=["change"], files_affected=[], expected_impact="",
         created_at="2025-02-02T00:00:00Z",
     )
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_refuses_at_saturation_threshold(
-    mem_fs: dict[str, str],
-) -> None:
-    """At/above the submit-block threshold a distinct candidate lands obsolete.
-
-    Seeds three distinct pending plans, sets the cap to 3, then submits a
-    candidate that trips no content-based guard — only the total-count cap can
-    refuse it. The candidate is recorded ``obsolete`` (its existing non-accepting
-    return shape), the pending backlog is unchanged, and the refusal reason
-    names the saturation.
-    """
-    e, m, _c, j = _make(mem_fs)
-    e._config = Config(
-        loop_pending_plan_submit_block_threshold=3, generation_admission_enabled=False
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    # No fourth pending row: the three seeds stay pending, candidate obsolete.
-    pending_ids = sorted(p.plan_id for p in m.get_pending_plans())
-    assert pending_ids == ["sat1", "sat2", "sat3"]
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    # The refusal reason and journal note carry the saturation explanation.
-    assert "saturated" in (cand.obsolete_reason or "")
-    assert ">= 3 cap" in (cand.obsolete_reason or "")
-    notes = j.read_events_by_type("evolution_note")
-    refusals = [n for n in notes if "backlog is saturated at 3 plans" in n.content]
-    assert len(refusals) == 1
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_accepts_below_saturation_threshold(
-    mem_fs: dict[str, str],
-) -> None:
-    """Below the threshold an otherwise-valid candidate mints a pending row."""
-    e, m, _c, _j = _make(mem_fs)
-    e._config = Config(loop_pending_plan_submit_block_threshold=3)
-    for i in (1, 2):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    pending_ids = sorted(p.plan_id for p in m.get_pending_plans())
-    assert pending_ids == ["newcand", "sat1", "sat2"]
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_saturation_disabled_when_threshold_non_positive(
-    mem_fs: dict[str, str],
-) -> None:
-    """``pending_plan_submit_block_threshold <= 0`` disables the production cap."""
-    e, m, _c, _j = _make(mem_fs)
-    e._config = Config(loop_pending_plan_submit_block_threshold=0)
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    pending_ids = sorted(p.plan_id for p in m.get_pending_plans())
-    assert pending_ids == ["newcand", "sat1", "sat2", "sat3"]
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-
-
-def test_generation_admission_directive_relocated_byte_identical() -> None:
-    """120: the submission-door directive is now the single relocated constant in
-    ``generation_gate`` — byte-identical, so the door and the pre-mint gate draw
-    the same value from one owner."""
-    from maestro.evolution_submission import _GENERATION_ADMISSION_DIRECTIVE
-    from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
-
-    assert _GENERATION_ADMISSION_DIRECTIVE == GENERATION_STANDDOWN_DIRECTIVE
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_refuses_saturated_backlog_writes_directive(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on + saturated backlog: the candidate lands ``obsolete`` and a
-    prune/land directive is written into the empty ``next_task_directive`` slot.
-    """
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    assert "Admission gate" in (cand.obsolete_reason or "")
-    directive = c.load_self_model().next_task_directive or ""
-    assert "mark_plan_obsolete" in directive
-    assert len(directive) <= Consciousness.MAX_DIRECTIVE_CHARS
-    # The three seeds stay pending; no fourth pending row is minted.
-    pending_ids = sorted(p.plan_id for p in m.get_pending_plans())
-    assert pending_ids == ["sat1", "sat2", "sat3"]
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_preserves_prior_directive_first_writer_wins(
-    mem_fs: dict[str, str],
-) -> None:
-    """First-writer-wins negative branch: when a prior gate/bridge already owns
-    ``next_task_directive``, the admission gate still records the candidate
-    ``obsolete`` but leaves the existing directive untouched — it does *not*
-    overwrite it with ``_GENERATION_ADMISSION_DIRECTIVE``.
-
-    The other admission tests all start from an empty slot, so they line-cover the
-    write path but never assert the preservation branch. An inverted guard
-    (``if model.next_task_directive:`` overwriting an existing directive) would
-    pass line-based coverage undetected; this pins the guard.
-    """
-    from maestro.evolution_submission import _GENERATION_ADMISSION_DIRECTIVE
-
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    # A prior gate/bridge already seeded the slot with a distinct sentinel
-    # (short, so ``save_self_model``'s MAX_DIRECTIVE_CHARS truncation is a no-op).
-    prior = "Prior gate owns this: finish PR #123 before minting more."
-    model = c.load_self_model()
-    model.next_task_directive = prior
-    c.save_self_model(model)
-
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    # The refusal is unconditional: the candidate is still recorded obsolete...
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    assert "Admission gate" in (cand.obsolete_reason or "")
-    # ...but the pre-existing directive is preserved, not overwritten.
-    directive = c.load_self_model().next_task_directive
-    assert directive == prior
-    assert directive != _GENERATION_ADMISSION_DIRECTIVE
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_themed_graveyard_alone_no_longer_refuses(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on + a themed obsolete graveyard: with the theme arm retired
-    (proposal 155 Step 3) a themed candidate below the backlog cap is admitted."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=100,  # backlog not saturated
-        generation_admission_theme_fraction=0.75,
-        generation_admission_window=20,
-    )
-    for i in (1, 2, 3, 4, 5):
-        m.save_evolution_plan(_themed_obsolete(i))
-    await e.submit_for_review(_themed_candidate())
-
-    cand = m.get_plan("themedcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_admits_when_neither_condition_holds(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on but neither arm fires (non-themed candidate, unsaturated backlog):
-    a pending row is minted and no directive is written."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=100,
-    )
-    m.save_evolution_plan(_distinct_pending(1))
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-    assert c.load_self_model().next_task_directive is None
 
 
 def _future_experimental_flag() -> str:
@@ -1767,266 +1418,9 @@ async def test_submit_for_review_non_self_initiated_bypasses_flag_graduation(
     assert graduation_rows == []
 
 
-@pytest.mark.asyncio
-async def test_admission_gate_flag_off_saturation_uses_legacy_block_no_directive(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag off: a saturated backlog is refused by the pre-existing submit-block
-    (obsolete, wording unchanged) and no admission directive is written —
-    byte-identical to today."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=False,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    # The legacy submit-block wording, not the admission gate's.
-    assert "saturated" in (cand.obsolete_reason or "")
-    assert "Admission gate" not in (cand.obsolete_reason or "")
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_non_themed_candidate_admitted_over_themed_graveyard(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on + a theme-dominated obsolete graveyard and a non-themed
-    candidate: admitted (minted pending, no directive)."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=100,  # backlog not saturated
-        generation_admission_theme_fraction=0.75,
-        generation_admission_window=20,
-    )
-    for i in (1, 2, 3, 4, 5):
-        m.save_evolution_plan(_themed_obsolete(i))
-    await e.submit_for_review(_saturation_candidate())  # non-themed candidate
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_live_corpus_saturation_names_only_saturation(
-    mem_fs: dict[str, str],
-) -> None:
-    """Admission gate on the live-work corpus: a themed candidate over a
-    saturated live backlog and a theme-dominated graveyard is refused on
-    saturation alone — the theme arm is retired (proposal 155 Step 3), and the
-    saturation wording stays byte-identical.
-    """
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-        generation_admission_theme_fraction=0.75,
-        generation_admission_window=20,
-    )
-    # Three distinct (non-themed) live pending plans saturate the live backlog…
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    # …while the obsolete graveyard is wholly self-measurement-themed.
-    for i in (4, 5, 6):
-        m.save_evolution_plan(_themed_obsolete(i))
-    await e.submit_for_review(_themed_candidate())
-
-    cand = m.get_plan("themedcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    reason = cand.obsolete_reason or ""
-    assert reason == (
-        "Admission gate refused net-new mint: backlog saturated (3 >= 3) — "
-        "land or dispose an existing plan before proposing more"
-    )
-    directive = c.load_self_model().next_task_directive or ""
-    assert "mark_plan_obsolete" in directive
-    # The three live seeds stay pending; the candidate never reached the submit.
-    assert sorted(p.plan_id for p in m.get_pending_plans()) == [
-        "sat1", "sat2", "sat3",
-    ]
-
-
 # ---------------------------------------------------------------------------
-# Proposal 120, step 6 — demote the admission gate to a backstop for the
-# pre-gated self-initiated channels; the deeper content-blind submit-block and
-# the non-pre-gated (external) path keep the gate as a defense-in-depth backstop.
+# Proposal 100 — live-work corpus restatement guards
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_demoted_self_initiated_falls_to_submit_block(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on + a pre-gated ``self_initiated`` submission bypasses the admission
-    gate on a saturated backlog, but the deeper content-blind submit-block still
-    catches it: obsolete with the *legacy* saturation wording (not the admission
-    gate's), and no directive written.
-
-    Proves the admission gate specifically is bypassed for a pre-gated
-    self-initiated plan while the deepest backstop still holds. A saturated
-    backlog cannot yield ``pending_review`` here — the admission gate and the
-    submit-block read the same threshold and live-plan count, so bypassing the
-    admission gate hands the candidate to the still-active submit-block.
-    """
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        pre_mint_generation_gate_enabled=True,
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(
-        _saturation_candidate(), self_initiated=True,
-    )
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    # Refused by the legacy submit-block, not the demoted admission gate.
-    assert "saturated" in (cand.obsolete_reason or "")
-    assert "Admission gate" not in (cand.obsolete_reason or "")
-    # The submit-block writes no directive.
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_self_initiated_themed_candidate_with_claim_admitted(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 155 Step 3: a pre-gated ``self_initiated`` themed candidate with
-    an admitted value claim over a theme-dominated graveyard is admitted — the
-    value door, not the retired theme arm, judges the candidate."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        pre_mint_generation_gate_enabled=True,
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=100,
-        generation_admission_theme_fraction=0.75,
-        generation_admission_window=20,
-    )
-    for i in (1, 2, 3, 4, 5):
-        m.save_evolution_plan(_themed_obsolete(i))
-    await e.submit_for_review(_themed_candidate(), self_initiated=True)
-
-    cand = m.get_plan("themedcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_self_initiated_theme_arm_admits_non_themed_candidate(
-    mem_fs: dict[str, str],
-) -> None:
-    """The same theme-dominated graveyard admits a non-themed self-initiated
-    candidate carrying an admitted claim."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        pre_mint_generation_gate_enabled=True,
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=100,
-        generation_admission_theme_fraction=0.75,
-        generation_admission_window=20,
-    )
-    for i in (1, 2, 3, 4, 5):
-        m.save_evolution_plan(_themed_obsolete(i))
-    await e.submit_for_review(
-        _saturation_candidate(), self_initiated=True,
-    )
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
-    assert c.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_backstop_survives_external_path(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag on but ``self_initiated=False`` (the default / external path): the
-    admission gate still fires as the retained backstop for a non-pre-gated
-    submission — obsolete with the admission wording and the prune/land directive
-    written."""
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        pre_mint_generation_gate_enabled=True,
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    assert "Admission gate" in (cand.obsolete_reason or "")
-    directive = c.load_self_model().next_task_directive or ""
-    assert "mark_plan_obsolete" in directive
-
-
-@pytest.mark.asyncio
-async def test_admission_gate_demotion_inert_without_pre_mint_flag(
-    mem_fs: dict[str, str],
-) -> None:
-    """Flag *off*: with ``pre_mint_generation_gate_enabled=False`` the added
-    conjunct is inert, so even a ``self_initiated=True`` submission still hits the
-    admission gate — proving the demotion is a no-op without the pre-mint flag.
-    """
-    e, m, c, _j = _make(mem_fs)
-    e._config = Config(
-        pre_mint_generation_gate_enabled=False,
-        generation_admission_enabled=True,
-        loop_pending_plan_submit_block_threshold=3,
-    )
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-    await e.submit_for_review(
-        _saturation_candidate(), self_initiated=True,
-    )
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    assert "Admission gate" in (cand.obsolete_reason or "")
-    directive = c.load_self_model().next_task_directive or ""
-    assert "mark_plan_obsolete" in directive
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_live_corpus_counts_implemented_at_saturation(
-    mem_fs: dict[str, str],
-) -> None:
-    """Proposal 100 regression anchor: an implemented open-PR plan counts as live.
-
-    Nineteen pending plans plus one implemented open-PR plan at a submit-block
-    threshold of 20: the pending-review rows (19) alone are below the cap, but the
-    live-work count (20) is at it, so the candidate is refused (recorded
-    ``obsolete``) — the implemented plan tips the count to the cap.
-    """
-    e, m, _c, _j = _make(mem_fs)
-    e._config = Config(loop_pending_plan_submit_block_threshold=20)
-    for i in range(1, 20):
-        m.save_evolution_plan(_distinct_pending(i))
-    m.save_evolution_plan(_implemented_open_pr_plan())
-
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    assert "saturated" in (cand.obsolete_reason or "")
 
 
 @pytest.mark.asyncio
@@ -2045,43 +1439,6 @@ async def test_submit_for_review_live_corpus_catches_approved_restatement(
     assert cand.status == "obsolete"
     # No fresh pending row: the approved twin blocked it via the live corpus.
     assert [p.plan_id for p in m.get_pending_plans()] == []
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_live_corpus_saturation_wording_is_honest(
-    mem_fs: dict[str, str],
-) -> None:
-    """The saturation record names the live-work corpus, not pending.
-
-    Proposal 100 (overflow nit of-f9ac893b): ``pending_count`` tallies
-    approved/implemented plans too, so the recorded obsolete-reason and journal
-    note must describe the live-work backlog rather than falsely asserting a pure
-    ``pending_review`` backlog — the "Journal over logs — keep the journal honest"
-    invariant.
-    """
-    e, m, _c, j = _make(mem_fs)
-    e._config = Config(
-        loop_pending_plan_submit_block_threshold=20, generation_admission_enabled=False
-    )
-    for i in range(1, 20):
-        m.save_evolution_plan(_distinct_pending(i))
-    m.save_evolution_plan(_implemented_open_pr_plan())
-
-    await e.submit_for_review(_saturation_candidate())
-
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "obsolete"
-    reason = cand.obsolete_reason or ""
-    assert "Live-work backlog saturated" in reason
-    assert "Pending-review" not in reason
-    notes = j.read_events_by_type("evolution_note")
-    honest = [n for n in notes if "live-work backlog is saturated" in n.content]
-    assert len(honest) == 1
-    false_notes = [
-        n for n in notes if "pending_review backlog is saturated" in n.content
-    ]
-    assert false_notes == []
 
 
 @pytest.mark.asyncio
@@ -2282,33 +1639,6 @@ async def test_submit_for_review_live_corpus_pending_cluster_catches_live(
     notes = j.read_events_by_type("evolution_note")
     refusals = [n for n in notes if "theme-clusters with 2 live plans" in n.content]
     assert len(refusals) == 1
-
-
-@pytest.mark.asyncio
-async def test_submit_for_review_saturation_leaves_disposal_lever_open(
-    mem_fs: dict[str, str],
-) -> None:
-    """mark_plan_obsolete still disposes plans while the backlog is saturated.
-
-    The production cap binds ``submit_for_review`` only; the owned disposal
-    lever is never blocked, so landing/disposing an existing plan is the
-    forward path the cap intends.
-    """
-    e, m, _c, _j = _make(mem_fs)
-    e._config = Config(loop_pending_plan_submit_block_threshold=3)
-    for i in (1, 2, 3):
-        m.save_evolution_plan(_distinct_pending(i))
-
-    # Disposal works under saturation, dropping the backlog below the cap...
-    m.mark_plan_obsolete("sat1", "disposed by owner while saturated")
-    assert m.get_plan("sat1").status == "obsolete"
-    assert sorted(p.plan_id for p in m.get_pending_plans()) == ["sat2", "sat3"]
-
-    # ...which reopens the forward path: a new plan now mints.
-    await e.submit_for_review(_saturation_candidate())
-    cand = m.get_plan("newcand")
-    assert cand is not None
-    assert cand.status == "pending_review"
 
 
 @pytest.mark.asyncio

@@ -58,9 +58,6 @@ def _kwargs(steps: list[PlanStep], **overrides: object) -> dict[str, object]:
         task_id="tid",
         source="self_directed",
         linked_question=None,
-        acceptance_criteria=None,
-        workspace_moment_id=None,
-        workspace_item_ids=None,
     )
     base.update(overrides)
     return base
@@ -403,33 +400,6 @@ async def test_checkpoint_written_once_per_group_for_owned_branch(
     data = json.loads(raw)
     statuses = {s["step_id"]: s["status"] for s in data["steps"]}
     assert statuses == {"s1": "done", "s2": "done"}
-
-
-@pytest.mark.asyncio
-async def test_checkpoint_persists_workspace_citation(
-    make_agent,  # type: ignore[no-untyped-def]
-    mem_fs: dict[str, str],
-) -> None:
-    """The conscious-access citation (proposal 130) is written into the
-    checkpoint so a crash-resume keeps the moment provenance the queued task
-    carried."""
-    agent = make_agent()
-    _stub_executor(
-        agent, AsyncMock(return_value=StepResult(success=True, output="ok")),
-    )
-
-    await execute_step_groups(
-        agent,
-        **_kwargs(
-            [PlanStep("s1", "first")],
-            workspace_moment_id="cm-7",
-            workspace_item_ids=["wi-1", "wi-2"],
-        )
-    )
-
-    data = json.loads(mem_fs["/fake/agent/checkpoints/tid.json"])
-    assert data["workspace_moment_id"] == "cm-7"
-    assert data["workspace_item_ids"] == ["wi-1", "wi-2"]
 
 
 @pytest.mark.asyncio

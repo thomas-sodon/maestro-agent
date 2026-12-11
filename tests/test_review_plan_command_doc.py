@@ -1,42 +1,38 @@
-"""Regression: review-plan.md ships robust curl snippets and single-oldest scope.
+"""Regression: review-plan.md ships robust curl snippets and a documented scope.
 
-`.claude/commands/review-plan.md` is the singular sibling of
-`.claude/commands/review-plans.md`: it reviews the one *oldest* pending
-`EvolutionPlan` rather than sweeping the whole queue. It embeds the same two
-executable curl snippets an LLM runs verbatim, so it inherits the two
-correctness properties `tests/test_review_plans_command_doc.py` pins:
+`.claude/commands/review-plan.md` is the one plan-review command: by default it
+reviews the single *oldest* pending `EvolutionPlan`, with ``--all`` every one,
+or the ids named. It embeds executable snippets an LLM runs verbatim, so these
+tests pin their correctness properties:
 
 1. **Reject payload quoting.** The reject body must be built with a real JSON
    encoder (``json.dumps``) and streamed via ``--data @…`` — never interpolated
    into a single-quoted ``-d '{"content_hash":…}'`` literal, since a rejection
-   reason is prose that almost always contains an apostrophe or double quote
-   (which would break the shell string / emit invalid JSON, and — because the
-   reason feeds ``learn_from_rejection()`` — corrupt rejection learning).
+   reason is prose that almost always contains an apostrophe or double quote.
 
 2. **Status capture.** The bootstrap pending-queue fetch must capture
    ``%{http_code}`` so the documented 401/403-vs-unreachable branching can key
    on it — ``curl`` (no ``-f``) exits 0 on HTTP errors without it.
 
-3. **Change-request verdict.** A plan that is sound but carries a fixable
-   body defect gets a ``REQUEST_CHANGES`` verdict POSTed to the proposal-145
-   feedback endpoint; that payload obeys the same encoder-safe rule as the
-   reject payload, and the endpoint path must match the route the dashboard
-   actually registers.
+3. **Change-request verdict.** A sound plan with a fixable body defect gets a
+   ``REQUEST_CHANGES`` verdict POSTed to the feedback endpoint, encoder-safe,
+   at the route the dashboard actually registers.
 
-Plus the property that distinguishes this doc from its plural sibling: it must
-review exactly the single oldest plan (naming selection by the minimum
-``created_at``) and must **not** carry the plural command's multi-plan
-``[<plan_id> …]`` positional selector.
+4. **Scope.** The default scope is the single oldest plan (minimum
+   ``created_at``); ``--all`` and explicit ids are documented.
 
-These tests pin all four so the command doc cannot drift back to a fragile
-single-quoted literal, a status-blind fetch, a two-verdict rubric, or a
-whole-queue scope.
+5. **Schema-proof fallback.** The offline JSONL fallback serialises
+   ``asdict(p)`` and reads no hard-coded plan attribute that
+   ``EvolutionPlan`` lacks.
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import fields
 from pathlib import Path
 
+from maestro.memory import EvolutionPlan
 from tests.support.command_docs import line_containing
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -98,29 +94,30 @@ def test_pending_fetch_captures_http_status() -> None:
     )
 
 
-def test_reviews_single_oldest_plan_only() -> None:
-    """The doc must scope to the one oldest plan, not the whole queue.
-
-    The plural sibling reviews every pending plan and offers a
-    ``<plan_id> [<plan_id> …]`` positional selector; this singular command
-    fixes its scope to the plan with the minimum ``created_at`` and must not
-    carry that multi-plan selector.
-    """
+def test_default_scope_is_single_oldest_plan() -> None:
     doc = _REVIEW_PLAN_DOC.read_text(encoding="utf-8")
 
-    assert "minimum `created_at`" in doc, (
-        "The doc must name single-oldest selection by the minimum `created_at`, "
-        "the property that distinguishes it from the whole-queue sibling."
-    )
-    assert "single oldest" in doc, (
-        "The doc must state its scope is the single oldest pending plan, not the "
-        "whole queue."
-    )
-    assert "[<plan_id>" not in doc, (
-        "The singular command must not carry the plural sibling's multi-plan "
-        "`[<plan_id> …]` positional selector — its scope is fixed to the oldest "
-        "plan."
-    )
+    assert "minimum `created_at`" in doc
+    assert "single oldest" in doc
+
+
+def test_all_and_explicit_ids_documented() -> None:
+    doc = _REVIEW_PLAN_DOC.read_text(encoding="utf-8")
+
+    assert "`--all`" in doc
+    assert "`<plan_id> …`" in doc
+    assert "error=invalid_argument" in doc
+
+
+def test_fallback_reads_no_hard_coded_plan_fields() -> None:
+    doc = _REVIEW_PLAN_DOC.read_text(encoding="utf-8")
+    start = doc.index("for p in mem.get_pending_plans():")
+    snippet = doc[start : doc.index("PY", start)]
+
+    assert "asdict(p)" in snippet
+    known = {field.name for field in fields(EvolutionPlan)}
+    unknown = sorted(set(re.findall(r"\bp\.(\w+)", snippet)) - known)
+    assert unknown == []
 
 
 def test_feedback_payload_uses_safe_json_encoder() -> None:

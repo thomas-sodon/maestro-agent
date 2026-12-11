@@ -12,7 +12,7 @@ services:
     env_file: .env
     environment:
       - MAESTRO_WORKSPACE=/workspace
-      - MAESTRO_ENV=${MAESTRO_ENV:-production}
+      - MAESTRO_ENV=${MAESTRO_ENV:-docker}
     volumes:
       - .:/workspace
       - /dev/null:/workspace/.env:ro    # hide secrets file from container
@@ -40,7 +40,7 @@ services:
         hard: 65536
     deploy:
       resources:
-        # Sized for the production host: at 2.0/2G the loop peaked at
+        # Sized for the 6 vCPU / 11.4 GiB host: at 2.0/2G the loop peaked at
         # 1.67 GiB with CPU pinned at quota, flooring the in-loop gate lease to
         # one pytest worker. Mirrored in deploy/placement.toml.
         limits:
@@ -63,7 +63,7 @@ services:
     env_file: .env
     environment:
       - MAESTRO_WORKSPACE=/workspace
-      - MAESTRO_ENV=${MAESTRO_ENV:-production}
+      - MAESTRO_ENV=${MAESTRO_ENV:-docker}
     volumes:
       - .:/workspace:ro                # dashboard only reads code
       - ./data:/workspace/data         # writable bolt-on so dashboard can persist plan status/messages

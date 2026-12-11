@@ -52,7 +52,7 @@ CLAUDE.md states many concrete caps (e.g., "Identity lists capped at 10 × 200 c
 
 ### 5. `links` — broken cross-doc references
 
-- Scope: `CLAUDE.md`, `README.md`, every file under `docs/`, every file under `docs/proposals/`, and `maestro_review/CLAUDE.md`.
+- Scope: `CLAUDE.md`, `README.md`, every file under `docs/`, and every file under `docs/proposals/`.
 - For every Markdown link `[text](path)` and every inline `path:line` style reference (e.g., `maestro/agent.py:2540`):
   - Resolve the path relative to the containing file. If the target does not exist, this is drift.
   - For `path:line` references where the file exists, do not validate the line number — that is too noisy and changes constantly.

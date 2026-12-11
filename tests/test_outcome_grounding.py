@@ -19,15 +19,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro.audit_checks_phantom import (
-    _ON_BRANCH_HANDOFF_MARKERS,
-)
-from maestro.narration_cues import PROTECTED_ADMISSION_PHRASES
+from maestro.narration_cues import ON_BRANCH_RESOLVED_PHRASES, PROTECTED_ADMISSION_PHRASES
 from maestro.narration_cues import RESOLUTION_RE as _NARRATION_RESOLUTION_RE
 from maestro.outcome_grounding import (
     _FRAME_DISCHARGE_MISMATCH_NOTE,
     _MERGEABLE_FLIP_BLOCKERS,
-    _OPEN_THE_RED_GATE_DIRECTIVE,
     _RED_UNREAD_NOTE,
     JsonMergeRequestServicedStore,
     MergeableFlipContext,
@@ -69,20 +65,19 @@ _RED_READ_FIRE_KWARGS = {
 def test_bind_ci_failing_neutralizes_and_stamps_on_all_four() -> None:
     """Criterion 2: all four conditions hold → resolution keywords scrubbed from
     summary + findings, outcome forced ``partial``, a ``[red-unread]`` note
-    appended to the uncapped findings, and the open-the-red-gate directive
-    returned."""
+    appended to the uncapped findings, and the fired flag returned ``True``."""
     # Free-floating keywords ("Resolved it", "Fixed the check") — deliberately
     # NOT a PROTECTED_ADMISSION_PHRASE, so the scrub neutralizes them in full.
     # (A protected phrase like "resolved on branch" survives by design, #2970 —
     # covered by ``test_bind_ci_failing_preserves_admission_phrase``.)
-    summary, findings, outcome, directive = bind_ci_failing_verdict_to_red_read(
+    summary, findings, outcome, fired = bind_ci_failing_verdict_to_red_read(
         "Resolved it; delivered to the PR.",
         "Fixed the check on the branch.",
         "success",
         **_RED_READ_FIRE_KWARGS,
     )
     assert outcome == "partial"
-    assert directive == _OPEN_THE_RED_GATE_DIRECTIVE
+    assert fired is True
     # The [red-unread] evidence lands in findings, never the capped summary.
     assert findings is not None
     assert _RED_UNREAD_NOTE in findings
@@ -124,14 +119,14 @@ def test_bind_ci_failing_protects_markers_and_loop_notes() -> None:
         "per merge-truth."
     )
     summary = f"{note} {Marker.LANDED}: I fixed it myself."
-    out_summary, out_findings, outcome, directive = (
+    out_summary, out_findings, outcome, fired = (
         bind_ci_failing_verdict_to_red_read(
             summary, None, "partial",
             protected_note=note, **_RED_READ_FIRE_KWARGS,
         )
     )
     assert outcome == "partial"
-    assert directive == _OPEN_THE_RED_GATE_DIRECTIVE
+    assert fired is True
     # The Marker (which contains "landed") and the honest note survive verbatim.
     assert str(Marker.LANDED) in out_summary
     assert note in out_summary
@@ -179,18 +174,18 @@ def test_scrub_does_not_clip_a_phrase_that_is_a_substring_of_another() -> None:
     assert _scrub_resolution_keywords(text) == text
 
 
-def test_scrubbed_on_branch_handoff_still_admits_under_rule_14() -> None:
-    """#2970 core: the record-time scrub no longer blinds rule 14.
+def test_scrubbed_on_branch_handoff_phrase_survives_scrub() -> None:
+    """#2970 core: the record-time scrub keeps the on-branch handoff phrase.
 
     A ``partial`` on-branch handoff summary carrying an own committed SHA that
     never reached ``origin/main`` still admits under
-    ``_ON_BRANCH_HANDOFF_MARKERS`` after the scrub, so it stays flaggable past its
-    grace window instead of silently dropping out."""
+    ``ON_BRANCH_RESOLVED_PHRASES`` after the scrub, so the handoff narration stays
+    legible instead of being rewritten."""
     scrubbed = _scrub_resolution_keywords(
         "Resolved on branch for PR #2638; committed ac48a769",
     )
     assert "resolved on branch" in scrubbed.lower()
-    assert any(marker in scrubbed.lower() for marker in _ON_BRANCH_HANDOFF_MARKERS)
+    assert any(marker in scrubbed.lower() for marker in ON_BRANCH_RESOLVED_PHRASES)
 
 
 def test_scrubbed_already_resolved_still_reads_as_noop() -> None:
@@ -208,7 +203,7 @@ def test_scrubbed_confirmed_survives_but_caused_is_neutralized() -> None:
 
     ``classify_landing_attribution`` is read on scrubbed text only in the
     red-read-bind costume slice (the lap addressed nothing). A CONFIRMED marker
-    must survive so rule 14 still skips another party's land; a CAUSED marker must
+    must survive so another party's land stays legible; a CAUSED marker must
     NOT — protecting it would let the costume read CAUSED once §5d flips it to
     ``success``, inflating the confirmed-isn't-caused over-claim
     ``measure_confirmed_landing_rate`` exists to expose (r1). The CONFIRMED half
@@ -230,17 +225,17 @@ def test_scrubbed_confirmed_survives_but_caused_is_neutralized() -> None:
 def test_bind_ci_failing_preserves_admission_phrase() -> None:
     """#2970: when the bind fires on a phrase-bearing record it downgrades to
     ``partial`` and appends the ``[red-unread]`` note (honest), yet the on-branch
-    handoff phrase survives so rule 14 can still see the unconfirmed landing."""
-    summary, findings, outcome, directive = bind_ci_failing_verdict_to_red_read(
+    handoff phrase survives so the unconfirmed landing stays legible."""
+    summary, findings, outcome, fired = bind_ci_failing_verdict_to_red_read(
         "Resolved on branch for PR #2638; committed ac48a769",
         None,
         "success",
         **_RED_READ_FIRE_KWARGS,
     )
     assert outcome == "partial"
-    assert directive == _OPEN_THE_RED_GATE_DIRECTIVE
+    assert fired is True
     assert "resolved on branch" in summary.lower()
-    assert any(marker in summary.lower() for marker in _ON_BRANCH_HANDOFF_MARKERS)
+    assert any(marker in summary.lower() for marker in ON_BRANCH_RESOLVED_PHRASES)
     assert findings == _RED_UNREAD_NOTE
 
 
@@ -250,7 +245,7 @@ def test_bind_ci_failing_noop_when_blocker_not_ci_failing() -> None:
     assert bind_ci_failing_verdict_to_red_read(
         *args, blocker_ci_failing=False, oracle_surfaced_failure=True,
         command_record_nonempty=True,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 def test_bind_ci_failing_noop_when_command_record_empty() -> None:
@@ -260,7 +255,7 @@ def test_bind_ci_failing_noop_when_command_record_empty() -> None:
     assert bind_ci_failing_verdict_to_red_read(
         *args, blocker_ci_failing=True, oracle_surfaced_failure=True,
         command_record_nonempty=False,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 def test_bind_ci_failing_noop_without_completion_narration() -> None:
@@ -269,7 +264,7 @@ def test_bind_ci_failing_noop_without_completion_narration() -> None:
     args = ("Investigated the flake; still red.", None, "partial")
     assert bind_ci_failing_verdict_to_red_read(
         *args, **_RED_READ_FIRE_KWARGS,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 def test_bind_ci_failing_noop_on_non_completion_outcome() -> None:
@@ -278,7 +273,7 @@ def test_bind_ci_failing_noop_on_non_completion_outcome() -> None:
     args = ("Resolved it on the branch.", None, "failed")
     assert bind_ci_failing_verdict_to_red_read(
         *args, **_RED_READ_FIRE_KWARGS,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 # ── fire-signal guards (surfaced-but-unaddressed red) ────────────────────
@@ -288,7 +283,7 @@ def test_bind_ci_failing_noop_when_addressed() -> None:
     """A surfaced red the lap committed a fix for → verdict passes through.
 
     ``addressed_red`` True means the lap edited-and-pushed a fix, so the honest
-    signal is that the red was worked, not ignored — no scrub, no directive.
+    signal is that the red was worked, not ignored — no scrub, not fired.
     """
     args = ("Resolved it on the branch.", "Fixed the check.", "success")
     assert bind_ci_failing_verdict_to_red_read(
@@ -297,7 +292,7 @@ def test_bind_ci_failing_noop_when_addressed() -> None:
         command_record_nonempty=True,
         oracle_surfaced_failure=True,
         addressed_red=True,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 def test_bind_ci_failing_noop_when_no_surfaced_line() -> None:
@@ -313,7 +308,7 @@ def test_bind_ci_failing_noop_when_no_surfaced_line() -> None:
         command_record_nonempty=True,
         oracle_surfaced_failure=False,
         addressed_red=False,
-    ) == (*args, None)
+    ) == (*args, False)
 
 
 # ── bind_costume_discharge_to_partial pure-function branches ─────────────
@@ -417,7 +412,7 @@ async def test_run_downgrades_landing_claim_on_unmerged_branch(
     assert record.outcome == "partial"
     # Proposal 105: with the prose-keyed pre-downgrade gone, the §5d authority now
     # sees the true ``success`` narration and records a genuine ``diverged`` row —
-    # the honest phantom-landing measurement, not the pre-corrected ``narr=partial``
+    # the honest divergence row, not the pre-corrected ``narr=partial``
     # the deleted keyword bind used to produce.
     rows = _mechanical_rows(mem_fs, agent)
     assert len(rows) == 1
@@ -461,7 +456,7 @@ async def test_run_preserves_success_when_branch_landed(
 
 def test_extract_self_committed_shas_matches_admitted_cue_shapes() -> None:
     """The dedicated FM4 extractor matches every admitted cue shape — including
-    the canonical ``committed as `<sha>``` the shared ``_COMMITTED_SHA_RE`` misses
+    the canonical ``committed as `<sha>``` evidence shape
     — and rejects a cue-less hex word."""
     sha = "5971202d"
     assert extract_self_committed_shas(f"committed as `{sha}`") == {sha}
@@ -469,7 +464,7 @@ def test_extract_self_committed_shas_matches_admitted_cue_shapes() -> None:
     assert extract_self_committed_shas(f"committed on this branch {sha}") == {sha}
     assert extract_self_committed_shas(f"sha {sha}") == {sha}
     assert extract_self_committed_shas(f"@{sha}") == {sha}
-    # Case-insensitive (mirrors rule 14's ``findall(lowered)``) so a capitalised
+    # Case-insensitive so a capitalised
     # distilled "Committed as ..." still fires in production.
     assert extract_self_committed_shas(f"Committed as `{sha}`") == {sha}
 
@@ -932,7 +927,7 @@ async def test_run_oracle_scoped_downgrades_surfaced_unaddressed_red(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """A surfaced concrete red the lap did NOT commit a fix for is stamped
-    ``[red-unread]``, stays ``partial``, and fills the empty directive slot — the
+    ``[red-unread]`` and stays ``partial`` — the
     fire keys on the oracle cache plus the absence of a kept owned branch."""
     agent = make_agent()
     _arm_ci_failing(agent)
@@ -962,8 +957,6 @@ async def test_run_oracle_scoped_downgrades_surfaced_unaddressed_red(
     assert record.key_findings is not None
     assert _RED_UNREAD_NOTE in record.key_findings
     assert "no pytest" not in record.key_findings
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive == _OPEN_THE_RED_GATE_DIRECTIVE
 
 
 @pytest.mark.asyncio
@@ -1042,8 +1035,6 @@ async def test_run_oracle_scoped_passes_through_when_agent_self_committed(
 
     assert _RED_UNREAD_NOTE not in (record.key_findings or "")
     assert _RED_UNREAD_NOTE not in record.result_summary
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive != _OPEN_THE_RED_GATE_DIRECTIVE
 
 
 @pytest.mark.asyncio
@@ -1133,5 +1124,3 @@ async def test_run_oracle_scoped_downgrades_even_when_wrong_gate_ran(
     assert record.key_findings is not None
     assert _RED_UNREAD_NOTE in record.key_findings
     assert "no pytest" not in record.key_findings
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive == _OPEN_THE_RED_GATE_DIRECTIVE

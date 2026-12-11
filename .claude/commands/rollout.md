@@ -74,7 +74,7 @@ This section grounds the canary and defines its edit set. Nothing is written her
 For each picked flag, confirm first-hand:
 
 - its `Config` field in `maestro/config.py` defaults to `False`;
-- its key in `maestro.toml` is `false`, and which `[section]` it lives in. Record the TOML key separately from the `Config` field name — the two diverge for several flags (e.g. `[mcp] context7_enabled` ↔ `context7_mcp_enabled`, `[sdk] single_use_evolution_calls_enabled` ↔ `sdk_single_use_evolution_calls_enabled`). The manifest takes the field name; the overlay takes the key;
+- its key in `maestro.toml` is `false`, and which `[section]` it lives in. Record the TOML key separately from the `Config` field name — the two diverge for several flags (e.g. `[mcp] context7_enabled` ↔ `context7_mcp_enabled`). The manifest takes the field name; the overlay takes the key;
 - it has an `EXPERIMENTAL_FLAGS` entry in `maestro/flag_lifecycle.py` (its base default-off horizon), and it is not already in `PROD_ONLY_CANARIES`, `PROD_ONLY_OPERATIONAL`, `PROD_ONLY_DISABLED`, or `CUTOVER_FLAGS`.
 
 Any failure stops with `error=flag_not_deployable`, naming the flag and the precondition that failed.

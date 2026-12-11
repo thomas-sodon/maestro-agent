@@ -7,8 +7,8 @@ specific settings for each deployment target (e.g. ``maestro.production.toml``).
 This module is the focused "read + merge" substrate the declarative parser in
 :mod:`maestro.config_settings` calls into: :func:`_read_toml` parses one file,
 :func:`_deep_merge` layers the ``{env}`` overlay onto the base, and
-:data:`_KNOWN_EXTERNAL_SECTIONS` names the top-level tables consumed by sibling
-packages sharing ``maestro.toml``. The former hand-maintained
+:data:`_KNOWN_EXTERNAL_SECTIONS` names the top-level tables consumed by other
+tools sharing ``maestro.toml`` (none today). The former hand-maintained
 ``(section, key) -> (field, type)`` mapping table and flatten/overlay loader have
 been retired in favour of the declarative ``pydantic-settings`` models (proposal
 106); the parse itself now lives entirely in ``config_settings.py``.
@@ -24,11 +24,13 @@ from typing import Any
 
 logger = logging.getLogger("maestro")
 
-# Top-level sections consumed by other packages sharing maestro.toml (today
-# ``maestro_review``'s ``[review]`` section); allocated once at import and read
-# by ``config_settings.build_config_via_pydantic``'s unknown-top-level-section
-# guard.
-_KNOWN_EXTERNAL_SECTIONS: frozenset[str] = frozenset({"review"})
+# Top-level sections consumed by other tools sharing maestro.toml; allocated once
+# at import and read by ``config_settings.build_config_via_pydantic``'s
+# unknown-top-level-section guard. Empty today: the one former member, the
+# in-tree reviewer's ``[review]`` table, retired with that reviewer — its
+# successor, Answerable, reads its own ``answerable.toml`` — so a stale
+# ``[review]`` table now fails loud at load rather than sitting unread.
+_KNOWN_EXTERNAL_SECTIONS: frozenset[str] = frozenset()
 
 
 def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:

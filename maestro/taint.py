@@ -7,6 +7,9 @@ unfenced, and a forged fence marker inside it is escaped. The SDK seam reads
 :func:`prompt_holds_untrusted` to stamp a call whose prompt or system held a
 registered UNTRUSTED fence. Tool-result text (a WebFetch page, a file read) is
 not yet covered, so ``untrusted_input=False`` means "no fence", not "clean".
+:func:`decode_untrusted_json` is the one door that reads a fenced value back
+(as JSON); a decoded value enters a prompt again only after
+:func:`mark_untrusted` fences it again.
 
 A leaf module: it imports nothing from ``maestro``. Guarded by the
 ``taint_owner`` entry in ``tests/structural_guards.py``.
@@ -14,11 +17,17 @@ A leaf module: it imports nothing from ``maestro``. Guarded by the
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 #: The registered external-text sources. An owner adds its kind in its own step.
-UNTRUSTED_SOURCES: frozenset[str] = frozenset({"gap_issue"})
+#: ``gap_issue`` is owned by ``evolution_fuel``; ``workflow_node`` by
+#: ``maestro.workflows.engine``, which re-fences every node's model output;
+#: ``plan_ledger`` by ``maestro.planning.plan_ledger_search``, which fences every
+#: hit's ledger text.
+UNTRUSTED_SOURCES: frozenset[str] = frozenset({"gap_issue", "workflow_node", "plan_ledger"})
 
 FENCE_OPEN = "<<<UNTRUSTED"
 FENCE_CLOSE = "<<<END UNTRUSTED>>>"
@@ -56,11 +65,16 @@ class UntrustedText:
         )
 
 
+def is_untrusted_ref(ref: str) -> bool:
+    """Return True when *ref* is a valid fence ref for :func:`mark_untrusted`."""
+    return _REF_PATTERN.fullmatch(ref) is not None
+
+
 def mark_untrusted(source_kind: str, ref: str, text: str) -> UntrustedText:
     """Wrap *text* from a registered source; refuse an unknown source or bad ref."""
     if source_kind not in UNTRUSTED_SOURCES:
         raise ValueError(f"unregistered untrusted source: {source_kind!r}")
-    if not _REF_PATTERN.fullmatch(ref):
+    if not is_untrusted_ref(ref):
         raise ValueError(f"invalid untrusted ref: {ref!r}")
     return UntrustedText(source_kind, ref, text)
 
@@ -82,3 +96,17 @@ def prompt_holds_untrusted(*texts: str | None) -> bool:
 def derive_taint(*parents: bool) -> bool:
     """Return the taint of an output derived from *parents*."""
     return any(parents)
+
+
+def decode_untrusted_json(text: UntrustedText) -> Any:
+    """Decode the JSON value fenced in *text*; ``ValueError`` when it is not JSON.
+
+    The decoded value is still external data: re-fence it with
+    :func:`mark_untrusted` before it enters another prompt.
+    """
+    if not isinstance(text, UntrustedText):
+        raise ValueError(f"expected UntrustedText, got {type(text).__name__}")
+    try:
+        return json.loads(text._raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"untrusted {text.source_kind} {text.ref} is not JSON: {exc}") from exc

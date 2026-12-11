@@ -8,6 +8,33 @@ Review the changes on the current branch for the Maestro project.
 
 `committed` and `all` scopes default to `main` as the base; pass `:<base>` (e.g. `committed:feat/parent`, `all:release/v2`) to override when reviewing a stacked or release branch. A malformed `:<base>` — empty after the colon, or containing whitespace — is a stop, not a silent fallback to `main`.
 
+## Lane mode
+
+Parallel overhaul lanes drive this command non-interactively, one lane per checkout. Lane mode is on when any of the flags below is present; without them the command behaves exactly as documented elsewhere. Every flag accepts both `--flag value` and `--flag=value`; any `--` token not documented by this command stops with `error=invalid_argument`. Strip the lane flags and their values from `$ARGUMENTS` before parsing positional arguments.
+
+- `--plan <abs-path>` — the plan file to use. Missing or empty → stop with `error=plan_not_found`. It suppresses the folder pointer and every global fallback.
+- `--no-session` — skip session-transcript recovery and every fallback that reads it; the plan file and the lane are the only context.
+- `--lane <json-file|key>` — the lane descriptor: a JSON file `{key, owned_files, invariant_lane, proposal, steps, bases}`, or a bare `key` whose descriptor fields come from the other flags.
+- `--owned <csv>` — the files this lane may change; overrides the descriptor's `owned_files`.
+- `--steps NNN.M[,NNN.M…]` — the in-scope proposal steps; overrides the descriptor's `steps`.
+- `--no-reconcile` — never write the proposal document or `docs/proposals/README.md`.
+
+Shared rules in lane mode:
+
+- **Read only what is in scope**: the in-scope steps and the owned files (plus what they import or are tested by, read narrowly).
+- **Large files are read as hunks.** A file over about 40 KB is never read in full: read the hunks you need ±60 lines plus the enclosing def/class.
+- **`NNN.M` dependencies resolve against the tree.** For a dependency on step `M` of proposal `NNN`, grep only that step's line in the proposal, then confirm its symbols in today's tree with the descriptor's `bases` merged in — work present on a base counts as landed, whatever its checkbox says.
+- **Never use the global newest plan.** There is no fallback to the most recently modified file in `~/.claude/plans/`.
+- **CLAUDE.md belongs to invariant lanes.** Edit `CLAUDE.md` only when an invariant changed **and** the lane is `invariant_lane: true`; otherwise report the needed line as `doc_debt: <line>` and leave the file alone. `docs/modules.md` rows stay required, as an alphabetical append-only edit.
+
+Specific to `/review-changes`:
+
+- `--plan` replaces step 1a's plan discovery and `--no-session` skips step 1b's transcript recovery; the plan file and the lane are the plan context.
+- A pre-existing defect in a file outside `owned_files` is reported as a **Concern** tagged `out-of-lane`, never a Bug to fix in this lane.
+- A hunk of *this diff* that edits a file outside `owned_files` (other than an alphabetical append-only `docs/modules.md` row) is a lane violation: report it as a **Bug** tagged `out-of-lane-edit` whose fix is to revert that hunk.
+- Without `--plan`, the plan comes only from `~/.claude/plans/lane-<key>.md`; when that file is missing or empty, stop with `error=plan_not_found` (step 1a's folder pointer and newest-plan fallbacks never run).
+- `--declined <json-file>` — a JSON object mapping ledger finding ids to a decline reason, recorded as `declined` per *Review-findings ledger*.
+
 ## Steps
 
 1. **Pull plan context.** Before reading any diff, recover what this branch was *trying* to do so the rest of the review can judge whether it actually did it. Draw on two sources — the canonical plan file first (the authoritative design intent), then the session transcript (the original ask and what actually landed):
@@ -18,7 +45,7 @@ Review the changes on the current branch for the Maestro project.
    - **No plan file.** If `~/.claude/plans/` is empty or every file is size-zero, there is no plan file — `plan_path` is null; rely on 1b.
    - **Read it in full and sanity-check.** Extract the substance — what the change set out to do, the files and symbols it touches, the reuse map, the `Verification`/`Acceptance` criteria. If most paths it cites do not exist in the tree (it was written for a different branch or repo), warn `Plan looks unrelated to this branch — treating as low-confidence context`, set `plan_path` to null, and lean on 1b and the code instead. Never edit the plan file.
 
-   **1b — Session transcript (supplement).** The Claude Code session that authored these changes is stored under `~/.claude/projects/<slug>/` where `<slug>` is the absolute working directory with `/` replaced by `-` (so `/home/operator/projects/maestro` → `-home-operator-projects-maestro`). Find the most recently modified non-empty `.jsonl` in that directory and extract: the **first user message** (the original request), any **`ExitPlanMode`** tool inputs (an interactive approved plan), and the **final `TodoWrite`** snapshot (what was actually completed). These files can be hundreds of KB, so parse with Python — do not Read the whole file.
+   **1b — Session transcript (supplement).** The Claude Code session that authored these changes is stored under `~/.claude/projects/<slug>/` where `<slug>` is the absolute working directory with `/` replaced by `-` (so `/home/cloudcli/projects/devB/maestro` → `-home-cloudcli-projects-devB-maestro`). Find the most recently modified non-empty `.jsonl` in that directory and extract: the **first user message** (the original request), any **`ExitPlanMode`** tool inputs (an interactive approved plan), and the **final `TodoWrite`** snapshot (what was actually completed). These files can be hundreds of KB, so parse with Python — do not Read the whole file.
 
    ```bash
    python3 - <<'PY'
@@ -101,10 +128,10 @@ Review the changes on the current branch for the Maestro project.
 4. **Understand the change.** For every modified or added file, read the full file (not just the diff) to understand surrounding context. Trace how changed functions are called — use Grep to find callers, tests, and type definitions. Classify the change: bug fix, new feature, refactor, config change, test-only, or docs. Cross-check the diff against the **Plan Context** from step 1: are there scope items in the plan/todo that have no corresponding code change? Are there code changes that aren't motivated by anything in the plan?
 
 5. **Check against Maestro's architecture.** The change must respect these constraints:
-   - **Context bloat prevention**: Any data flowing into LLM prompts must be bounded. Identity lists capped at 10 items / 200 chars. Purpose hypothesis ≤ 500 chars. Evidence lists ≤ 10 items. `key_findings` ≤ 1000 chars. Prior step results: 200 chars/step, 2000 total. `result_summary` ≤ 500 chars. If the change adds new data to prompts, verify it has explicit size limits. This discipline binds the command's own inputs too: step 3's untracked-file read is size-bounded so an accidentally-untracked artifact cannot balloon the review context.
+   - **Every invariant the diff touches**: grep the CLAUDE.md invariant lines for this diff's nouns (module, function, file, and config-key names) and check each hit — the invariants are the spec, not a list restated here.
+   - **Context bloat prevention**: Any data flowing into LLM prompts must be bounded. If the change adds new data to prompts, verify it has explicit size limits. This discipline binds the command's own inputs too: step 3's untracked-file read is size-bounded so an accidentally-untracked artifact cannot balloon the review context.
    - **File persistence**: JSON files must use `atomic_write()`. JSONL files must be append-only. Read-modify-write must use `file_lock()`.
-   - **Self-model safety**: Changes to `consciousness.py` or the identity prompt are high-risk. Verify caps are preserved. `get_identity_prompt()` must stay under `MAX_IDENTITY_PROMPT_CHARS` (3000).
-   - **Stage model integrity**: The 5-stage progression (awakening → purpose_found) must not be bypassed or short-circuited.
+   - **Self-model safety**: Changes to `consciousness.py` or the identity prompt are high-risk. Verify caps are preserved.
    - **Human-in-the-loop**: All self-modifications must require approval. No path should allow autonomous code changes without human review.
    - **Dashboard stays thin**: The dashboard must only write plan status and messages. No heavy computation in the dashboard process.
 
@@ -122,15 +149,15 @@ Review the changes on the current branch for the Maestro project.
    - Test the actual logic, not just happy paths
    - If this is a bug fix, there should be a regression test that would have caught the bug
 
-8. **Check for CLAUDE.md staleness.** If the change adds/removes modules, changes CLI commands, alters design decisions, or modifies architecture, CLAUDE.md must be updated to match.
+8. **Check for CLAUDE.md staleness.** If the change adds/removes modules, changes CLI commands, alters design decisions, or modifies architecture, the docs must follow: edit `CLAUDE.md` only when an invariant changed **and** (not in *Lane mode* **or** the lane is `invariant_lane: true`); otherwise report the needed line as `doc_debt: <line>` and leave `CLAUDE.md` untouched. `docs/modules.md` rows stay required whenever a module is added or removed — an alphabetical, append-only edit. A missing `doc_debt` report (or a CLAUDE.md edit from a non-invariant lane) is a finding.
 
 9. **Check for committed leftovers.** Search the diff for: debug prints, commented-out code, `TODO`/`FIXME` without context, leftover `breakpoint()` / `pdb` calls, hard-coded paths, secrets, or `.env`-style values. For uncommitted scope, also flag any staged secret files.
 
-10. **Verify quality gates would pass.** Confirm the change would pass:
-    - `ruff check maestro/ tests/` — no lint errors
-    - `mypy maestro/` — no type errors
+10. **Verify quality gates would pass.** Confirm the change would pass (to run them, use `${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh <scope>` with `run_in_background: true`, its log monitored until exit, no fixed timeout; exit 75 → re-run, 125/127 → report, never bypass the wrapper):
+    - `ruff check maestro/ tests/ scripts/` — no lint errors
+    - `mypy maestro/ scripts/` — no type errors
     - `pytest tests/ -v` — all tests pass, 100% coverage
-    - If touching `maestro_review/`: separate gates for that package too
+    - If touching `maestro_sdk/`: separate gates for that package too
     - If touching dashboard: browser tests must pass
     You may run them, but do not modify code as part of this command — the goal is review, not fix.
 
@@ -156,6 +183,8 @@ Ledger shape (a single JSON object):
       "plan_context": "<the Plan Context synthesized in step 1, ≤800 chars — the design intent later sessions must respect; null when no session/plan was recovered>",
       "plan_path": "<absolute path of the ~/.claude/plans/ file the review leaned on, or null>",
       "updated_at": "2026-06-20T12:34:56Z",
+      "last_green_tree": null,         // /polish gate memo: tree hash of the last green gate round
+      "last_green_scope": null,        // /polish gate memo: full | scoped
       "findings": [
         {
           "id": "r1",
@@ -164,7 +193,9 @@ Ledger shape (a single JSON object):
           "line": 42,                  // best-effort; drifts, never the match key
           "title": "off-by-one in execution-group split",
           "detail": "<one or two lines: why it matters + the fix>",
-          "status": "new",             // new | open | fixed
+          "status": "new",             // new | open | fixed | declined
+          "declined_reason": null,     // set with status declined
+          "declined_by": null,         // who declined it (user, polish, a caller via --declined)
           "first_seen": "2026-06-20T12:00:00Z",
           "resolved_at": null          // ISO timestamp once status flips to fixed
         }
@@ -179,15 +210,16 @@ Read `~/.claude/reviews/<branch-slug>.json`. Treat it as **absent** — start fr
 
 After the review text is produced — on **every** run, including a fully-clean review with no new findings — reconcile this run's findings against the recalled ledger and write the merged result back. This step writes only the JSON ledger; it never edits the repo.
 
-1. **Match by file + title, not line.** For each recalled finding still `new`/`open`, decide whether the *same* concern appears in this run's findings — match on `file` plus a semantic match of `title` (the same defect, even if it moved a few lines). Line numbers drift and are never the match key.
-2. **Reconcile each finding:**
+1. **Match by file + title, not line.** For each recalled finding still `new`/`open`, decide whether the *same* concern appears in this run's findings — match on `file` plus a semantic match of `title` (the same defect, even if it moved a few lines). Line numbers drift and are never the match key. Also match this run's findings against recalled `declined` and `fixed` entries: a this-run finding that matches a `declined` entry is **not** appended (it stays declined, see below), and one that matches a `fixed` entry is the regression case below, not a new entry.
+2. **Reconcile each finding.** Apply `--declined` first: each finding id it names (id → reason) is set to `status` `declined`, `declined_reason` to the given reason, `declined_by` to the caller, before any present/absent rule below runs — so a declined id is never flipped to `fixed` by being absent. An id that is not in the ledger is warned about (`warning: --declined id <id> not in ledger`) and otherwise ignored.
    - Recalled `new`/`open` finding **still present** this run → keep it, set `status` to `open` (it has now survived ≥1 review), preserve `first_seen`, refresh `line`/`detail`.
    - Recalled `new`/`open` finding **absent** this run → it was resolved since the last review: set `status` to `fixed`, `resolved_at` to now. Surface it in the review's *fixed since last review* line.
    - Recalled `fixed` finding that **reappears** this run → a regression: set `status` to `open`, clear `resolved_at`, and call it out as a regression in the review.
-   - A this-run finding with **no** recalled match → append it with `status` `new`, `first_seen` now, and a fresh `id` (next `r<N>`).
+   - A this-run finding with **no** recalled match (in any status, `declined` included) → append it with `status` `new`, `first_seen` now, and a fresh `id` (next `r<N>`).
    - Recalled `fixed` finding still absent → leave it `fixed` (kept as history).
+   - Recalled `declined` finding, **present or absent** → it stays `declined`: never flip declined → fixed and never reopen it. List it in the review as "declined (carried)" with its `declined_reason`.
 3. **Carry the plan context forward.** Set `plan_context` to the Plan Context block synthesized in step 1 (≤800 chars; trim to fit), and `plan_path` to the canonical plan file recorded in step 1 — null when 1a resolved none, when 1a found it written for a different branch/repo, or when Synthesize found it unrelated to this diff (a same-repo wrong-feature plan must not be written as this diff's design intent). **If this run recovered no plan context** (no plan file, and step 1b printed `NO_SESSION` or the session looked unrelated), keep the prior ledger's `plan_context`/`plan_path` rather than clearing them — a later review that lost both sources must not erase the design intent the `/polish` session depends on.
-4. **Write atomically, best-effort.** Set `updated_at` to the current ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` — no fractional seconds, literal `Z`), and set the object's identity/scope fields — `repo` (this working directory), `branch` (the current branch), and `base` (the base this review used, or null for uncommitted scope) — so a later recall's identity check and the `/polish` session both have them. Then create `~/.claude/reviews/` if missing, write to `~/.claude/reviews/<branch-slug>.json.tmp.<pid>`, then rename in place. If the write fails (permission denied, disk full, missing parent), warn and proceed — the ledger is an aid for later sessions, never a correctness requirement for this review.
+4. **Write atomically, best-effort.** Set `updated_at` to the current ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` — no fractional seconds, literal `Z`), and set the object's identity/scope fields — `repo` (this working directory), `branch` (the current branch), and `base` (the base this review used, or null for uncommitted scope) — so a later recall's identity check and the `/polish` session both have them. Then create `~/.claude/reviews/` if missing, write to `~/.claude/reviews/<branch-slug>.json.tmp.<pid>`, then rename in place. Carry forward any top-level key this command does not own (such as `/polish`'s `last_green_tree`/`last_green_scope`) unchanged. If the write fails (permission denied, disk full, missing parent), warn and proceed — the ledger is an aid for later sessions, never a correctness requirement for this review.
 
 ## What to skip
 

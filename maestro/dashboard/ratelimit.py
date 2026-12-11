@@ -104,11 +104,9 @@ class SlidingWindowLimiter:
             self._last_touch.pop(k, None)
 
 
-# The human-approval mutation surface: flipping a plan or publication
-# proposal. Path params never contain ``/`` so one segment is enough.
-_APPROVAL_PATH_RE = re.compile(
-    r"^/api/(?:plans|publications)/[^/]+/(?:approve|reject)$"
-)
+# The human-approval mutation surface: flipping a plan. Path params never
+# contain ``/`` so one segment is enough.
+_APPROVAL_PATH_RE = re.compile(r"^/api/plans/[^/]+/(?:approve|reject)$")
 
 
 class MutationRateLimitMiddleware(BaseHTTPMiddleware):
@@ -117,7 +115,7 @@ class MutationRateLimitMiddleware(BaseHTTPMiddleware):
     Two independent budgets, both keyed on the resolved client IP:
 
     - ``POST /login`` — brute-force guard on the token form.
-    - ``POST /api/{plans,publications}/{id}/{approve,reject}`` — caps how
+    - ``POST /api/plans/{id}/{approve,reject}`` — caps how
       fast the human-approval surface can be flipped.
 
     Mounted inside ``BearerAuthMiddleware`` so unauthenticated spray at the

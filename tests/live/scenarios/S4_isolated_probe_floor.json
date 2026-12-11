@@ -1,0 +1,10 @@
+{
+  "id": "S4_isolated_probe_floor",
+  "tier": "S",
+  "caller": "startup_probe",
+  "k": 1,
+  "need": 1,
+  "max_usd": 0.5,
+  "input": {"experiment": "isolated_probes"},
+  "oracles": ["all_isolated_callers_driven", "probes_succeed", "probe_setting_sources_empty", "probe_tools_none_advertised", "probe_floor_tokens"]
+}

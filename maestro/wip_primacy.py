@@ -1,8 +1,7 @@
 """Work-in-progress primacy — one pure owner of "finish owned work before new".
 
 Proposal 092, step 1. The loop chooses what to work on next through an emergent
-pile: ``_run_task_phase``'s flat precedence, ``generate_task``'s gate chain over
-the single ``next_task_directive`` slot, and the audit→directive bridge. No
+pile: ``_run_task_phase``'s flat precedence and the evolve minters. No
 component reads open-owned-PR state and self-model state *together* to answer one
 question: "is there work I already started that I should finish before starting
 anything new?" — so a self-authored PR sitting on a ``maestro/evolve/*`` branch
@@ -19,14 +18,16 @@ pure, deterministic, and zero-SDK: it observes nothing itself, reuses the
 authoritative :func:`~maestro.remediation_tracker.classify_owned_blocker` /
 :func:`~maestro.remediation_tracker.classify_blocker_ownership` classifiers
 rather than inventing a rival owned-vs-external set, and never governs a landed
-PR or a non-owned (human-authored) one. The chokepoint gate and the audit-bridge
-guard that consume it live in :mod:`maestro.task_gates` / :mod:`maestro.agent`;
-this module only decides.
+PR or a non-owned (human-authored) one. Its consumer,
+``MaestroAgent._wip_owns_slot`` in :mod:`maestro.agent`, gates the evolve minters and the remediation streak cap; this module only decides.
+A PR under an escalation stand-down owns the slot only through the #2798
+review-thread carve-out remediation still services.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -47,7 +48,7 @@ class OpenOwnedPR:
 
     The minimal projection :func:`select_task_focus` needs off each
     :class:`~maestro.vcs.PrMergeState`: :attr:`pr_number` to key readiness on and
-    name in the directive, and the ISO-8601 :attr:`created_at` to order the open
+    name in the :class:`TendOwnedPR` focus, and the ISO-8601 :attr:`created_at` to order the open
     PRs oldest-first. Frozen so a focus decision cannot mutate its inputs.
     """
 
@@ -85,6 +86,11 @@ def select_task_focus(
     open_prs: Sequence[OpenOwnedPR],
     readiness_by_pr: Mapping[int, PRReadiness],
     owed_act_by_pr: Mapping[int, OwedAct | None] = MappingProxyType({}),
+    *,
+    stood_down: AbstractSet[int] = frozenset(),
+    changes_requested: AbstractSet[int] = frozenset(),
+    thread_carveout_live: bool = True,
+    thread_scan_failed: AbstractSet[int] = frozenset(),
 ) -> TaskFocus:
     """Answer "finish owned work, or is discretionary work allowed?" — purely.
 
@@ -122,11 +128,51 @@ def select_task_focus(
     only ever *compared* against, never minted here, so the owed-act chokepoint
     guard stays clean. An omitted or empty map reproduces today's verdict for
     every input.
+
+    *stood_down* is the caller's escalation stand-down read (already gated on
+    ``[loop] pr_remediation_lap_budget > 0``). Remediation admission suppresses
+    every lap for a stood-down PR except the #2798 review-thread carve-out, so
+    such a PR owns the slot only while ``readiness.unresolved_threads`` (the
+    same eligible-comment set the carve-out's ids come from; a thread serviced
+    under the stand-down already carries a final reply and is not counted) is
+    non-zero, reported as ``THREADS_UNRESOLVED``; otherwise it is skipped and
+    the walk continues. An empty set reproduces today's verdict.
+
+    *changes_requested* names the PRs whose host review decision is
+    ``CHANGES_REQUESTED``. Tend ``continue``s on a non-stale such review before
+    it routes bug comments, so the carve-out never receives those PRs' thread
+    ids and the stood-down lap stays suppressed; a stood-down PR in this set is
+    therefore skipped even with unresolved threads. *thread_carveout_live*
+    False (``[loop] tend_bug_comments_enabled`` off: Tend never routes bug
+    comments, so the carve-out never receives any thread id) skips every
+    stood-down PR the same way. Staleness is not read here:
+    on a stale review the carve-out lap still runs (``pending_pr_requests`` is
+    served before new work), so releasing the slot is the safe direction.
+    *thread_scan_failed* names the PRs whose strict review-thread read failed:
+    readiness reads that failure fail-safe as one unresolved thread, while
+    Tend's routing reads it as no threads and gives the carve-out no ids, so a
+    stood-down PR in this set is skipped too — "not ready" is the safe
+    direction for readiness but the unsafe one for slot ownership.
+    The carve-out also lives in
+    :meth:`~maestro.loop.pr_remediation.PrRemediationController.route_feedback`
+    (#2798): retiring it there must retire the thread arm here too.
     """
     for pr in sorted(open_prs, key=lambda p: (p.created_at, p.pr_number)):
         readiness = readiness_by_pr.get(pr.pr_number)
         if readiness is None or readiness.branch_landed:
             continue
+        if pr.pr_number in stood_down:
+            if (
+                not thread_carveout_live
+                or readiness.unresolved_threads == 0
+                or pr.pr_number in changes_requested
+                or pr.pr_number in thread_scan_failed
+            ):
+                continue
+            return TendOwnedPR(
+                pr_number=pr.pr_number,
+                owned_blocker=MERGE_BLOCK_THREADS_UNRESOLVED,
+            )
         owned_blocker = classify_owned_blocker(
             readiness.merge_block_reason(), readiness.unresolved_threads,
         )

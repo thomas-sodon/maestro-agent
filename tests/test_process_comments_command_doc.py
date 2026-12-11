@@ -92,7 +92,7 @@ def test_push_step_requires_rerunning_gates_after_upstream_merge() -> None:
 # Tokens proposal 063 retires from the command: the standalone comment
 # processor's module, prompt module, CLI script, "CI agent" framing, and the
 # processor-only symbols the command used to cite. Once these are gone the
-# command must repoint at surviving symbols (``maestro_review/markers.py``,
+# command must repoint at surviving symbols (``answerable.markers``,
 # ``maestro/evolution.py`` classifiers, the inlined GraphQL shape). Guard that
 # the prose does not drift back to citing internals that will cease to exist.
 _RETIRED_PROCESSOR_REFERENCES = (
@@ -157,3 +157,19 @@ def test_overflow_step_documents_fingerprint_keyed_acknowledgement() -> None:
     assert "only append" in doc
     # Report section gained the overflow line.
     assert "**Overflow findings**" in doc
+
+
+def test_trailers_come_from_args_or_session() -> None:
+    doc = _PROCESS_COMMENTS_DOC.read_text(encoding="utf-8")
+    assert "--trailers-file=<path>" in doc
+    assert "else the session's attribution" in doc
+    assert "Co-Authored-By: Claude" not in doc
+
+
+def test_gates_run_through_the_wrapper() -> None:
+    doc = _PROCESS_COMMENTS_DOC.read_text(encoding="utf-8")
+    assert "${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh" in doc
+    assert "run_in_background: true" in doc
+    assert "Exit 75" in doc
+    assert "never bypass the wrapper" in doc
+    assert "600000" not in doc

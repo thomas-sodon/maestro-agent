@@ -95,7 +95,7 @@ All tests use `mem_fs` and mock `subprocess.run` / the host; no real network or 
 
 - **Happy publish** (`tests/component/test_publication_phase.py`): approved + mocked `create_public_repo` + mocked push → `status=published`, `published_url` set, milestone, Telegram sent, staging holds `README.md` + `LICENSE` + only `publishable_files`.
 - **Hard-block at publish** (`tests/test_publication.py`): staged `sk-ant-…` → `status=failed`, `error="secret_scan_blocked:…"`, no `create_public_repo`.
-- **Redact-only**: `/home/operator/…` redacted in staging, `scrub_findings` populated, proceeds to `published`.
+- **Redact-only**: `/home/cloudcli/…` redacted in staging, `scrub_findings` populated, proceeds to `published`.
 - **Publishable-files bound**: 20 files in artifacts, only the 10 in `publishable_files` reach staging + commit.
 - **Binary file**: UTF-8 decode failure → `PublicationBlockedError("binary_in_publishable_files:…")`, `status=failed`, no `create_public_repo`.
 - **Stale-executing downgrade**: `executing` + `now-15m` + `published_url=None` → `status=failed, error="stale_executing_pre_create"`, no `create_public_repo`.

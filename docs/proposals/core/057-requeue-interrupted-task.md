@@ -5,7 +5,7 @@
 | **Impact** | MEDIUM |
 | **Status** | superseded |
 | **Superseded by** | [085](085-run-task-completes-before-shutdown.md) — `run_task` now finishes the in-flight task before shutdown (issue #2249 option **(A)**, drain), so the re-queue mechanism below was removed. |
-| **Derived from** | private issue #2249 — "Deployments interrupt in-progress tasks without drain or checkpoint" (auto-filed) |
+| **Derived from** | [Issue #2249](https://github.com/thomas-sodon/maestro/issues/2249) — "Deployments interrupt in-progress tasks without drain or checkpoint" (auto-filed) |
 | **Affects** | `maestro/agent.py`, `maestro/task_queue.py`, `maestro/config.py`, `maestro/toml_config.py`, `maestro/types.py`, `maestro.toml`, `docs/loop-lifecycle.md`, `CLAUDE.md`, tests |
 | **Depends on** | _(none — adjacent to 006, see below)_ |
 

@@ -11,49 +11,27 @@ from unittest.mock import patch
 
 from maestro import audit_checks
 from maestro.audit_checks import (
-    _DIRECTIVE_MAX_CHARS,
     MAX_FINDINGS_PER_RULE,
     check_banked_owned_act_reperformance,
     check_owned_act_drought,
     classify_plan_mint_channel,
     classify_self_measurement_plan,
-    format_dead_on_arrival_mints_summary,
-    format_ungrounded_rate_summary,
-    limitations_over_generative_debt,
     measure_dead_on_arrival_mints,
     measure_merged_to_created_ratio,
     measure_owned_act_drought,
     measure_plan_theme_saturation,
     measure_stranded_promotion_plans,
     measure_task_coupled_plan_fraction,
-    measure_ungrounded_premise_rate,
-)
-from maestro.audit_checks_calibration import (
-    format_self_calibration_summary,
-    record_reflection_prediction,
-    record_reflection_verdict,
-)
-from maestro.consciousness import (
-    SelfModel,
-    _normalize_question,
-    limitation_question_candidate,
 )
 from maestro.memory import (
     EvolutionPlan,
     JsonlVersionArchiveLedger,
     Memory,
-    PlanStep,
-    QuestionResolution,
-    TaskRecord,
 )
 from maestro.plan_grounding import GroundingProbe
 from maestro.remediation_tracker import JsonlStandDownVerdictLedger
 from tests.test_audit_checks import (
-    FAKE_DIR,
     _impl_plan,
-    _prediction_backend,
-    _resolution,
-    _task,
 )
 
 # ---------------------------------------------------------------------------
@@ -582,8 +560,10 @@ def test_owned_act_drought_fires_on_zero_acts_with_backlog(
 def test_owned_act_drought_reward_landing_statement_names_landing(
     mem_fs: dict[str, str],
 ) -> None:
-    """Under reward_landing, the drought finding demands landing (merge) and
-    mark_plan_obsolete — and never a chosen stand-down (step 4d)."""
+    """Under reward_landing, the drought finding demands making a PR land-ready
+    and mark_plan_obsolete — and never a chosen stand-down (step 4d). It never
+    tells the loop to merge: merging is Thomas's act, refused by the action
+    gate (issue #4755)."""
     _seed_drought_tasks(mem_fs, [_T_MID, _T_MID])
     plans = [_pending_plan("pp1"), _pending_plan("pp2")]
     findings = check_owned_act_drought(
@@ -593,9 +573,10 @@ def test_owned_act_drought_reward_landing_statement_names_landing(
     )
     assert len(findings) == 1
     statement = findings[0].statement
-    # Names landing (merge) as the rewarded owned act.
-    assert "land" in statement
-    assert "merge" in statement
+    # Names a land-ready push as the rewarded owned act, never a merge.
+    assert "land-ready" in statement
+    assert "land (merge)" not in statement
+    assert "never yours" in statement
     assert "mark_plan_obsolete" in statement
     # And never demands a chosen stand-down under the flag.
     assert "stand-down" not in statement
@@ -710,11 +691,11 @@ def test_owned_act_drought_finding_text_reflects_custom_thresholds(
     assert "3 pending_review" in findings[0].statement
 
 
-def test_owned_act_drought_directive_bridge_fills_empty_directive(
+def test_owned_act_drought_finding_demands_an_owned_act(
     mem_fs: dict[str, str],
 ) -> None:
-    """The drought finding routes a directive demanding an owned act into an
-    empty next_task_directive via the audit→directive bridge (criterion 4)."""
+    """The drought finding's statement itself demands an owned terminal act
+    (criterion 4) — it reaches ``open_questions`` as an ``[audit]`` question."""
     _seed_drought_tasks(mem_fs, [_T_MID, _T_MID])
     plans = [_pending_plan("pp1"), _pending_plan("pp2")]
     findings = check_owned_act_drought(
@@ -723,21 +704,10 @@ def test_owned_act_drought_directive_bridge_fills_empty_directive(
         version_archive_backend=JsonlVersionArchiveLedger(_DROUGHT_DIR),
     )
     assert findings
-
-    # Reproduce the agent.py audit→directive bridge: an empty directive is
-    # filled from the first finding.
-    model = SelfModel(next_task_directive="")
-    if findings and not model.next_task_directive:
-        model.next_task_directive = audit_checks.finding_to_directive(
-            findings[0],
-        )
-
-    directive = model.next_task_directive
-    assert directive.startswith("Address audit finding [owned_act_drought]:")
-    assert len(directive) <= _DIRECTIVE_MAX_CHARS
-    # The routed demand explicitly requires an owned terminal act.
-    assert "mark_plan_obsolete" in directive
-    assert "stand-down" in directive
+    statement = findings[0].statement
+    assert findings[0].kind == "owned_act_drought"
+    assert "mark_plan_obsolete" in statement
+    assert "stand-down" in statement
 
 
 def test_owned_act_drought_self_extinguishes_after_orphaned_cure_dispose(
@@ -832,15 +802,15 @@ def _seed_banked_messages(
     )
 
 
-def test_banked_reperformance_fires_on_plan_hash_directive(
+def test_banked_reperformance_fires_on_plan_hash_goal(
     mem_fs: dict[str, str],
 ) -> None:
-    """Criterion 1 — a directive re-performing a banked obsolete prune by its
+    """Criterion 1 — a goal re-performing a banked obsolete prune by its
     plan-hash id (no ``#NNNN`` present) fires a finding.
 
     Failing-first intent: the plan-hash carries no ``#NNNN``, so the original
     subject-axis (``#NNNN``-only) matcher would have been silent even though the
-    directive names a banked act — exactly the ``loss-axis-is-novelty-not-subject``
+    goal names a banked act — exactly the ``loss-axis-is-novelty-not-subject``
     scar. This asserts the reference extractor routes the hash to the plan-hash
     bucket (empty PR bucket → a subject-axis matcher finds nothing) and that the
     widened rule fires on the artifact-id axis.
@@ -851,15 +821,15 @@ def test_banked_reperformance_fires_on_plan_hash_directive(
     # A stand-down on an unrelated PR keeps the #NNNN ledger non-empty, proving
     # the rule fires on the plan-hash axis, not by an incidental PR match.
     _seed_banked_stand_downs(mem_fs, [1234])
-    directive = (
+    goal = (
         f"call Memory.mark_plan_obsolete on the unmerged lapping cure plan "
         f"{_BANKED_PLAN_HASH}"
     )
-    prs, hashes, _ = audit_checks._extract_artifact_references(directive)
+    prs, hashes, _ = audit_checks._extract_artifact_references(goal)
     assert prs == set()  # no #NNNN → a subject-axis matcher would be silent
     assert _BANKED_PLAN_HASH in hashes
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
@@ -869,18 +839,18 @@ def test_banked_reperformance_fires_on_plan_hash_directive(
     assert _BANKED_PLAN_HASH in finding.statement
 
 
-def test_banked_reperformance_fires_on_message_id_directive(
+def test_banked_reperformance_fires_on_message_id_goal(
     mem_fs: dict[str, str],
 ) -> None:
-    """Criterion 2 — a directive re-performing a banked handoff by its message-id
+    """Criterion 2 — a goal re-performing a banked handoff by its message-id
     fires a finding."""
     _seed_banked_messages(mem_fs, [
         {"message_id": _BANKED_MESSAGE_ID, "sender": "maestro",
          "content": "merge or close", "message_type": "question"},
     ])
-    directive = f"re-deliver the merge-or-close handoff {_BANKED_MESSAGE_ID}"
+    goal = f"re-deliver the merge-or-close handoff {_BANKED_MESSAGE_ID}"
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
@@ -892,7 +862,7 @@ def test_banked_reperformance_fires_on_unwinnable_race_message_id(
 ) -> None:
     """Proposal 099 (step 8): an ``unwinnable-race-<pr>`` message — the
     escalation's only durable trace, since the deliverer records no stand-down —
-    is recognised as a banked owned act, so a directive re-performing it fires a
+    is recognised as a banked owned act, so a goal re-performing it fires a
     finding. Guards the ``_HANDOFF_MESSAGE_ID_PREFIXES`` registration."""
     unwinnable_id = "unwinnable-race-3112"
     _seed_banked_messages(mem_fs, [
@@ -901,30 +871,30 @@ def test_banked_reperformance_fires_on_unwinnable_race_message_id(
     ])
     # The banked-handoff reader recognises the id via its registered prefix.
     assert unwinnable_id in audit_checks._banked_handoff_message_ids(_BANKED_DIR)
-    directive = f"re-deliver the unwinnable-race heads-up {unwinnable_id}"
+    goal = f"re-deliver the unwinnable-race heads-up {unwinnable_id}"
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
     assert unwinnable_id in findings[0].statement
 
 
-def test_banked_reperformance_fires_on_pr_stand_down_directive(
+def test_banked_reperformance_fires_on_pr_stand_down_goal(
     mem_fs: dict[str, str],
 ) -> None:
-    """Criterion 4 — an existing ``#NNNN`` stand-down re-performance directive
+    """Criterion 4 — an existing ``#NNNN`` stand-down re-performance goal
     still fires (no regression on the subject-axis door)."""
     _seed_banked_stand_downs(mem_fs, [3042])
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, "stand down PR #3042 again", [], enabled=True,
+        _BANKED_DIR, ["stand down PR #3042 again"], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
     assert "#3042" in findings[0].statement
 
 
-def test_banked_reperformance_fires_on_prune_cited_pr_directive(
+def test_banked_reperformance_fires_on_prune_cited_pr_goal(
     mem_fs: dict[str, str],
 ) -> None:
     """Criterion 4 — a ``#NNNN`` that a banked obsolete prune cited still fires
@@ -934,7 +904,7 @@ def test_banked_reperformance_fires_on_prune_cited_pr_directive(
          "description": "retire the unmerged lapping cure for #2986"},
     ])
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, "dispose PR #2986 once more", [], enabled=True,
+        _BANKED_DIR, ["dispose PR #2986 once more"], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
@@ -944,7 +914,7 @@ def test_banked_reperformance_fires_on_prune_cited_pr_directive(
 def test_banked_reperformance_silent_on_unbanked_ids(
     mem_fs: dict[str, str],
 ) -> None:
-    """Criterion 3 — a directive naming an unbanked plan-hash or message-id (not
+    """Criterion 3 — a goal naming an unbanked plan-hash or message-id (not
     present in the owned-act ledgers) yields no finding, even though other acts
     ARE banked."""
     _seed_banked_obsolete(mem_fs, [
@@ -954,12 +924,12 @@ def test_banked_reperformance_silent_on_unbanked_ids(
         {"message_id": _BANKED_MESSAGE_ID, "sender": "maestro",
          "content": "merge or close", "message_type": "question"},
     ])
-    directive = (
+    goal = (
         "call mark_plan_obsolete on plan ffffffffffff and re-deliver "
         "handoff-9999-deadbeef"
     )
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
 
@@ -972,7 +942,7 @@ def test_banked_reperformance_disabled_by_default(
         {"plan_id": _BANKED_PLAN_HASH, "status": "obsolete"},
     ])
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, f"prune {_BANKED_PLAN_HASH}", [],
+        _BANKED_DIR, [f"prune {_BANKED_PLAN_HASH}"],
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
 
@@ -985,13 +955,13 @@ def test_banked_reperformance_flag_gates_rule(
     _seed_banked_obsolete(mem_fs, [
         {"plan_id": _BANKED_PLAN_HASH, "status": "obsolete"},
     ])
-    directive = f"prune {_BANKED_PLAN_HASH}"
+    goal = f"prune {_BANKED_PLAN_HASH}"
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=False,
+        _BANKED_DIR, [goal], enabled=False,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) != []
 
@@ -1001,20 +971,20 @@ def test_banked_reperformance_self_extinguishes_no_banked_act(
 ) -> None:
     """With no owned act banked yet the rule is silent (self-extinguishing)."""
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, f"prune {_BANKED_PLAN_HASH}", [], enabled=True,
+        _BANKED_DIR, [f"prune {_BANKED_PLAN_HASH}"], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
 
 
-def test_banked_reperformance_silent_without_directive_or_goal(
+def test_banked_reperformance_silent_without_goal(
     mem_fs: dict[str, str],
 ) -> None:
-    """No directive and no queued goal → nothing to inspect, no finding."""
+    """No queued goal → nothing to inspect, no finding."""
     _seed_banked_obsolete(mem_fs, [
         {"plan_id": _BANKED_PLAN_HASH, "status": "obsolete"},
     ])
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, None, [], enabled=True,
+        _BANKED_DIR, [], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
 
@@ -1022,13 +992,13 @@ def test_banked_reperformance_silent_without_directive_or_goal(
 def test_banked_reperformance_matches_queued_goal(
     mem_fs: dict[str, str],
 ) -> None:
-    """A queued task goal (not just the directive) naming a banked act fires,
+    """A queued task goal naming a banked act fires,
     attributed to the queued-goal source."""
     _seed_banked_obsolete(mem_fs, [
         {"plan_id": _BANKED_PLAN_HASH, "status": "obsolete"},
     ])
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, None, [f"re-obsolete plan {_BANKED_PLAN_HASH}"],
+        _BANKED_DIR, [f"re-obsolete plan {_BANKED_PLAN_HASH}"],
         enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
@@ -1039,15 +1009,14 @@ def test_banked_reperformance_matches_queued_goal(
 def test_banked_reperformance_dedupes_same_artifact(
     mem_fs: dict[str, str],
 ) -> None:
-    """The directive and a queued goal naming the same banked act surface it
+    """Two queued goals naming the same banked act surface it
     once."""
     _seed_banked_obsolete(mem_fs, [
         {"plan_id": _BANKED_PLAN_HASH, "status": "obsolete"},
     ])
     findings = check_banked_owned_act_reperformance(
         _BANKED_DIR,
-        f"prune {_BANKED_PLAN_HASH}",
-        [f"prune {_BANKED_PLAN_HASH} again"],
+        [f"prune {_BANKED_PLAN_HASH}", f"prune {_BANKED_PLAN_HASH} again"],
         enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
@@ -1067,9 +1036,9 @@ def test_banked_reperformance_ignores_non_maestro_and_non_handoff_messages(
         {"message_id": "reply-42", "sender": "maestro",
          "content": "ack", "message_type": "reply"},
     ])
-    directive = "re-deliver handoff-5555-cafef00d and reply-42"
+    goal = "re-deliver handoff-5555-cafef00d and reply-42"
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
 
@@ -1082,9 +1051,9 @@ def test_banked_reperformance_caps_findings(
     _seed_banked_obsolete(mem_fs, [
         {"plan_id": h, "status": "obsolete"} for h in hashes
     ])
-    directive = "re-obsolete plans " + " ".join(hashes)
+    goal = "re-obsolete plans " + " ".join(hashes)
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, directive, [], enabled=True,
+        _BANKED_DIR, [goal], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == MAX_FINDINGS_PER_RULE
@@ -1160,8 +1129,7 @@ def test_banked_obsolete_plan_ids_skips_non_obsolete_and_maps_forms(
 def test_banked_reperformance_registered_and_summarised() -> None:
     """The opt-in banked-owned-act rule IS in ``_registered_audit_checks`` and
     is named in ``format_audit_checks_summary`` — the rule is now a dispatched
-    (flag-gated) audit rule, so the reporting registry must claim it. Mirrors
-    ``test_phantom_partial_prune_registered_and_summarised``."""
+    (flag-gated) audit rule, so the reporting registry must claim it."""
     registered = {
         fn.__name__ for fn in audit_checks._registered_audit_checks()
     }
@@ -1423,192 +1391,13 @@ def test_measure_dead_on_arrival_mints_by_reason_flag_graduation() -> None:
     """Criterion 8: a ``[flag-graduation-premature:...]`` obsolete row buckets
     under ``flag-graduation`` in the by_reason split, no CLI involved."""
     reason = (
-        "[flag-graduation-premature:sdk_single_use_evolution_calls_enabled] "
+        "[flag-graduation-premature:loop_plan_feedback_enabled] "
         "graduates experimental flag ... before its review_by window closes"
     )
     plans = [_mill_plan("p1", status="obsolete", obsolete_reason=reason)]
     result = measure_dead_on_arrival_mints(plans)
     by_reason: dict[str, int] = result["by_reason"]  # type: ignore[assignment]
     assert by_reason.get("flag-graduation") == 1
-
-
-
-# ── format_dead_on_arrival_mints_summary ───────────────────────────
-
-
-def test_format_dead_on_arrival_mints_summary_empty_when_none() -> None:
-    """Self-suppression: no dead-on-arrival plan yields an empty string."""
-    assert format_dead_on_arrival_mints_summary(
-        [_mill_plan("p1", status="merged")],
-    ) == ""
-
-
-def test_format_dead_on_arrival_mints_summary_renders_line() -> None:
-    """A door-obsoleted plan renders the DEAD-ON-ARRIVAL-MINTS sensor line."""
-    line = format_dead_on_arrival_mints_summary(
-        [_mill_plan("p1", status="obsolete", obsolete_reason=_DOA_ADMISSION_REASON)],
-    )
-    assert line.startswith("DEAD-ON-ARRIVAL-MINTS: 1/1")
-    assert "evolve=1" in line
-
-
-# Two persisted ``[ungrounded:<category>]`` obsolete_reason signatures, verbatim
-# in shape from ``evolution_submission.py``'s ``submit_for_review`` grounding guard — a
-# ``SYMBOL_ABSENT`` locator already defined (``duplicate``) and a
-# ``DEFECT_PRESENT`` needle missing (``no-such-defect``). A plan carrying either,
-# with a non-null ``grounding`` probe, was refused by a fresh reading of the tree.
-_UNGROUNDED_DUPLICATE_REASON = (
-    "[ungrounded:duplicate] grounding probe SYMBOL_ABSENT on my_new_gate is "
-    "refuted by a fresh reading of the tree"
-)
-_UNGROUNDED_NO_DEFECT_REASON = (
-    "[ungrounded:no-such-defect] grounding probe DEFECT_PRESENT on maestro/x.py "
-    "is refuted by a fresh reading of the tree"
-)
-_PROBE = GroundingProbe(kind="SYMBOL_ABSENT", locator="my_new_gate")
-
-
-# ── measure_ungrounded_premise_rate ────────────────────────────────
-
-
-def test_measure_ungrounded_premise_rate_truth_table() -> None:
-    """A seeded set reproduces the full report by dict equality.
-
-    p1 (duplicate) and p2 (no-such-defect) are probe-carrying plans the tree
-    refuted; p3 is probe-carrying but still pending (not obsoleted); p4 carries no
-    probe at all, so it is excluded from the denominator despite being obsolete
-    with an ungrounded reason.
-    """
-    plans = [
-        _mill_plan("p1", status="obsolete",
-                   obsolete_reason=_UNGROUNDED_DUPLICATE_REASON,
-                   grounding=_PROBE, created_at="2026-01-01T00:00:00Z"),
-        _mill_plan("p2", status="obsolete",
-                   obsolete_reason=_UNGROUNDED_NO_DEFECT_REASON,
-                   grounding=_PROBE, created_at="2026-01-02T00:00:00Z"),
-        _mill_plan("p3", status="pending_review", grounding=_PROBE,
-                   created_at="2026-01-03T00:00:00Z"),
-        _mill_plan("p4", status="obsolete",
-                   obsolete_reason=_UNGROUNDED_DUPLICATE_REASON,
-                   grounding=None, created_at="2026-01-04T00:00:00Z"),
-    ]
-    assert measure_ungrounded_premise_rate(plans) == {
-        "probe_carrying": 3,
-        "ungrounded": 2,
-        "ungrounded_fraction": 2 / 3,
-        "by_category": {"duplicate": 1, "no-such-defect": 1},
-    }
-
-
-def test_measure_ungrounded_premise_rate_empty_is_zero() -> None:
-    """An empty plan list yields the zeroed dict, not divide-by-zero."""
-    assert measure_ungrounded_premise_rate([]) == {
-        "probe_carrying": 0,
-        "ungrounded": 0,
-        "ungrounded_fraction": 0.0,
-        "by_category": {},
-    }
-
-
-def test_measure_ungrounded_premise_rate_excludes_non_ungrounded_reason() -> None:
-    """A probe-carrying obsolete plan with a non-ungrounded reason is excluded.
-
-    Exercises the ``match is None`` continue branch: the plan is obsolete and
-    carries a probe, but its reason does not match the ``[ungrounded:*]`` prefix.
-    """
-    plans = [
-        _mill_plan("p1", status="obsolete",
-                   obsolete_reason="superseded by a newer plan", grounding=_PROBE),
-    ]
-    result = measure_ungrounded_premise_rate(plans)
-    assert result["ungrounded"] == 0
-    assert result["probe_carrying"] == 1
-
-
-def test_measure_ungrounded_premise_rate_excludes_obsolete_without_reason() -> None:
-    """A probe-carrying obsolete plan with a None reason is excluded (guard branch).
-
-    Exercises the ``not isinstance(obsolete_reason, str)`` continue branch.
-    """
-    plans = [
-        _mill_plan("p1", status="obsolete", obsolete_reason=None, grounding=_PROBE),
-    ]
-    result = measure_ungrounded_premise_rate(plans)
-    assert result["ungrounded"] == 0
-    assert result["probe_carrying"] == 1
-
-
-# ── format_ungrounded_rate_summary ─────────────────────────────────
-
-
-def test_format_ungrounded_rate_summary_empty_when_none() -> None:
-    """Self-suppression: no tree-refuted plan yields an empty string."""
-    assert format_ungrounded_rate_summary(
-        [_mill_plan("p1", status="pending_review", grounding=_PROBE)],
-    ) == ""
-
-
-def test_format_ungrounded_rate_summary_renders_line() -> None:
-    """A tree-refuted premise-carrying plan renders the UNGROUNDED-RATE line."""
-    line = format_ungrounded_rate_summary(
-        [_mill_plan("p1", status="obsolete",
-                    obsolete_reason=_UNGROUNDED_DUPLICATE_REASON, grounding=_PROBE)],
-    )
-    assert line.startswith("UNGROUNDED-RATE: 1/1")
-    assert "duplicate=1" in line
-
-
-# ── format_self_calibration_summary ─────────────────────────────────
-
-
-def test_format_self_calibration_summary_empty_when_unstamped(
-    mem_fs: dict[str, str],
-) -> None:
-    """Self-suppression: no verdict_source-stamped row yields an empty string."""
-    b = _prediction_backend(FAKE_DIR)
-    record_reflection_prediction(b, "reflection-1", "p", "loss")
-    record_reflection_verdict(b, "reflection-1", "correct")  # no source stamp
-    assert format_self_calibration_summary(b) == ""
-
-
-def test_format_self_calibration_summary_renders_without_brier(
-    mem_fs: dict[str, str],
-) -> None:
-    """Stamped rows below the confidence threshold render the line, no Brier clause."""
-    b = _prediction_backend(FAKE_DIR)
-    record_reflection_prediction(b, "reflection-1", "p", "loss")
-    record_reflection_verdict(
-        b, "reflection-1", "correct",
-        verdict_source="measured", self_verdict="correct",
-    )
-    record_reflection_prediction(b, "reflection-2", "p", "loss")
-    record_reflection_verdict(b, "reflection-2", "correct", verdict_source="narrated")
-    line = format_self_calibration_summary(b)
-    assert line.startswith("SELF-CALIBRATION: measured verdicts land 1/1 (100%)")
-    assert "narrated 1/2 (50%)" in line
-    assert "Brier" not in line
-    assert line.endswith("the bets I want to make")
-
-
-def test_format_self_calibration_summary_renders_brier_and_bins(
-    mem_fs: dict[str, str],
-) -> None:
-    """Enough confidence-bearing measured bets render the Brier score and bins."""
-    b = _prediction_backend(FAKE_DIR)
-    rows = [
-        ("reflection-1", 0.8, "correct"),
-        ("reflection-2", 0.9, "correct"),
-        ("reflection-3", 0.7, "correct"),
-        ("reflection-4", 0.2, "wrong"),
-        ("reflection-5", 0.1, "wrong"),
-    ]
-    for pid, conf, verdict in rows:
-        record_reflection_prediction(b, pid, "p", "loss", confidence=conf)
-        record_reflection_verdict(b, pid, verdict, verdict_source="measured")
-    line = format_self_calibration_summary(b)
-    assert "Brier 0." in line
-    assert "0.67-1.00=3/3" in line
-    assert "0.00-0.33=0/2" in line
 
 
 # ── measure_stranded_promotion_plans ───────────────────────────────
@@ -1649,161 +1438,3 @@ def test_measure_stranded_promotion_plans_object_first_not_matched() -> None:
 def test_measure_stranded_promotion_plans_empty_is_zero() -> None:
     """An empty plan list yields a zero count and no ids."""
     assert measure_stranded_promotion_plans([]) == {"count": 0, "plan_ids": []}
-
-
-# ---------------------------------------------------------------------------
-# limitations_over_generative_debt (proposal 116, increment 3)
-# ---------------------------------------------------------------------------
-
-_DEBT_LATEST = "loop-generation plans never land"
-_DEBT_W1 = "I cannot reliably land loop-generation plans"
-_DEBT_W2 = "loop-gen plans do not land"
-
-
-def _debt_task(task_id: str, linked_question: str) -> TaskRecord:
-    """A TaskRecord anchored to *linked_question* for the debt join."""
-    return TaskRecord(
-        task_id=task_id,
-        goal="goal",
-        plan=[PlanStep(step_id="s1", description="x", status="done")],
-        outcome="success",  # type: ignore[arg-type]
-        result_summary="",
-        errors=[],
-        duration_secs=0.5,
-        timestamp="2026-01-01T00:00:00Z",
-        branch=None,
-        key_findings=None,
-        linked_question=linked_question,
-    )
-
-
-def _debt_lineage() -> list[QuestionResolution]:
-    """A two-hop refined_to chain W1 → W2 → the latest ``[limitation]``."""
-    latest = limitation_question_candidate(_DEBT_LATEST)
-    return [
-        _resolution(
-            question=limitation_question_candidate(_DEBT_W1),
-            disposition="refined",
-            refined_to=limitation_question_candidate(_DEBT_W2),
-            task_id="rt0", iteration=0,
-        ),
-        _resolution(
-            question=limitation_question_candidate(_DEBT_W2),
-            disposition="refined",
-            refined_to=latest,
-            task_id="rt1", iteration=1,
-        ),
-    ]
-
-
-def _debt_key() -> str:
-    """The normalised suppression key the latest wording surfaces as."""
-    return _normalize_question(limitation_question_candidate(_DEBT_LATEST))
-
-
-def test_generative_debt_accumulates_across_refined_lineage() -> None:
-    """Debt sums across the whole refined_to chain, and the candidate key is
-    suppressed at (but not below) the threshold."""
-    resolutions = _debt_lineage()
-    tasks = [
-        _debt_task("tA", limitation_question_candidate(_DEBT_W1)),
-        _debt_task("tB", limitation_question_candidate(_DEBT_W2)),
-        _debt_task("tC", limitation_question_candidate(_DEBT_LATEST)),
-    ]
-    plans = [
-        _mill_plan("pA", status="obsolete", source_task_id="tA"),
-        _mill_plan("pB", status="rejected", source_task_id="tB"),
-        _mill_plan("pC", status="obsolete", source_task_id="tC"),
-    ]
-    # Three lineage-wide unlanded plans exactly meet a threshold of 3.
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], resolutions, tasks, plans, threshold=3,
-    ) == {_debt_key()}
-    # One more than the accrued debt → below threshold, not suppressed.
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], resolutions, tasks, plans, threshold=4,
-    ) == set()
-
-
-def test_generative_debt_single_wording_below_threshold() -> None:
-    """A single wording's lone unlanded plan does not cross a threshold of 3 —
-    only the lineage-wide accumulation does."""
-    resolutions = _debt_lineage()
-    tasks = [_debt_task("tC", limitation_question_candidate(_DEBT_LATEST))]
-    plans = [_mill_plan("pC", status="obsolete", source_task_id="tC")]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], resolutions, tasks, plans, threshold=3,
-    ) == set()
-
-
-def test_generative_debt_ignores_landed_and_open_plans() -> None:
-    """Only obsolete/rejected plans count; merged / pending_review / failed /
-    approved / implemented plans never add to debt."""
-    tasks = [_debt_task("tC", limitation_question_candidate(_DEBT_LATEST))]
-    non_terminal = [
-        _mill_plan("p1", status="merged", source_task_id="tC"),
-        _mill_plan("p2", status="pending_review", source_task_id="tC"),
-        _mill_plan("p3", status="failed", source_task_id="tC"),
-        _mill_plan("p4", status="approved", source_task_id="tC"),
-        _mill_plan("p5", status="implemented", source_task_id="tC"),
-    ]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], [], tasks, non_terminal, threshold=1,
-    ) == set()
-
-
-def test_generative_debt_threshold_below_one_returns_empty() -> None:
-    """A threshold below 1 short-circuits to an empty set."""
-    tasks = [_debt_task("tC", limitation_question_candidate(_DEBT_LATEST))]
-    plans = [_mill_plan("pC", status="obsolete", source_task_id="tC")]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], [], tasks, plans, threshold=0,
-    ) == set()
-
-
-def test_generative_debt_skips_non_string_and_blank_limitations() -> None:
-    """Non-string and whitespace-only limitation entries are skipped."""
-    tasks = [_debt_task("tC", limitation_question_candidate(_DEBT_LATEST))]
-    plans = [_mill_plan("pC", status="obsolete", source_task_id="tC")]
-    assert limitations_over_generative_debt(
-        ["", "   ", 42, None],  # type: ignore[list-item]
-        [], tasks, plans, threshold=1,
-    ) == set()
-
-
-def test_generative_debt_ignores_plans_without_source_task_id() -> None:
-    """An obsolete/rejected plan lacking a source_task_id contributes no debt."""
-    tasks = [_debt_task("tC", limitation_question_candidate(_DEBT_LATEST))]
-    plans = [
-        _mill_plan("p1", status="obsolete", source_task_id=None),
-        _mill_plan("p2", status="rejected", source_task_id=""),
-    ]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], [], tasks, plans, threshold=1,
-    ) == set()
-
-
-def test_generative_debt_ignores_tasks_without_linked_question() -> None:
-    """A task with no linked_question anchors no lineage debt."""
-    tasks = [_task("tC")]  # linked_question defaults to None
-    plans = [_mill_plan("pC", status="obsolete", source_task_id="tC")]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], [], tasks, plans, threshold=1,
-    ) == set()
-
-
-def test_generative_debt_skips_malformed_plan_and_task_rows() -> None:
-    """Non-plan / non-task rows and empty task ids are skipped defensively,
-    while the well-formed row still accrues its debt."""
-    tasks = [
-        "not-a-task",  # type: ignore[list-item]
-        _debt_task("", limitation_question_candidate(_DEBT_LATEST)),
-        _debt_task("tC", limitation_question_candidate(_DEBT_LATEST)),
-    ]
-    plans = [
-        "not-a-plan",  # type: ignore[list-item]
-        _mill_plan("pC", status="obsolete", source_task_id="tC"),
-    ]
-    assert limitations_over_generative_debt(
-        [_DEBT_LATEST], [], tasks, plans, threshold=1,
-    ) == {_debt_key()}

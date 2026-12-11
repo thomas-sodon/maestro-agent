@@ -13,7 +13,6 @@ from maestro.pr_ledger import (
     PRLedgerBackend,
     PRLedgerEntry,
     _entry_from_raw,
-    format_stuck_summary,
     load_all_pr_ledger_entries,
 )
 from maestro.state_store import SqlitePRLedger, StateStore
@@ -386,9 +385,11 @@ class TestGrantFreshAttempts:
         ledger.observe_head(1, "b", "sha1")
         ledger.record_attempt(1, outcome="progress", stuck_reason="x")
         ledger.record_attempt(1, outcome="progress", stuck_reason="x")
-        assert ledger.parked_entries() != []
+        entry = ledger.get(1)
+        assert entry is not None
+        assert entry.stuck is False
+        assert ledger.can_attempt(1) is False
         ledger.grant_fresh_attempts(1, reason="new conflict")
-        assert ledger.parked_entries() == []
         assert ledger.can_attempt(1) is True
 
     def test_missing_entry_is_noop(self, mem_fs: dict[str, str]) -> None:
@@ -529,94 +530,6 @@ class TestEvictSettled:
 
 
 # ---------------------------------------------------------------------------
-# PRLedger — stuck_entries
-# ---------------------------------------------------------------------------
-
-
-class TestStuckEntries:
-    def test_no_entries_returns_empty(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"))
-        assert ledger.stuck_entries() == []
-
-    def test_returns_only_stuck(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        ledger.observe_head(1, "b1", "sha1")
-        ledger.observe_head(2, "b2", "sha2")
-        ledger.record_attempt(1, outcome="noop", stuck_reason="blocked")
-        stuck = ledger.stuck_entries()
-        assert len(stuck) == 1
-        assert stuck[0].pr_number == 1
-
-    def test_ordered_by_pr_number(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        for pr in (5, 2, 8):
-            ledger.observe_head(pr, f"b{pr}", f"sha{pr}")
-            ledger.record_attempt(pr, outcome="noop", stuck_reason="x")
-        stuck = ledger.stuck_entries()
-        nums = [e.pr_number for e in stuck]
-        assert nums == sorted(nums)
-
-
-# ---------------------------------------------------------------------------
-# PRLedger — parked_entries (budget exhausted by progress laps, not stuck)
-# ---------------------------------------------------------------------------
-
-
-class TestParkedEntries:
-    def test_no_entries_returns_empty(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"))
-        assert ledger.parked_entries() == []
-
-    def test_progress_exhaustion_is_parked(self, mem_fs: dict[str, str]) -> None:
-        """A PR whose budget is consumed entirely by progress laps (local
-        commits that never landed) is parked but not latched stuck."""
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=2)
-        ledger.observe_head(7, "b", "sha1")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        parked = ledger.parked_entries()
-        assert len(parked) == 1
-        assert parked[0].pr_number == 7
-        assert parked[0].stuck is False
-
-    def test_under_budget_not_parked(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=3)
-        ledger.observe_head(7, "b", "sha1")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        assert ledger.parked_entries() == []
-
-    def test_stuck_entries_are_not_parked(self, mem_fs: dict[str, str]) -> None:
-        """A latched-stuck PR is reported by stuck_entries, not parked_entries —
-        the two lists are disjoint so the same PR is never double-surfaced."""
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=2)
-        ledger.observe_head(7, "b", "sha1")
-        ledger.record_attempt(7, outcome="noop", stuck_reason="no commit")
-        ledger.record_attempt(7, outcome="noop", stuck_reason="no commit")
-        assert ledger.get(7).stuck is True  # type: ignore[union-attr]
-        assert ledger.parked_entries() == []
-        assert len(ledger.stuck_entries()) == 1
-
-    def test_head_advance_clears_parked(self, mem_fs: dict[str, str]) -> None:
-        """Delivered head movement resets the budget, so a parked PR drops off
-        the list automatically — no durable false positive survives delivery."""
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=2)
-        ledger.observe_head(7, "b", "sha1")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        assert len(ledger.parked_entries()) == 1
-        ledger.observe_head(7, "b", "sha2")
-        assert ledger.parked_entries() == []
-
-    def test_ordered_by_pr_number(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        for pr in (5, 2, 8):
-            ledger.observe_head(pr, f"b{pr}", f"sha{pr}")
-            ledger.record_attempt(pr, outcome="progress", stuck_reason="x")
-        nums = [e.pr_number for e in ledger.parked_entries()]
-        assert nums == sorted(nums)
-
-
-# ---------------------------------------------------------------------------
 # known_branches (proposal 093)
 # ---------------------------------------------------------------------------
 
@@ -649,114 +562,6 @@ class TestKnownBranches:
         assert PRLedger(Path("/data")).known_branches() == {
             "maestro/evolve/plan-b",
         }
-
-
-# ---------------------------------------------------------------------------
-# format_stuck_summary
-# ---------------------------------------------------------------------------
-
-
-class TestFormatStuckSummary:
-    def test_empty_when_no_stuck(self, mem_fs: dict[str, str]) -> None:
-        result = format_stuck_summary(Path("/data"))
-        assert result == ""
-
-    def test_surfaces_parked_pr_on_progress_exhaustion(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        """N consecutive progress laps at a static head exhaust the budget and
-        park the PR; it must surface in the summary (not silently disappear)."""
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=2)
-        ledger.observe_head(7, "b", "sha1")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        ledger.record_attempt(7, outcome="progress", stuck_reason="in-progress")
-        assert ledger.can_attempt(7) is False
-        result = format_stuck_summary(Path("/data"), max_attempts_per_head=2)
-        assert "PARKED-PR" in result
-        assert "#7" in result
-
-    def test_parked_respects_configured_threshold(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        """The parked threshold must agree with the configured budget, not the
-        default — a PR under the configured budget must not be surfaced."""
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=5)
-        ledger.observe_head(7, "b", "sha1")
-        for _ in range(4):
-            ledger.record_attempt(
-                7, outcome="progress", stuck_reason="in-progress",
-            )
-        result = format_stuck_summary(Path("/data"), max_attempts_per_head=5)
-        assert result == ""
-
-    def test_surfaces_both_stuck_and_parked(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=2)
-        ledger.observe_head(10, "b10", "sha10")
-        ledger.record_attempt(10, outcome="noop", stuck_reason="no commit")
-        ledger.record_attempt(10, outcome="noop", stuck_reason="no commit")
-        ledger.observe_head(20, "b20", "sha20")
-        ledger.record_attempt(20, outcome="progress", stuck_reason="in-progress")
-        ledger.record_attempt(20, outcome="progress", stuck_reason="in-progress")
-        result = format_stuck_summary(Path("/data"), max_attempts_per_head=2)
-        assert "STUCK-PR" in result
-        assert "#10" in result
-        assert "PARKED-PR" in result
-        assert "#20" in result
-
-    def test_empty_when_no_ledger_file(self, mem_fs: dict[str, str]) -> None:
-        result = format_stuck_summary(Path("/data"))
-        assert result == ""
-
-    def test_surfaces_stuck_pr(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        ledger.observe_head(42, "b", "sha1")
-        ledger.record_attempt(42, outcome="noop", stuck_reason="merge-blocked")
-        result = format_stuck_summary(Path("/data"))
-        assert "STUCK-PR" in result
-        assert "#42" in result
-        assert "merge-blocked" in result
-
-    def test_lists_multiple_stuck_prs(self, mem_fs: dict[str, str]) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        for pr in (10, 20):
-            ledger.observe_head(pr, f"b{pr}", f"sha{pr}")
-            ledger.record_attempt(pr, outcome="noop", stuck_reason="blocked")
-        result = format_stuck_summary(Path("/data"))
-        assert "#10" in result
-        assert "#20" in result
-
-    def test_no_reason_falls_back_gracefully(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        ledger = PRLedger(Path("/data"), max_attempts_per_head=1)
-        ledger.observe_head(5, "b", "sha1")
-        ledger.record_attempt(5, outcome="noop", stuck_reason="")
-        result = format_stuck_summary(Path("/data"), max_attempts_per_head=1)
-        assert "STUCK-PR" in result
-        assert "#5" in result
-        assert "reason unrecorded" in result
-
-    def test_reads_injected_backend_not_json(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        """An injected *backend* is the store that is read — a stuck entry
-        living only in the SQLite store surfaces even though no
-        ``pr_ledger.json`` exists under ``data_dir`` (the flag-on loop path)."""
-        backend = SqlitePRLedger(StateStore(":memory:"))
-        ledger = PRLedger(
-            Path("/data"), max_attempts_per_head=1, backend=backend,
-        )
-        ledger.observe_head(42, "b", "sha1")
-        ledger.record_attempt(42, outcome="noop", stuck_reason="merge-blocked")
-        assert "/data/pr_ledger.json" not in mem_fs
-
-        result = format_stuck_summary(
-            Path("/data"), max_attempts_per_head=1, backend=backend,
-        )
-        assert "STUCK-PR" in result
-        assert "#42" in result
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +710,6 @@ class TestPRLedgerOverSqliteBackend:
         assert entry is not None
         assert entry.stuck is True
         assert ledger.can_attempt(7) is False
-        assert [e.pr_number for e in ledger.stuck_entries()] == [7]
         assert ledger.known_branches() == {"b7"}
         assert ledger.evict_settled(7) is True
         assert ledger.get(7) is None

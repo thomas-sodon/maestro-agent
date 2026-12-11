@@ -14,7 +14,7 @@ reconciler :class:`Protocol`, a frozen :class:`ReconcileResult`, the
 :func:`reconcile_pr_settlement` driver, and the provenance ledger constant — it
 registers only :class:`SelfModelReconciler` (the self-model itself — the
 ``limitations_known`` entries, the ``[audit]``/``[limitation]``-prefixed
-``open_questions`` rows, and a sole-PR ``next_task_directive``) as the sole
+``open_questions`` rows) as the sole
 module-level :data:`RECONCILER_REGISTRY` entry, and adds five **agent-composed**
 reconcilers that cannot be constructed without agent context:
 :class:`EscalationStanddownReconciler` (the escalation-handoff standdowns),
@@ -24,7 +24,7 @@ which holds the agent-selected
 :class:`RemediationTrackerReconciler` (the per-PR remediation-tracker records),
 which holds the single long-lived ``MaestroAgent.remediation_tracker`` instance;
 the *record-only* :class:`SettledVerdictReconciler` (the window-independent
-settled-verdicts phantom-rule pre-filter — the one store this owner *writes*
+settled-verdicts orphaned-cure pre-filter — the one store this owner *writes*
 rather than clears), which holds the agent-selected
 :class:`~maestro.audit_checks_settlement.SettledVerdictsBackend`;
 :class:`StandDownVerdictReconciler` (the ``stand_down_verdicts`` suppression rows,
@@ -89,8 +89,8 @@ _SETTLEMENT_RECONCILIATIONS_LEDGER = "settlement_reconciliations.jsonl"
 class ReconcileResult:
     """One reconciler's outcome for a single settled PR.
 
-    Frozen so a reconciler cannot mutate its own verdict after returning it,
-    mirroring :class:`~maestro.task_gates.GateOutcome`. ``cleared`` records
+    Frozen so a reconciler cannot mutate its own verdict after returning it.
+    ``cleared`` records
     whether the reconciler actually *changed its store this pass* — a trace
     *removal* for the clearing reconcilers, a *recorded settlement* for the
     record-only :class:`SettledVerdictReconciler` — so a store that was already
@@ -212,16 +212,16 @@ class SelfModelReconciler:
 
     Owns exactly one PR-keyed store — the self-model (``self_model.json``): the
     ``limitations_known`` entries, the ``[audit]``/``[limitation]``-prefixed
-    ``open_questions`` rows, and a ``next_task_directive`` — and removes those of
+    ``open_questions`` rows — and removes those of
     its rows whose *sole* cited PR is the settled one by delegating the in-memory
     decision to :meth:`~maestro.consciousness.SelfModel.reconcile_settled_pr`
     (itself gated on ``truth.settled``, so a not-settled PR the caller's
     candidate set still names is never cleared). It persists only when that
     mutation reports a real change, so a recurring drive over an already-clean
     self-model reports ``cleared=False`` with no detail — a silent no-op the
-    driver records with no ledger row. Because the persist only *removes* rows or
-    clears the directive, :meth:`~maestro.consciousness.Consciousness.save_self_model`'s
-    cap and truncation enforcement can never be violated by this write.
+    driver records with no ledger row. Because the persist only *removes* rows,
+    :meth:`~maestro.consciousness.Consciousness.save_self_model`'s
+    cap enforcement can never be violated by this write.
     """
 
     #: Stable identifier recorded in each provenance ledger row.
@@ -232,21 +232,28 @@ class SelfModelReconciler:
     ) -> ReconcileResult:
         """Drop ``pr_number``'s sole-PR self-model rows when ``truth`` settled.
 
-        Loads the self-model under ``data_dir``, applies the pure in-memory
+        Probes the self-model under ``data_dir`` with the pure in-memory
         :meth:`~maestro.consciousness.SelfModel.reconcile_settled_pr`, and — only
-        when it reports a change — saves the shrunk model and returns
-        ``cleared=True`` with an operator-facing detail note. When nothing
+        when it reports a change — applies it again inside
+        :meth:`~maestro.consciousness.Consciousness.mutate_self_model` (one
+        write) and returns ``cleared=True`` with an operator-facing detail note. When nothing
         changed (a not-settled ``truth``, or no row whose sole cited PR is
         ``pr_number``) it neither writes nor reports a change.
         """
         consciousness = Consciousness(data_dir)
-        model = consciousness.load_self_model()
-        if not model.reconcile_settled_pr(pr_number, truth):
+        # Read-only probe first so a no-op drive (the common case, every
+        # audit cycle) makes no self-model write at all; a real eviction is
+        # then one ``mutate_self_model`` transaction over the re-read live
+        # model, so a concurrent writer's field is never reverted (#4754).
+        if not consciousness.load_self_model().reconcile_settled_pr(
+            pr_number, truth,
+        ):
             return ReconcileResult(cleared=False, detail=None)
-        consciousness.save_self_model(model)
-        return ReconcileResult(
-            cleared=True, detail="evicted settled-PR self-model rows",
+        cleared = consciousness.mutate_self_model(
+            lambda model: model.reconcile_settled_pr(pr_number, truth),
         )
+        detail = "evicted settled-PR self-model rows" if cleared else None
+        return ReconcileResult(cleared=cleared, detail=detail)
 
 
 class RemediationTrackerReconciler:
@@ -443,7 +450,7 @@ class SettledVerdictReconciler:
     trace, this one **writes** one. It owns exactly one PR-keyed store — the
     window-independent settled-verdicts pre-filter (read by
     :func:`~maestro.audit_checks_settlement.load_settled_prs`) that suppresses the
-    phantom-remediation audit rules once a PR has settled — and records the
+    orphaned-cure audit rule once a PR has settled — and records the
     settlement by delegating to :func:`~maestro.audit_checks_settlement.upsert_settled_pr`,
     which appends exactly one settle record and is itself settled-gated and
     idempotent (``False``, no append, when the PR is already effectively
@@ -671,8 +678,7 @@ def reconcile_pr_settlement(
 ) -> list[ReconcileResult]:
     """Drive every registered reconciler over one settled PR.
 
-    Iterates *registry* in order (mirroring
-    :func:`~maestro.task_gates.run_gate_chain`), calling each reconciler's
+    Iterates *registry* in order, calling each reconciler's
     :meth:`SettlementReconciler.reconcile`. A :class:`SettlementReconciliationRecord`
     — ``{pr_number, reconciler, cleared, detail, at_iteration}`` — is appended
     through the agent-selected *backend* (a JSONL sidecar by default, or the shared

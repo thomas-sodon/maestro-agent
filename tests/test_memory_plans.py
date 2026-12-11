@@ -1758,3 +1758,101 @@ def test_save_plan_after_partial_tail_keeps_new_plan(mem_fs: dict[str, str]) -> 
 
     mem.update_plan_status("p0", "approved")
     assert mem.get_plan("p1") is not None
+
+
+# ---------------------------------------------------------------------------
+# Unparseable-but-valid-JSON rows survive _save_all_plans rewrites
+# ---------------------------------------------------------------------------
+
+# A dict that is valid JSON but which ``_parse_plan_line`` returns ``None`` for
+# (empty ``plan_id``), so ``_load_all_plans`` drops it from the in-memory list.
+_GHOST_ROW = json.dumps({
+    "plan_id": "", "title": "ghost", "stage": "awakening",
+    "category": "capability", "rationale": "r", "proposed_changes": [],
+    "files_affected": [], "expected_impact": "", "status": "pending_review",
+})
+
+
+def _seed_with_ghost(
+    mem_fs: dict[str, str], mem: Memory, plan: EvolutionPlan,
+) -> str:
+    """Write *plan* then a trailing unparseable-but-valid-JSON ghost row."""
+    mem.save_evolution_plan(plan)
+    path = str(FAKE_DIR / "evolution_plans.jsonl")
+    assert _GHOST_ROW not in mem_fs[path]
+    return path
+
+
+def test_unparseable_valid_json_row_survives_update_plan_status(
+    mem_fs: dict[str, str],
+) -> None:
+    mem = _make_memory(mem_fs)
+    path = _seed_with_ghost(mem_fs, mem, _make_plan("real", status="pending_review"))
+    mem_fs[path] += _GHOST_ROW + "\n"
+
+    # Read still skips the ghost and logs it (criterion 5).
+    with patch("maestro.memory.logger") as log:
+        assert len(mem.get_all_plans()) == 1
+    assert any(
+        "Skipping corrupted plan record" in str(c.args[0])
+        for c in log.warning.call_args_list
+    )
+
+    mem.update_plan_status("real", "approved")
+
+    assert mem.get_plan("real") is not None
+    assert mem.get_plan("real").status == "approved"  # type: ignore[union-attr]
+    assert _GHOST_ROW + "\n" in mem_fs[path]
+
+
+def test_unparseable_valid_json_row_survives_refine_plan(
+    mem_fs: dict[str, str],
+) -> None:
+    mem = _make_memory(mem_fs)
+    path = _seed_with_ghost(mem_fs, mem, _make_plan("real", status="pending_review"))
+    mem_fs[path] += _GHOST_ROW + "\n"
+
+    assert mem.refine_plan("real", rationale="rewritten") is True
+
+    assert _GHOST_ROW + "\n" in mem_fs[path]
+
+
+def test_unparseable_valid_json_row_survives_mark_plan_obsolete(
+    mem_fs: dict[str, str],
+) -> None:
+    mem = _make_memory(mem_fs)
+    path = _seed_with_ghost(mem_fs, mem, _make_plan("real", status="pending_review"))
+    mem_fs[path] += _GHOST_ROW + "\n"
+
+    mem.mark_plan_obsolete("real", "no longer needed")
+
+    assert mem.get_plan("real").status == "obsolete"  # type: ignore[union-attr]
+    assert _GHOST_ROW + "\n" in mem_fs[path]
+
+
+def test_unparseable_valid_json_row_trailing_fragment_dropped(
+    mem_fs: dict[str, str],
+) -> None:
+    """A valid-JSON ghost survives but an unterminated invalid-JSON fragment is
+    dropped on rewrite, consistent with append_jsonl_row_locked (criterion 6)."""
+    mem = _make_memory(mem_fs)
+    path = _seed_with_ghost(mem_fs, mem, _make_plan("real", status="pending_review"))
+    fragment = '{"plan_id": "crashed", "title": "half'
+    mem_fs[path] += _GHOST_ROW + "\n" + fragment
+
+    mem.update_plan_status("real", "approved")
+
+    assert _GHOST_ROW + "\n" in mem_fs[path]
+    assert fragment not in mem_fs[path]
+
+
+def test_preserved_plan_rows_missing_file_is_empty(mem_fs: dict[str, str]) -> None:
+    mem = _make_memory(mem_fs)
+    assert mem._preserved_plan_rows() == []
+
+
+def test_preserved_plan_rows_skips_blank_lines(mem_fs: dict[str, str]) -> None:
+    mem = _make_memory(mem_fs)
+    path = str(FAKE_DIR / "evolution_plans.jsonl")
+    mem_fs[path] = "\n\n" + _GHOST_ROW + "\n\n"
+    assert mem._preserved_plan_rows() == [_GHOST_ROW]

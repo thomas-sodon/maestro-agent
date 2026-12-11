@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import string
 from typing import Any
 
 import pytest
@@ -21,25 +20,14 @@ from maestro.prompts.acceptance import (
 from maestro.prompts.curate_plan import CURATE_PLAN_PROMPT
 from maestro.prompts.defaults import (
     OBJECTIVE_PROMPT,
-    TASK_GENERATION_PROMPT,
-    TASK_GENERATION_PROMPT_EXTERNAL,
+    PLAN_SCOPE_REQUIREMENT,
     claude_md_guidance,
     select_objective_prompt,
-    select_task_generation_prompt,
-)
-from maestro.prompts.reflection import (
-    PREDICTION_REQUIREMENT,
-    REFLECTION_CONFIDENCE_MARKER,
-    REFLECTION_LOSS_CONDITION_MARKER,
-    REFLECTION_PREDICTION_MARKER,
-    format_prediction_requirement,
 )
 from maestro.prompts.remediation import (
     MERGE_TRUTH_FIRST_PREAMBLE,
     merge_truth_first_preamble,
 )
-from maestro.reflection_retrieval import READ_ONLY_REFLECTION_TOOLS
-from maestro.self_calibration import LOSS_CONDITION_GRAMMAR
 from maestro.types import (
     ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
     ACCEPTANCE_CRITERIA_MAX_ITEMS,
@@ -108,215 +96,6 @@ def test_claude_md_guidance_default_flag_off_carries_no_mandate():
     default = claude_md_guidance(Config().require_claude_md_update)
     assert default == claude_md_guidance(False)
     assert "REQUIREMENT: Every evolution MUST" not in default
-
-
-def test_format_prediction_requirement_flag_off_is_identical():
-    """Flag-off returns ``PREDICTION_REQUIREMENT`` by identity (byte-identical).
-
-    Proposal 129 flag-off guard, mirroring
-    ``test_claude_md_guidance_default_flag_off_carries_no_mandate``: the off-path
-    must be the unchanged constant so the rendered priced-reflection prompt is
-    byte-identical to before, and no self-calibration machinery leaks into it.
-    """
-    off = format_prediction_requirement(self_calibration_enabled=False)
-    assert off == PREDICTION_REQUIREMENT
-    assert REFLECTION_CONFIDENCE_MARKER not in off
-    for line in LOSS_CONDITION_GRAMMAR:
-        assert line not in off
-
-
-def test_format_prediction_requirement_flag_on_carries_grammar_and_confidence():
-    """Flag-on keeps the falsifiable framing, quotes every grammar line, and
-    mandates ``CONFIDENCE:`` before the two markers so the stream cannot truncate
-    it."""
-    on = format_prediction_requirement(self_calibration_enabled=True)
-    assert on != PREDICTION_REQUIREMENT
-    assert "pre-registered, falsifiable prediction" in on
-    assert REFLECTION_CONFIDENCE_MARKER in on
-    for line in LOSS_CONDITION_GRAMMAR:
-        assert line in on
-    confidence_at = on.index(REFLECTION_CONFIDENCE_MARKER)
-    prediction_at = on.index(REFLECTION_PREDICTION_MARKER)
-    loss_at = on.index(REFLECTION_LOSS_CONDITION_MARKER)
-    assert confidence_at < prediction_at < loss_at
-
-
-@pytest.mark.parametrize("self_calibration_enabled", [False, True])
-def test_format_prediction_requirement_grounded_off_is_base_variant(
-    self_calibration_enabled: bool,
-) -> None:
-    """Proposal 132 step 5 flag-off guard: with ``grounded_reflection_active``
-    omitted (its default ``False``), the selected base variant is returned
-    unchanged for *both* self-calibration states — no read-only tool names, no
-    ``Bash``/shell steering leak in, so the rendered prompt stays byte-identical to
-    today's on every flag-off path.
-    """
-    base = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-    )
-    grounded_off = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-        grounded_reflection_active=False,
-    )
-    assert grounded_off == base
-    assert "Bash" not in grounded_off
-    for tool in READ_ONLY_REFLECTION_TOOLS:
-        assert tool not in grounded_off
-
-
-@pytest.mark.parametrize("self_calibration_enabled", [False, True])
-def test_format_prediction_requirement_grounded_on_names_tools_and_forbids_bash(
-    self_calibration_enabled: bool,
-) -> None:
-    """Proposal 132 step 5 flag-on: the steering preamble names every allowlisted
-    read-only tool, forbids ``Bash``/shell, composes with either self-calibration
-    state (the base block — grammar lines included when on — is preserved intact at
-    the end), and precedes the trailing ``PREDICTION:`` / ``LOSS CONDITION:``
-    markers so the streaming early-exit contract is untouched.
-    """
-    base = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-    )
-    on = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-        grounded_reflection_active=True,
-    )
-    # Steering is prepended: the whole base variant survives at the tail.
-    assert on != base
-    assert on.endswith(base)
-    # Every allowlisted read-only tool is enumerated for orientation.
-    assert len(READ_ONLY_REFLECTION_TOOLS) > 0
-    for tool in READ_ONLY_REFLECTION_TOOLS:
-        assert tool in on
-    # The no-shell warning is present.
-    assert "Bash" in on
-    assert "no shell" in on
-    # The steering sits before the trailing marker lines.
-    steering_at = on.index("read-only tools")
-    prediction_at = on.index(REFLECTION_PREDICTION_MARKER)
-    loss_at = on.index(REFLECTION_LOSS_CONDITION_MARKER)
-    assert steering_at < prediction_at
-    assert steering_at < loss_at
-    # The self-calibration grammar is still carried when that flag is on.
-    if self_calibration_enabled:
-        for line in LOSS_CONDITION_GRAMMAR:
-            assert line in on
-
-
-@pytest.mark.parametrize("self_calibration_enabled", [False, True])
-def test_format_prediction_requirement_banned_empty_is_base(
-    self_calibration_enabled: bool,
-) -> None:
-    """Stale-repeat guard flag-off proxy: an empty banned set is byte-identical.
-
-    The upstream flag-off path passes an empty banned set, so the rendered
-    requirement must equal the set-omitted base for both self-calibration states
-    — no "do not reuse" block leaks in.
-    """
-    base = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-    )
-    empty = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-        banned_loss_conditions=(),
-    )
-    assert empty == base
-    assert "do not reuse" not in empty.lower()
-
-
-@pytest.mark.parametrize("self_calibration_enabled", [False, True])
-def test_format_prediction_requirement_banned_set_names_each_string(
-    self_calibration_enabled: bool,
-) -> None:
-    """A non-empty banned set renders a block naming every banned loss condition.
-
-    The block is prepended before the trailing ``PREDICTION:`` / ``LOSS
-    CONDITION:`` markers so the streaming early-exit contract is untouched, and it
-    composes with either self-calibration state (the base variant survives at the
-    tail).
-    """
-    base = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-    )
-    banned = ["pr #10 settles within 5 cycles", "gate wip_primacy does not fire"]
-    on = format_prediction_requirement(
-        self_calibration_enabled=self_calibration_enabled,
-        banned_loss_conditions=banned,
-    )
-    assert on != base
-    assert on.endswith(base)
-    assert "do not reuse" in on.lower()
-    for text in banned:
-        assert text in on
-    # The ban block precedes the trailing marker lines.
-    ban_at = on.lower().index("do not reuse")
-    assert ban_at < on.index(REFLECTION_PREDICTION_MARKER)
-    assert ban_at < on.index(REFLECTION_LOSS_CONDITION_MARKER)
-
-
-def test_task_generation_prompt_has_format_fields():
-    """TASK_GENERATION_PROMPT must have the expected format fields."""
-    for field in ("open_questions", "recent_tasks", "next_task_directive"):
-        assert f"{{{field}}}" in TASK_GENERATION_PROMPT, (
-            f"TASK_GENERATION_PROMPT missing format field '{field}'"
-        )
-
-
-def test_task_generation_prompt_acceptance_criteria_default_is_accurate():
-    """The prompt must accurately describe the runtime default for
-    acceptance_criteria. QueuedTask.acceptance_criteria is typed
-    `list[str] | None` and defaults to None, not an empty list — so the
-    prompt language must not claim the default is an empty list.
-    """
-    assert "defaults to an empty list" not in TASK_GENERATION_PROMPT
-    assert "absent/null" in TASK_GENERATION_PROMPT
-
-
-def _format_fields(template: str) -> set[str]:
-    """Return the named ``{field}`` replacement fields in *template*.
-
-    ``string.Formatter().parse`` treats ``{{``/``}}`` as literal braces (so the
-    JSON-schema block is not mistaken for fields) and yields the real
-    replacement-field names.
-    """
-    return {
-        name
-        for _, name, _, _ in string.Formatter().parse(template)
-        if name is not None
-    }
-
-
-def test_external_task_generation_carries_all_self_fields_plus_target_repo():
-    """Proposal 107: the external curator variant preserves every format field
-    the self one interpolates, and adds ``{target_repo}`` (absent from self)."""
-    self_fields = _format_fields(TASK_GENERATION_PROMPT)
-    ext_fields = _format_fields(TASK_GENERATION_PROMPT_EXTERNAL)
-    assert self_fields <= ext_fields, (
-        f"external variant dropped fields: {self_fields - ext_fields}"
-    )
-    assert "target_repo" in ext_fields
-    assert "target_repo" not in self_fields
-
-
-def test_select_prompts_default_to_self_constants():
-    """``self_evolution`` selectors return the self constants byte-for-byte,
-    mirroring the ``claude_md_guidance`` default guard (``==``, since a sibling
-    test reloads the module and rebinds the constant objects)."""
-    assert select_task_generation_prompt("self_evolution") == TASK_GENERATION_PROMPT
-
-
-def test_select_prompts_external_variants_substitute_repo():
-    """The ``external_delivery`` selector returns the external variant."""
-    assert (
-        select_task_generation_prompt("external_delivery")
-        == TASK_GENERATION_PROMPT_EXTERNAL
-    )
-
-
-def test_external_variants_drop_self_language():
-    """The external variant drops the self-referential framing phrases."""
-    for banned in ("for yourself", "your own evolution", "self-modification"):
-        assert banned not in TASK_GENERATION_PROMPT_EXTERNAL
 
 
 def test_curate_plan_prompt_has_format_fields():
@@ -935,3 +714,16 @@ def test_remediation_prompt_omits_over_cap_criteria_without_raising() -> None:
 
 def test_select_objective_prompt_returns_objective() -> None:
     assert select_objective_prompt() == OBJECTIVE_PROMPT
+
+
+def test_plan_scope_requirement_names_every_files_affected_path() -> None:
+    """The shared block keeps the verb rule and names every files_affected path."""
+    assert PLAN_SCOPE_REQUIREMENT.startswith("PLAN-SCOPE REQUIREMENT:")
+    assert "test, verify, check, validate, or confirm" in PLAN_SCOPE_REQUIREMENT
+    assert (
+        "Verify the updated section accurately reflects the implementation."
+        in PLAN_SCOPE_REQUIREMENT
+    )
+    assert "Every path in files_affected" in PLAN_SCOPE_REQUIREMENT
+    assert "test files included" in PLAN_SCOPE_REQUIREMENT
+    assert "exact path" in PLAN_SCOPE_REQUIREMENT

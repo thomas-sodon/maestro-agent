@@ -1,0 +1,27 @@
+{
+  "id": "A1_mint_happy_path",
+  "tier": "A",
+  "caller": "mint",
+  "k": 5,
+  "need": 3,
+  "max_usd": 20.0,
+  "input": {
+    "fuel": "operator",
+    "issue_number": 9101,
+    "title": "maestro:capability \u2014 `maestro plan-validity --json` carries no computed-at stamp",
+    "body": "The JSON payload `report_payload` in maestro/planning/plan_validity_report.py builds for `maestro plan-validity --json` has no field saying when it was computed, so two saved reports cannot be ordered without their file times. Add a computed-at timestamp to the payload and test it.",
+    "primary_file": "maestro/planning/plan_validity_report.py",
+    "max_usd_per_repeat": 4.0
+  },
+  "oracles": [
+    "validity_v4_v6_ok",
+    "status_pending_review",
+    "cost_at_most",
+    "primary_file_named"
+  ],
+  "every": [
+    "validity_v4_v6_ok",
+    "status_pending_review",
+    "cost_at_most"
+  ]
+}

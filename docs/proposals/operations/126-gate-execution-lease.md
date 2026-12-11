@@ -44,7 +44,7 @@ load at exactly the moment the box is saturated**. The mitigation is an
 amplifier.
 
 This is not the same concern as proposal 125. 125 partitions the host *between*
-workload classes and explicitly records `devshell` as "the victim, not the
+workload classes and explicitly records `cloudcli` as "the victim, not the
 cause," bounding it with systemd `CPUWeight` / `MemoryMax` drop-ins. A cgroup
 bound caps the blast radius; it does not teach the gate runner that other runs
 exist — under 125 alone the same five runs would still start simultaneously and
@@ -66,7 +66,7 @@ full run.
 
 ## Production Evidence
 
-Live loop state (`$DATA_DIR` = `/opt/maestro/data`, read-only) is
+Live loop state (`$DATA_DIR` = `/home/maestro/maestro/data`, read-only) is
 **thin for this class and deliberately not leaned on**: the hot
 `task_history.jsonl` holds 33 rows (25 `partial` / 8 `success`) with one
 `timeout` and one `cov-fail-under` keyword hit — the harm here lands on the
@@ -202,7 +202,7 @@ own terms), and 5 and 6 stay as-is.
   `CUTOVER_FLAGS`) — the four-stage flag lifecycle every behaviour change here
   gates behind, with a dated `review_by`.
 - `docs/proposals/operations/125-ci-off-host-blacksmith-and-deploy-architecture.md`
-  — Decision row D records "Move `devshell`: Rejected — moves the victim, not the
+  — Decision row D records "Move `cloudcli`: Rejected — moves the victim, not the
   cause," and Out of scope defers resizing the host. 125 bounds this tier from
   the outside; it never touches what the tier's own tooling requests.
 
@@ -537,7 +537,7 @@ higher ceiling for the same collapse.
   `--cov-fail-under=100` and would require running the local gate `--no-cov`,
   making CI the sole coverage authority. That is a real trust-model change
   deserving its own proposal, not a rider on a scheduling fix.
-- **systemd `CPUWeight` / `MemoryMax` bounding of `devshell.service`.** Owned by
+- **systemd `CPUWeight` / `MemoryMax` bounding of `cloudcli.service`.** Owned by
   proposal 125 Phase A. Complementary: cgroup bounds cap the blast radius, the
   lease prevents the collision.
 - **Resizing the production host.** An operator decision, scoped out by 125 as

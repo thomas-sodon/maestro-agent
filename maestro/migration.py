@@ -9,8 +9,10 @@ exactly the bytes the next read produces anyway.  Normalisation therefore
 happens lazily, when each state file is next loaded — there is no eager rewrite
 sweep.
 
-Four genuine, data-*moving* steps run unconditionally on every call (they are
-idempotent no-ops when there is nothing to do): the plan-content-hash backfill,
+Five genuine, data-*moving* steps run unconditionally on every call (they are
+idempotent no-ops when there is nothing to do): the one-shot carry of the
+request queues and loop counters out of ``self_model.json`` into
+``loop_state.json`` (which also seeds that file), the plan-content-hash backfill,
 the default-limitation seeder, the one-shot move of leaked test-fixture
 cost rows (``cost_tracking.LEAK_FENCE``) to ``cost_samples.cold.leak.jsonl``,
 and the one-shot carry of the gap ledgers out of a retired ``charter.db``.
@@ -30,14 +32,17 @@ from maestro.cost_tracking import LEAK_COLD_FILENAME, LEAK_FENCE, _as_utc
 from maestro.fileutil import atomic_write, file_lock
 from maestro.gap_store import GAP_DB_FILENAME, carry_legacy_gap_rows
 from maestro.journal import JournalEntry
+from maestro.loop_state import (
+    LOOP_STATE_FILENAME,
+    LoopState,
+    carry_legacy_loop_state,
+)
 from maestro.memory import (
-    ArtifactReview,
     DocumentRecord,
     EvolutionPlan,
     EvolutionProposal,
     Memory,
     PlanStep,
-    PublicationProposal,
     QuestionResolution,
     RejectionRecord,
     TaskRecord,
@@ -61,26 +66,24 @@ _TRACKED_CLASSES: tuple[type, ...] = (
     Message,
     VersionRecord,
     RejectionRecord,
-    ArtifactReview,
-    PublicationProposal,
     DocumentRecord,
     QuestionResolution,
     QueuedTask,
     EvolutionProposal,
     PRLedgerEntry,
+    LoopState,
 )
 
 # State files that indicate existing persistent data.
 _STATE_FILES: tuple[str, ...] = (
     "self_model.json",
+    LOOP_STATE_FILENAME,
     "journal.jsonl",
     "task_history.jsonl",
     "evolution_plans.jsonl",
     "messages.jsonl",
     "version_archive.jsonl",
     "rejection_history.jsonl",
-    "artifact_reviews.jsonl",
-    "publication_proposals.jsonl",
     "document_records.jsonl",
     "question_resolutions.jsonl",
     "self_model_archive.jsonl",
@@ -318,16 +321,19 @@ def ensure_schema(memory_dir: Path, *, sqlite_state_enabled: bool = False) -> bo
     returns ``True``. The ``-> bool`` signature is retained for the callers and
     tests that assert ``ensure_schema(...) is True``.
 
-    :func:`migrate_backfill_hashes`, :func:`_seed_self_model`,
+    :func:`maestro.loop_state.carry_legacy_loop_state` (first, so the self-model
+    saves of the later steps cannot erase the legacy keys before they are
+    carried), :func:`migrate_backfill_hashes`, :func:`_seed_self_model`,
     :func:`move_leak_cost_samples` and
     :func:`maestro.gap_store.carry_legacy_gap_rows` are invoked on **every**
-    call, not only on fingerprint-mismatch paths. They are the four genuine
+    call, not only on fingerprint-mismatch paths. They are the five genuine
     data-*moving* steps (the gap carry runs only while a retired
     ``charter.db`` remains; the leak move rewrites only while a fenced row
     remains hot): the hash
     backfill only rewrites when a row lacks its ``plan_content_hash``; the seeder only re-saves when a catalog
     entry is not yet in ``seeded_limitations``. The steady-state cost is a
-    handful of ``exists`` checks, one self-model read with no write, and the
+    handful of ``exists`` checks, the carry's raw self-model and loop-state
+    reads, one more self-model read with no write, and the
     leak move's prescan, which JSON- and timestamp-parses the pre-cutoff
     prefix of ``cost_samples.jsonl`` on every call (that prefix stays hot
     until archived, so the scan is linear in it).
@@ -364,6 +370,8 @@ def ensure_schema(memory_dir: Path, *, sqlite_state_enabled: bool = False) -> bo
         )
         _write_fingerprint(memory_dir)
 
+    if carry_legacy_loop_state(memory_dir):
+        logger.info("Carried legacy loop state into %s", LOOP_STATE_FILENAME)
     migrate_backfill_hashes(memory_dir)
     _seed_self_model(memory_dir)
     move_leak_cost_samples(memory_dir, sqlite_state_enabled=sqlite_state_enabled)

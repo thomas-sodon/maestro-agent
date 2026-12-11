@@ -22,6 +22,8 @@ from maestro.memory import (
 from maestro.notifications.base import NotifierTransportError
 from maestro.plan_feedback import (
     FEEDBACK_ENTRIES_MAX_CHARS,
+    FEEDBACK_MALFORMED_REFUSAL,
+    FEEDBACK_REFUSAL_MAX_CHARS,
     FEEDBACK_RESPONSE_MAX_CHARS,
     FEEDBACK_TEXT_MAX_CHARS,
     FEEDBACK_UNSERVICEABLE_RESPONSE,
@@ -41,6 +43,7 @@ from maestro.types import (
     ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
     ACCEPTANCE_CRITERIA_MAX_ITEMS,
 )
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import _make_curate_engine, _seed_pending_plan
 
 
@@ -70,7 +73,7 @@ async def _curate(e: Any, result: QueryResult | Any) -> tuple[bool, AsyncMock]:
     mock_q = AsyncMock(side_effect=result) if callable(result) else AsyncMock(
         return_value=result,
     )
-    with patch("maestro.evolution.query", mock_q):
+    with patch_evolution_calls(mock_q):
         outcome = await e.curate_pending_plans()
     return outcome, mock_q
 
@@ -177,6 +180,15 @@ async def test_refine_with_feedback(mem_fs: dict[str, str]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_feedback_refine_is_reviewer_requested(mem_fs: dict[str, str]) -> None:
+    e, _m, _n, _plan = _setup(mem_fs)
+    spy = AsyncMock(return_value=True)
+    with patch.object(e, "_apply_curate_refine", spy):
+        await _curate(e, _verdict(action="refine", rationale="r2", response="ok"))
+    assert spy.await_args.kwargs["reviewer_requested"] is True
+
+
+@pytest.mark.asyncio
 async def test_files_affected_only_refine_addresses_feedback(
     mem_fs: dict[str, str],
 ) -> None:
@@ -228,7 +240,7 @@ async def test_obsolete_downgraded_to_keep(mem_fs: dict[str, str]) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response", [
-    None, "", "   ", 7, "x" * (FEEDBACK_RESPONSE_MAX_CHARS + 1),
+    None, "", "   ", 7,
 ])
 async def test_missing_or_bad_response_counts_attempt(
     mem_fs: dict[str, str], response: object,
@@ -244,6 +256,77 @@ async def test_missing_or_bad_response_counts_attempt(
     assert after.rationale == plan.rationale
     assert after.reviewer_feedback[0].addressed_at is None
     assert after.reviewer_feedback[0].curate_attempts == 1
+    notifier.notify.assert_not_awaited()
+
+
+_CLIP_LOGGER = "maestro.plan_feedback_curation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["refine", "keep"])
+async def test_overlong_response_clipped_not_discarded(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture, action: str,
+) -> None:
+    e, m, notifier, _plan = _setup(mem_fs)
+    response = "r" * (FEEDBACK_RESPONSE_MAX_CHARS + 8)
+    data: dict[str, Any] = {"action": action, "response": response}
+    if action == "refine":
+        data["acceptance_criteria"] = ["A test asserts the hit"]
+    caplog.set_level("INFO", logger=_CLIP_LOGGER)
+    out, _q = await _curate(e, _verdict(**data))
+    expected = action == "refine"
+    assert out is expected
+    clipped = "r" * (FEEDBACK_RESPONSE_MAX_CHARS - 1) + "\u2026"
+    entry = _feedback(m)[0]
+    assert entry.response == clipped
+    assert len(entry.response) == FEEDBACK_RESPONSE_MAX_CHARS
+    assert entry.addressed_at is not None
+    assert entry.curate_attempts == 0
+    assert clipped in notifier.notify.call_args.args[0]
+    records = [r for r in caplog.records if r.name == _CLIP_LOGGER]
+    clip_records = [r for r in records if "clipped" in r.getMessage()]
+    assert len(clip_records) == 1
+    assert clip_records[0].levelname == "INFO"
+    assert "cp1" in clip_records[0].getMessage()
+    assert str(FEEDBACK_RESPONSE_MAX_CHARS + 8) in clip_records[0].getMessage()
+    malformed = [r for r in records if "malformed feedback verdict" in r.getMessage()]
+    assert malformed == []
+
+
+@pytest.mark.asyncio
+async def test_response_at_cap_and_padded_not_clipped(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    e, m, _n, _plan = _setup(mem_fs)
+    caplog.set_level("INFO", logger=_CLIP_LOGGER)
+    padded = "  " + "r" * FEEDBACK_RESPONSE_MAX_CHARS + "  "
+    await _curate(e, _verdict(action="keep", response=padded))
+    assert _feedback(m)[0].response == "r" * FEEDBACK_RESPONSE_MAX_CHARS
+    clip_records = [
+        r for r in caplog.records
+        if r.name == _CLIP_LOGGER and "clipped" in r.getMessage()
+    ]
+    assert clip_records == []
+
+
+@pytest.mark.asyncio
+async def test_overcap_criterion_still_refuses_with_overlong_response(
+    mem_fs: dict[str, str],
+) -> None:
+    e, m, notifier, plan = _setup(mem_fs)
+    out, _q = await _curate(e, _verdict(
+        action="refine",
+        acceptance_criteria=["c" * (ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS + 1)],
+        response="r" * (FEEDBACK_RESPONSE_MAX_CHARS + 8),
+    ))
+    assert out is False
+    after = m.get_plan("cp1")
+    assert after is not None
+    assert after.plan_content_hash == plan.plan_content_hash
+    assert after.acceptance_criteria == plan.acceptance_criteria
+    entry = after.reviewer_feedback[0]
+    assert entry.addressed_at is None
+    assert entry.curate_attempts == 1
     notifier.notify.assert_not_awaited()
 
 
@@ -327,6 +410,102 @@ async def test_invalid_refine_field_counts_attempt(
     assert entry.addressed_at is None
     assert entry.curate_attempts == 1
     notifier.notify.assert_not_awaited()
+    assert entry.last_refusal is not None
+    assert entry.last_refusal.startswith("invalid refine field: ")
+    assert len(entry.last_refusal) > len("invalid refine field: ")
+    assert len(entry.last_refusal) <= FEEDBACK_REFUSAL_MAX_CHARS
+
+
+# ── refusal feedback ────────────────────────────────────────────────
+
+
+_OVERCAP_LEN = ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS + 54
+_OVERCAP_REASON = (
+    f"acceptance_criteria[0] is {_OVERCAP_LEN} chars, "
+    f"over the {ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS}-char cap"
+)
+
+
+def _overcap_refine() -> QueryResult:
+    return _verdict(
+        action="refine", acceptance_criteria=["c" * _OVERCAP_LEN],
+        response="Tightened.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_cap_refusal_reason_persisted(mem_fs: dict[str, str]) -> None:
+    e, m, _n, _plan = _setup(mem_fs)
+    out, _q = await _curate(e, _overcap_refine())
+    assert out is False
+    entry = _feedback(m)[0]
+    assert entry.last_refusal == _OVERCAP_REASON
+    assert entry.curate_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_refusal_rendered_on_next_attempt(mem_fs: dict[str, str]) -> None:
+    e, _m, _n, _plan = _setup(mem_fs)
+    await _curate(e, _overcap_refine())
+    _out, mock_q = await _curate(e, _verdict(action="keep", response="ok"))
+    prompt = mock_q.call_args.kwargs["prompt"]
+    assert "Your previous reply was refused: acceptance_criteria[0] is" in prompt
+    assert "Fix that and reply again." in prompt
+
+
+@pytest.mark.asyncio
+async def test_refusal_line_absent_when_none(mem_fs: dict[str, str]) -> None:
+    e, _m, _n, _plan = _setup(mem_fs)
+    _out, mock_q = await _curate(e, _verdict(action="keep", response="ok"))
+    prompt = mock_q.call_args.kwargs["prompt"]
+    assert "Your previous reply was refused" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_malformed_verdict_records_generic_reason(
+    mem_fs: dict[str, str],
+) -> None:
+    e, m, _n, _plan = _setup(mem_fs)
+    await _curate(e, QueryResult(response="garbage"))
+    assert _feedback(m)[0].last_refusal == FEEDBACK_MALFORMED_REFUSAL
+
+
+@pytest.mark.asyncio
+async def test_no_writable_field_refine_records_reason(
+    mem_fs: dict[str, str],
+) -> None:
+    e, m, _n, plan = _setup(mem_fs)
+    await _curate(e, _verdict(
+        action="refine", acceptance_criteria=list(plan.acceptance_criteria),
+        response="Unchanged.",
+    ))
+    entry = _feedback(m)[0]
+    assert entry.last_refusal == "refine changed no writable field"
+    assert entry.curate_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_refine_false_without_reason_records_fallback(
+    mem_fs: dict[str, str],
+) -> None:
+    e, m, _n, _plan = _setup(mem_fs)
+    with patch.object(e, "_apply_curate_refine", AsyncMock(return_value=False)):
+        await _curate(e, _verdict(action="refine", rationale="r2", response="ok"))
+    assert _feedback(m)[0].last_refusal == "refine did not land"
+
+
+@pytest.mark.asyncio
+async def test_successful_refine_after_refusal_addresses_entry(
+    mem_fs: dict[str, str],
+) -> None:
+    e, m, _n, _plan = _setup(mem_fs)
+    await _curate(e, _overcap_refine())
+    out, _q = await _curate(e, _verdict(
+        action="refine", acceptance_criteria=["A test asserts the hit"],
+        response="Shortened.",
+    ))
+    assert out is True
+    assert _feedback(m)[0].addressed_at is not None
 
 
 @pytest.mark.asyncio
@@ -428,6 +607,23 @@ def test_section_within_cap(mem_fs: dict[str, str]) -> None:
     assert section.count("y" * FEEDBACK_TEXT_MAX_CHARS) == MAX_UNADDRESSED_FEEDBACK
 
 
+def test_section_within_cap_with_refusals(mem_fs: dict[str, str]) -> None:
+    _e, _m, _n, plan = _setup(mem_fs, feedback=False)
+    refusal = "z" * FEEDBACK_REFUSAL_MAX_CHARS
+    entries = [
+        PlanFeedback(
+            feedback_id=str(i), text="y" * FEEDBACK_TEXT_MAX_CHARS,
+            submitted_at="2026-10-03T00:00:00+00:00", content_hash_seen="dead",
+            last_refusal=refusal,
+        )
+        for i in range(MAX_UNADDRESSED_FEEDBACK + 1)
+    ]
+    section = render_feedback_section(plan, entries)
+    assert len(section) <= len(CURATE_FEEDBACK_SECTION) + FEEDBACK_ENTRIES_MAX_CHARS
+    assert section.count("y" * FEEDBACK_TEXT_MAX_CHARS) == MAX_UNADDRESSED_FEEDBACK
+    assert section.count(refusal) == MAX_UNADDRESSED_FEEDBACK
+
+
 def test_section_caps_oversized_timestamp(mem_fs: dict[str, str]) -> None:
     _e, _m, _n, plan = _setup(mem_fs, feedback=False)
     entries = [
@@ -464,6 +660,34 @@ def test_record_attempt_increments_only_given_unaddressed(
     assert after_second.curate_attempts == 0
     assert m.mark_feedback_addressed("cp1", [first.feedback_id], "done")
     assert m.record_feedback_attempt("cp1", [first.feedback_id]) == {}
+
+
+def test_record_attempt_stores_refusal_on_given_unaddressed(
+    mem_fs: dict[str, str],
+) -> None:
+    _e, m, _n, plan = _setup(mem_fs)
+    for text in ("second", "third"):
+        assert m.add_plan_feedback(
+            "cp1", text, source="dashboard",
+            content_hash_seen=plan.plan_content_hash,
+        )
+    first, _second, third = _feedback(m)
+    assert m.mark_feedback_addressed("cp1", [third.feedback_id], "done")
+    assert m.record_feedback_attempt(
+        "cp1", [first.feedback_id, third.feedback_id], refusal="x",
+    ) == {first.feedback_id: 1}
+    after_first, after_second, after_third = _feedback(m)
+    assert after_first.last_refusal == "x"
+    assert after_second.last_refusal is None
+    assert after_third.last_refusal is None
+    assert m.record_feedback_attempt(
+        "cp1", [first.feedback_id], refusal="r" * (FEEDBACK_REFUSAL_MAX_CHARS + 9),
+    ) == {first.feedback_id: 2}
+    assert _feedback(m)[0].last_refusal == "r" * FEEDBACK_REFUSAL_MAX_CHARS
+    assert m.record_feedback_attempt("cp1", [first.feedback_id]) == {
+        first.feedback_id: 3,
+    }
+    assert _feedback(m)[0].last_refusal is None
 
 
 def test_record_attempt_refuses_non_pending_and_missing(
@@ -509,3 +733,12 @@ async def test_malformed_feedback_reserved_until_release_then_skipped(
         await _curate(e, QueryResult(response="garbage"))
     assert _feedback(m)[0].addressed_at is not None
     assert select_curation_target(m.get_all_plans(), prioritize_feedback=True) is None
+
+
+def test_feedback_section_forbids_narrated_tool_calls() -> None:
+    """2026-12-07, plan e915a6dbcbb6: a tool-less curator wrote three
+    "Tool call: Read ..." replies instead of the JSON verdict, so every
+    attempt on the feedback was spent unparsed. The section must say that
+    prose tool calls are discarded and how to answer without reading code."""
+    assert "Never write out a tool call" in CURATE_FEEDBACK_SECTION
+    assert "apply it as written or keep the plan" in CURATE_FEEDBACK_SECTION

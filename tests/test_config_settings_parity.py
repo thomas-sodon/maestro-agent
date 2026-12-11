@@ -64,6 +64,9 @@ _BASE_PATH = str(_CONFIG_DIR / "maestro.toml")
 #: ``loop_interval``; each test asserts ``_BASE_TOML.count(...) == 1`` — the guard
 #: ``tests/test_config.py`` uses — so a future collision fails loud, not silent.
 _LOOP_INTERVAL_NEEDLE = "[loop]\ninterval = 60"
+#: The sole ``_NumericFloat`` field a parity loading test retargets onto after
+#: ``[timeouts] shutdown`` was removed — ``[loop] curate_min_plan_age_hours``.
+_CURATE_AGE_NEEDLE = "curate_min_plan_age_hours = 0.0"
 
 
 def _seed_base(mem_fs: dict[str, str]) -> None:
@@ -108,7 +111,7 @@ class TestParity:
         mem_fs[str(_CONFIG_DIR / "maestro.parity.toml")] = (
             '[github]\nrepo = "owner/repo"\nreviewer = "rev"\n'
             "[loop]\ninterval = 120\nbudget_rate_window_hours = 2\n"
-            '[sdk]\nartifact_review_provider = "openai"\n'
+            '[sdk]\nrejection_provider = "openai"\n'
             "[sdk.cli_paced]\nstream_idle_timeout_seconds = 180\nmean_key_ms = 90\n"
             'cols = 100\nprobe_metrics_enabled = true\nprobe_metrics_every = 3\n'
             'marker_pack = "none"\n'
@@ -118,7 +121,7 @@ class TestParity:
         shadow = build_config_via_pydantic(_CONFIG_DIR, env_name="parity")
         assert legacy == shadow
         # Spot-check the non-flat + coercion outcomes the parity assertion covers.
-        assert shadow.sdk_phase_providers == {"artifact_review": "openai"}
+        assert shadow.sdk_phase_providers == {"rejection": "openai"}
         assert shadow.telegram_chat_id is None
         assert shadow.telegram_bot_token == "bot-token"
         assert shadow.github_repo == "owner/repo"
@@ -145,13 +148,7 @@ class TestParity:
             "pending_plan_cluster_threshold = 7\n"
             "pending_cluster_threshold = 0.99\n"
             "pending_cluster_max = 9\n"
-            "pending_cluster_sweep_enabled = false\n"
-            "restatement_sweep_enabled = false\n"
-            "restatement_concept_key_enabled = true\n"
-            "pending_plan_submit_block_threshold = 11\n"
-            "quiet_skip_enabled = false\n"
             "executor_loop_detect_repeats = 9\n"
-            "plan_review_expiry_days = 45\n"
             "[sdk]\n"
             "warning_hold_threshold = 8\n"
             "warning_hold_probe_interval = 120\n"
@@ -167,13 +164,7 @@ class TestParity:
             "loop_pending_plan_cluster_threshold": 7,
             "loop_pending_cluster_threshold": 0.99,
             "loop_pending_cluster_max": 9,
-            "loop_pending_cluster_sweep_enabled": False,
-            "loop_restatement_sweep_enabled": False,
-            "loop_restatement_concept_key_enabled": True,
-            "loop_pending_plan_submit_block_threshold": 11,
-            "quiet_skip_enabled": False,
             "executor_loop_detect_repeats": 9,
-            "loop_plan_review_expiry_days": 45,
             "sdk_warning_hold_threshold": 8,
             "sdk_warning_hold_probe_interval": 120,
         }
@@ -262,11 +253,11 @@ class TestPhaseProviderParsing:
             {
                 "provider": "anthropic",  # base key -> skipped
                 "max_concurrent_queries": 2,  # non-provider -> skipped
-                "artifact_review_provider": "openai",
+                "rejection_provider": "openai",
                 "bogus_provider": "x",  # kept: the cross-field check rejects it
             }
         )
-        assert result == {"artifact_review": "openai", "bogus": "x"}
+        assert result == {"rejection": "openai", "bogus": "x"}
 
     def test_no_providers_returns_empty(self) -> None:
         assert _parse_phase_providers({"provider": "anthropic"}) == {}
@@ -400,7 +391,6 @@ class TestConstraintRejects:
         with pytest.raises(ValidationError, match="must be one of"):
             cs._WorkSettings(
                 focus_profile="bad",
-                task_framing="self_evolution",
                 repo_workspace="",
                 github_repo="",
                 gate_source_path="maestro/",
@@ -418,7 +408,6 @@ class TestConstraintRejects:
                 implement=120,
                 pr_creation=60,
                 gh=30,
-                shutdown=10.0,
             )
 
     def test_bool_on_int_field_rejected(self) -> None:
@@ -433,40 +422,37 @@ class TestConstraintRejects:
                 implement=120,
                 pr_creation=60,
                 gh=30,
-                shutdown=10.0,
             )
 
-    def test_bool_on_float_field_rejected(self) -> None:
+    def test_bool_on_float_field_rejected(
+        self, mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # The float ``_NumericFloat`` field rejects a boolean the same way its int
-        # sibling does (``shutdown=False`` would otherwise coerce to ``0.0``).
+        # sibling does (``curate_min_plan_age_hours = true`` would otherwise coerce
+        # to ``1.0``). ``[timeouts]`` holds no float since ``shutdown`` was removed,
+        # so this retargets onto ``[loop] curate_min_plan_age_hours``.
+        monkeypatch.delenv("MAESTRO_ENV", raising=False)
+        assert _BASE_TOML.count(_CURATE_AGE_NEEDLE) == 1
+        mem_fs[_BASE_PATH] = _BASE_TOML.replace(
+            _CURATE_AGE_NEEDLE, "curate_min_plan_age_hours = true"
+        )
         with pytest.raises(ValidationError, match="must be a number, not a boolean"):
-            cs._TimeoutsSettings(
-                git=30,
-                git_quick=10,
-                selfcheck=300,
-                selfcheck_max=900,
-                implement=120,
-                pr_creation=60,
-                gh=30,
-                shutdown=False,
-            )
+            build_config_via_pydantic(_CONFIG_DIR, None)
 
-    def test_genuine_int_for_float_field_still_coerces(self) -> None:
+    def test_genuine_int_for_float_field_still_coerces(
+        self, mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # Negative control: a real int supplied for a float field passes the
         # bool-reject before-validator untouched and coerces to float, so the
         # change did not over-tighten legitimate int-for-float TOML values.
-        model = cs._TimeoutsSettings(
-            git=30,
-            git_quick=10,
-            selfcheck=300,
-            selfcheck_max=900,
-            implement=120,
-            pr_creation=60,
-            gh=30,
-            shutdown=30,
+        monkeypatch.delenv("MAESTRO_ENV", raising=False)
+        assert _BASE_TOML.count(_CURATE_AGE_NEEDLE) == 1
+        mem_fs[_BASE_PATH] = _BASE_TOML.replace(
+            _CURATE_AGE_NEEDLE, "curate_min_plan_age_hours = 2"
         )
-        assert model.shutdown_timeout == 30.0
-        assert isinstance(model.shutdown_timeout, float)
+        config = build_config_via_pydantic(_CONFIG_DIR, None)
+        assert config.loop_curate_min_plan_age_hours == 2.0
+        assert isinstance(config.loop_curate_min_plan_age_hours, float)
 
     def test_non_finite_float_rejected(self) -> None:
         with pytest.raises(ValidationError):
@@ -514,17 +500,15 @@ class TestConstraintRejects:
             # owning ``_LoopSettings`` ``Field(ge=0)`` guards.
             ("_LoopSettings", "loop", "max_replans", -1),
             ("_LoopSettings", "loop", "uncalled_symbol_max_allowed", -1),
-            ("_AuditSettings", "audit", "stall_threshold", 0),
             ("_GithubSettings", "github", "issues_page_size", 0),
             ("_CliSettings", "cli", "journal_default_count", 0),
             ("_TelegramSettings", "telegram", "max_length", 0),
             ("_LogsSettings", "logs", "dates_shown", 0),
             ("_MessagingSettings", "messaging", "max_length", 0),
             ("_EmailSettings", "email", "smtp_port", 70000),
-            ("_ArtifactsSettings", "artifacts", "review_every", 0),
-            ("_PublicationSettings", "publication", "push_retry_limit", 0),
             ("_McpSettings", "mcp", "context7_command", ""),
             ("_EvolutionFuelSettings", "evolution_fuel", "max_plans_per_gap", 0),
+            ("_EvolutionFuelSettings", "evolution_fuel", "max_live_mints", 0),
         ],
     )
     def test_section_model_out_of_range_rejected(
@@ -696,11 +680,20 @@ class TestForbidUnknownKeys:
     ) -> None:
         """An unknown top-level section (a typo like ``[looop]``) fails loud as a
         ``ValueError`` — the section-level analogue of the per-key forbid guard,
-        replacing the retired loader's silent drop-and-warn. The committed
-        ``[review]`` external section builds clean in every parity test above, so
-        the ``_KNOWN_EXTERNAL_SECTIONS`` exemption is already exercised."""
+        replacing the retired loader's silent drop-and-warn."""
         monkeypatch.delenv("MAESTRO_ENV", raising=False)
         mem_fs[_BASE_PATH] = _BASE_TOML + "\n[looop]\nfoo = 1\n"
+        with pytest.raises(ValueError, match="Unknown top-level TOML section"):
+            build_config_via_pydantic(_CONFIG_DIR, None)
+
+    def test_retired_review_section_fails_loud(
+        self, mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The ``[review]`` table the retired in-tree reviewer read is no longer an
+        external section: nothing consumes it (Answerable reads its own
+        ``answerable.toml``), so a stale copy fails loud rather than sitting unread."""
+        monkeypatch.delenv("MAESTRO_ENV", raising=False)
+        mem_fs[_BASE_PATH] = _BASE_TOML + "\n[review]\nmax_files = 50\n"
         with pytest.raises(ValueError, match="Unknown top-level TOML section"):
             build_config_via_pydantic(_CONFIG_DIR, None)
 
@@ -929,7 +922,7 @@ class TestCrossFieldRejects:
         _seed_base(mem_fs)
         mem_fs[str(_CONFIG_DIR / "maestro.phase.toml")] = (
             '[sdk]\nenable_session_reuse = false\n'
-            'contemplation_provider = "anthropic"\n'
+            'rejection_provider = "anthropic"\n'
         )
         with pytest.raises(ValueError, match="enable_session_reuse=true"):
             build_config_via_pydantic(_CONFIG_DIR, env_name="phase")
@@ -995,10 +988,13 @@ class TestNumericBoolRejects:
     ) -> None:
         """Negative control: a TOML int for a float field still coerces on load."""
         monkeypatch.delenv("MAESTRO_ENV", raising=False)
-        mem_fs[_BASE_PATH] = _BASE_TOML.replace("shutdown = 10.0", "shutdown = 30")
+        assert _BASE_TOML.count(_CURATE_AGE_NEEDLE) == 1
+        mem_fs[_BASE_PATH] = _BASE_TOML.replace(
+            _CURATE_AGE_NEEDLE, "curate_min_plan_age_hours = 30"
+        )
         config = build_config_via_pydantic(_CONFIG_DIR, None)
-        assert config.shutdown_timeout == 30.0
-        assert isinstance(config.shutdown_timeout, float)
+        assert config.loop_curate_min_plan_age_hours == 30.0
+        assert isinstance(config.loop_curate_min_plan_age_hours, float)
 
 
 class TestSdkNonFlatStripping:
@@ -1017,7 +1013,7 @@ class TestSdkNonFlatStripping:
         sdk_raw = {
             "provider": "anthropic",  # base flat key -> kept
             "max_concurrent_queries": 2,  # flat key -> kept
-            "artifact_review_provider": "openai",  # <phase>_provider -> stripped
+            "rejection_provider": "openai",  # <phase>_provider -> stripped
             "pricing": {"m": {"input": 1.0}},  # nested table -> stripped
             "cli_paced": {"cols": 80},  # nested table -> stripped
         }

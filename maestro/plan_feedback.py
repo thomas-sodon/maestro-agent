@@ -7,8 +7,11 @@ and closed by ``Memory.mark_feedback_addressed`` once the curator answers it.
 The ledger is bookkeeping, not reviewable content, so it is excluded from
 ``compute_plan_content_hash``.
 
-Imports only the stdlib and ``maestro.notifications.base`` so
-``maestro.memory`` can import this module without a cycle.
+Imports only the stdlib and ``maestro.notifications.base`` at module scope so
+``maestro.memory`` can import this module without a cycle; the stale check and
+the body marker additionally take a call-time (function-local) import of
+``compute_plan_content_hash`` from ``maestro.memory``, so both surfaces compare
+the single canonicalised hash rather than the possibly-stale stored field.
 """
 
 from __future__ import annotations
@@ -35,6 +38,12 @@ FEEDBACK_RESPONSE_MAX_CHARS = 500
 MAX_UNADDRESSED_FEEDBACK = 3
 #: Addressed entries retained per plan; older ones are pruned on stamp.
 MAX_ADDRESSED_FEEDBACK_KEPT = 3
+#: Cap on the stored reason the last failed curate pass was refused.
+FEEDBACK_REFUSAL_MAX_CHARS = 300
+#: Refusal recorded when the curator's reply could not be parsed as a verdict.
+FEEDBACK_MALFORMED_REFUSAL = (
+    "reply was not the JSON object with a known action and a non-empty response"
+)
 
 
 @dataclass
@@ -51,6 +60,14 @@ class PlanFeedback:
     curate_attempts: int = 0
     addressed_at: str | None = None
     response: str = ""
+    # Why the last failed curate pass was refused, shown on the next prompt
+    # so the curator can correct it; ``None`` when no reason is recorded.
+    last_refusal: str | None = None
+
+
+def clip_refusal(reason: str) -> str:
+    """Clip *reason* to ``FEEDBACK_REFUSAL_MAX_CHARS``."""
+    return reason[:FEEDBACK_REFUSAL_MAX_CHARS]
 
 
 def truncate_hash_prefix(content_hash: str) -> str:
@@ -88,7 +105,18 @@ def format_plan_ref_marker(plan_id: str, content_hash: str) -> str:
 
 def format_plan_ref(plan: EvolutionPlan) -> str:
     """Render the review-body marker binding a reply to *plan*'s content hash."""
-    return format_plan_ref_marker(plan.plan_id, plan.plan_content_hash)
+    from maestro.memory import compute_plan_content_hash
+
+    return format_plan_ref_marker(plan.plan_id, compute_plan_content_hash(plan))
+
+
+def contains_plan_ref_marker(text: str) -> bool:
+    """Return whether *text* carries a plan-ref marker anywhere.
+
+    Unlike :func:`parse_plan_ref` this scans the whole text, not only the
+    first lines, so a costume cannot hide the marker below the scan window.
+    """
+    return _PLAN_REF_RE.search(text) is not None
 
 
 def parse_plan_ref(text: object) -> PlanRef | None:
@@ -114,6 +142,7 @@ def _feedback_from_dict(item: dict[str, object]) -> PlanFeedback:
         attempts = 0
     addressed_at = item.get("addressed_at")
     response = item.get("response", "")
+    refusal = item.get("last_refusal")
     return PlanFeedback(
         feedback_id=str(item["feedback_id"]),
         text=str(item["text"]),
@@ -129,6 +158,9 @@ def _feedback_from_dict(item: dict[str, object]) -> PlanFeedback:
         curate_attempts=attempts,
         addressed_at=addressed_at if isinstance(addressed_at, str) and addressed_at else None,
         response=response if isinstance(response, str) else "",
+        last_refusal=(
+            clip_refusal(refusal) if isinstance(refusal, str) and refusal else None
+        ),
     )
 
 
@@ -180,9 +212,14 @@ MAX_FEEDBACK_CURATE_ATTEMPTS = 3
 FEEDBACK_UNSERVICEABLE_RESPONSE = (
     "Maestro could not apply this feedback — approve, reject, or rephrase it"
 )
+#: Line shown under an entry whose last curate pass was refused.
+_REFUSAL_LINE = "Your previous reply was refused: {reason}. Fix that and reply again."
 #: Upper bound on one rendered entry's header (bullet, timestamp, stale marker,
-#: indent, join newline) beyond its text, so the block cap never clips a text.
-_FEEDBACK_ENTRY_OVERHEAD_CHARS = 160
+#: indent, join newline) and refusal line beyond its text, so the block cap
+#: never clips a text.
+_FEEDBACK_ENTRY_OVERHEAD_CHARS = (
+    160 + FEEDBACK_REFUSAL_MAX_CHARS + len(_REFUSAL_LINE)
+)
 #: Hard cap on the rendered entries block of the curate feedback section.
 FEEDBACK_ENTRIES_MAX_CHARS = (
     FEEDBACK_TEXT_MAX_CHARS + _FEEDBACK_ENTRY_OVERHEAD_CHARS
@@ -190,14 +227,22 @@ FEEDBACK_ENTRIES_MAX_CHARS = (
 
 
 def _render_entry(plan: EvolutionPlan, entry: PlanFeedback) -> str:
-    stale = bool(entry.content_hash_seen) and not plan.plan_content_hash.startswith(
-        entry.content_hash_seen,
-    )
+    from maestro.memory import compute_plan_content_hash
+
+    stale = bool(entry.content_hash_seen) and not compute_plan_content_hash(
+        plan,
+    ).startswith(entry.content_hash_seen)
     marker = " (written against an earlier version of this plan)" if stale else ""
-    return (
+    rendered = (
         f"  - submitted_at: {entry.submitted_at[:64] or '(unknown)'}{marker}\n"
         f"    {entry.text[:FEEDBACK_TEXT_MAX_CHARS]}"
     )
+    if entry.last_refusal:
+        # Defensive re-clip: loaders already clip, but a PlanFeedback built
+        # in memory is not, and _FEEDBACK_ENTRY_OVERHEAD_CHARS relies on it.
+        reason = clip_refusal(entry.last_refusal)
+        rendered += "\n    " + _REFUSAL_LINE.format(reason=reason)
+    return rendered
 
 
 def render_feedback_section(

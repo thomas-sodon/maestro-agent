@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro import evolution_quality, gate_environment
+from maestro import gate_environment
 from maestro.config import Config
 from maestro.consciousness import Consciousness
 from maestro.evolution import (
@@ -33,6 +33,7 @@ from maestro.memory import (
 )
 from maestro.notifications.base import NullNotifier
 from tests.conftest import MockQueryResult, arm_entry_clean_tree
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import (
     _FAIL_REVIEW,
     _make,
@@ -85,7 +86,7 @@ async def test_implement_passes_tool_stream_idle_timeout(
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
     assert mock_q.call_args.kwargs["stream_idle_timeout_seconds"] == 777.0
@@ -125,7 +126,7 @@ async def test_implement_pins_cwd_to_workspace(mem_fs: dict[str, str]) -> None:
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
 
@@ -169,7 +170,7 @@ async def test_self_review_passes_tool_stream_idle_timeout(
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff text", stderr="",
         )
@@ -208,7 +209,7 @@ async def _grab_self_review_prompt(
     vcs.get_head_hash.return_value = "deadbeef"
     e._vcs = vcs
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff text", stderr="",
         )
@@ -256,7 +257,7 @@ async def test_self_review_pins_cwd_to_workspace(mem_fs: dict[str, str]) -> None
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff text", stderr="",
         )
@@ -286,7 +287,7 @@ async def test_auto_fix_passes_tool_stream_idle_timeout(
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff", stderr="",
         )
@@ -324,7 +325,7 @@ async def test_auto_fix_applies_changes(mem_fs: dict[str, str]) -> None:
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff output", stderr="",
         )
@@ -359,7 +360,7 @@ async def test_auto_fix_no_changes_returns_false(mem_fs: dict[str, str]) -> None
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff output", stderr="",
         )
@@ -400,7 +401,7 @@ async def test_self_review_long_diff_uses_long_context_model(
     vcs.get_diff.return_value = big_diff
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -433,7 +434,7 @@ async def test_self_review_default_unchanged(
     vcs.get_diff.return_value = big_diff
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -554,7 +555,7 @@ async def test_self_review_includes_acceptance_criteria_block(
     vcs.get_diff.return_value = "diff --git a/x b/x\n"
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -591,7 +592,7 @@ async def test_self_review_omits_block_for_legacy_plan(
     vcs.get_diff.return_value = "diff --git a/x b/x\n"
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -623,7 +624,7 @@ async def test_self_review_always_includes_minimalism_item(
     vcs.get_diff.return_value = "diff --git a/x b/x\n"
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -681,7 +682,7 @@ async def test_self_review_failure_replay_forces_partials_citation(
     vcs.get_diff.return_value = reverted_diff
     e._vcs = vcs
 
-    with patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -725,7 +726,7 @@ async def test_self_review_injects_uncalled_symbol_warnings(
     ]
 
     with patch.object(e, "_find_uncalled_symbols", return_value=fake_warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -756,7 +757,7 @@ async def test_self_review_no_uncalled_symbols_omits_block(
     e._vcs = vcs
 
     with patch.object(e, "_find_uncalled_symbols", return_value=[]), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -787,7 +788,7 @@ async def test_self_review_uncalled_block_position(
     fake_warnings = ["maestro/x.py: symbol 'orphan' has no external call sites"]
 
     with patch.object(e, "_find_uncalled_symbols", return_value=fake_warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -1581,7 +1582,7 @@ async def test_propose_plan_chain_slices_cap_prompt_bound_fields(
         "slices": [oversized, {**oversized, "title": "Slice two"}],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=chain_json)
         result = await e.propose_plan_chain("some reflection")
 

@@ -2,10 +2,6 @@
 
 Complete setup guide for deploying Maestro on a Hetzner Ubuntu VPS with SSL via Cloudflare origin certificate.
 
-> **Archived — no active deployment.** Maestro is no longer developed or deployed. This page records how the production host was set up while the experiment ran; read present-tense descriptions of the host as historical.
-
-> **Known limitation.** This layout is not hardened. The loop container bind-mounts the checkout read-write as the host `maestro` user, and that user is in the `docker` group, which is root-equivalent on the host. The backup cron, the nginx config symlink and the deploy agent all run or load files from that same agent-writable checkout, so the agent can change what they execute. A hardened setup runs them from an operator-owned clone under a separate deploy user (see [deployment.md §Deploy clone](deployment.md#deploy-clone-host-trust-root--first-act)).
-
 **Target domain:** `maestro.example.com`
 **Traffic flow:** Client → Cloudflare (public SSL) → nginx on VPS (origin cert) → localhost:8420 (dashboard container)
 
@@ -190,7 +186,7 @@ The dashboard binds to `127.0.0.1:8420` (localhost only). External access goes t
 
 ## 8. Host Deploy Agent
 
-Production deploys ran from a host-local systemd agent, not a GitHub Actions runner — the production host ran no runner at all. An operator publishes a `production` GitHub deployment record (by hand or from a deploy workflow of their own — none ships in this repository); the agent (`scripts/deploy-agent.sh`) polls it and, when its target sha is `origin/main`'s tip, runs `scripts/safe-deploy.sh` locally for a blue-green rollout with automatic rollback — safe-deploy drives this host's own Docker daemon and resets the bind-mounted working tree the loop runs from, so it structurally cannot run anywhere but here. CI now runs on GitHub-hosted `ubuntu-latest` runners; see [ci.md §CI Runner Placement](ci.md), [deployment.md §Continuous Deployment](deployment.md#continuous-deployment), and `deploy/placement.toml`.
+Production deploys run from a host-local systemd agent, not a GitHub Actions runner — the production host runs no runner at all. `deploy.yml` (on the managed Blacksmith pool) publishes a `production` deployment record; the agent (`scripts/deploy-agent.sh`) polls it and, when its target sha is `origin/main`'s tip, runs `scripts/safe-deploy.sh` locally for a blue-green rollout with automatic rollback — safe-deploy drives this host's own Docker daemon and resets the bind-mounted working tree the loop runs from, so it structurally cannot run anywhere but here. Every workflow — quality gates, AI code review (which now also runs the reply-coverage audit as an advisory step), the now-dispatch-only `reply-coverage.yml`, and `deploy.yml` itself — runs on the managed Blacksmith pool; see [ci.md §CI Runner Placement](ci.md), [deployment.md §Continuous Deployment](deployment.md#continuous-deployment), and `deploy/placement.toml`.
 
 Install and enable the agent's units (full runbook: [deploy/systemd/README.md](../deploy/systemd/README.md#the-deploy-agent-executable-units)):
 

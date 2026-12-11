@@ -16,6 +16,11 @@
 #       proposal 150), checked at start and again before the fetch: loop left
 #       running, persistent — not auto-retried; the re-check after the loop
 #       stops (before reset) and the re-exec check exit 2 instead
+#   5 — smoke inconclusive (account rate-limited): previous version restored
+#       exactly as on exit 1; transient, re-driven by the agent after the
+#       reported reset (the smoke exits SMOKE_INCONCLUSIVE_RC and prints the
+#       MAESTRO_SMOKE_OUTCOME=inconclusive marker; the reset epoch is written
+#       to $MAESTRO_DEPLOY_SMOKE_RESETS_AT_FILE when that is set)
 # -E (errtrace) propagates the ERR trap (installed below) into shell functions,
 # command substitutions, and subshells, so an unguarded failure inside $(...)
 # also triggers rollback rather than exiting silently under set -e.
@@ -38,7 +43,7 @@ fail() { log "FAIL: $*" >&2; }
 # to https://github.com so a redirected remote is never handed the token, answers
 # `get` with the token in MAESTRO_DEPLOY_GIT_TOKEN so the https fetch still
 # authenticates.
-DEPLOY_EXPECTED_ORIGIN="https://github.com/thomas-sodon/maestro-agent.git"
+DEPLOY_EXPECTED_ORIGIN="https://github.com/thomas-sodon/maestro.git"
 export MAESTRO_DEPLOY_GIT_TOKEN="${GITHUB_TOKEN:-}"
 export GIT_TERMINAL_PROMPT=0
 DEPLOY_GIT_CREDENTIAL_HELPER='!f() { test "$1" = get || exit 0; test -n "$MAESTRO_DEPLOY_GIT_TOKEN" || exit 0; echo username=x-access-token; echo "password=$MAESTRO_DEPLOY_GIT_TOKEN"; }; f'
@@ -48,6 +53,14 @@ git() { command git "${DEPLOY_GIT_HARDENING[@]}" "$@"; }
 ROLLBACK_HEAD=""
 LOOP_WAS_RUNNING=false
 SMOKE_VOLUME=""
+SMOKE_OUTPUT=""
+# Exit code of a successful rollback: 1 (deploy failed), or 5 when the
+# single-iteration smoke was inconclusive (rate-limited) and the restore is a
+# deferral, not a failure. The error path always exits 2.
+ROLLBACK_SUCCESS_EXIT=1
+# `maestro loop --smoke` exit code for an inconclusive (rate-limited) smoke —
+# must equal maestro.cli.SMOKE_INCONCLUSIVE_EXIT_CODE (pinned by a test).
+SMOKE_INCONCLUSIVE_RC=75
 # Container path of the loop heartbeat file. MUST match the loop-service volume
 # mount + healthcheck path in docker-compose.yml (the `.:/workspace` mount plus
 # MAESTRO_WORKSPACE=/workspace, referenced by the loop healthcheck's os.stat()).
@@ -74,7 +87,13 @@ rollback() {
     # Disarm the ERR trap so this function can never recursively re-enter
     # itself if a future unguarded line inside rollback fails.
     trap - ERR
-    fail "Initiating rollback..."
+    # An inconclusive smoke (exit 5) restores deliberately — not a failure —
+    # so it logs the restore without a FAIL: line.
+    if [ "$ROLLBACK_SUCCESS_EXIT" = 5 ]; then
+        log "Restoring previous version (smoke inconclusive)..."
+    else
+        fail "Initiating rollback..."
+    fi
     smoke_snapshot_cleanup
     local rc=0
 
@@ -125,7 +144,7 @@ rollback() {
     log "Rollback complete — previous version restored"
     # rollback succeeded — drop the now-stale rollback tags
     cleanup
-    exit 1
+    exit "$ROLLBACK_SUCCESS_EXIT"
 }
 
 cleanup() {
@@ -188,6 +207,10 @@ smoke_snapshot_create() {
 }
 
 smoke_snapshot_cleanup() {
+    if [ -n "$SMOKE_OUTPUT" ]; then
+        rm -f "$SMOKE_OUTPUT"
+        SMOKE_OUTPUT=""
+    fi
     if [ -n "$SMOKE_VOLUME" ]; then
         log "Removing smoke-test snapshot volume $SMOKE_VOLUME"
         docker volume rm "$SMOKE_VOLUME" >/dev/null 2>&1 \
@@ -461,20 +484,41 @@ log "Preflight passed"
 # ---------------------------------------------------------------------------
 # Smoke test 2: Single loop iteration (deploy-validation mode)
 #
-# --smoke runs contemplate with the same SDK settings as production
-# (effort, model, session reuse, update_self_model) so the iteration
-# validates the real configuration end-to-end and catches creds/network/
-# model drift. Phases that do external work or downstream evolution are
-# skipped: respond_to_messages, implement_approved_plans, check_merged_plans,
-# process_rejected_plans, generate_task, evolve, and dream. Phase
+# --smoke makes one tool-free, session-attached smoke_probe SDK call on
+# the production configuration so the iteration validates the real SDK
+# path end-to-end and catches creds/network/model drift. Phases that spend
+# tokens, do external work or downstream evolution are skipped:
+# respond_to_messages, implement_approved_plans, check_merged_plans,
+# process_rejected_plans, evolve, and dream. Phase
 # orchestration, heartbeat, and shutdown paths still execute.
+#
+# The outcome is three-way: 0 passes; SMOKE_INCONCLUSIVE_RC *plus* the
+# MAESTRO_SMOKE_OUTCOME=inconclusive marker means the account was rate-limited
+# (the new build is untested, so restore the previous version exactly as a
+# rollback does and exit 5 for the agent to retry after the reset); any other
+# non-zero (75 without the marker included) is a failure → rollback, exit 1.
+# Under pipefail the pipeline status is timeout's unless tee itself fails, which
+# then reads as a failure; the `||` list keeps the ERR trap from firing so the
+# classification below decides.
 # ---------------------------------------------------------------------------
 log "Running single-iteration smoke test (fast mode, 600s timeout)..."
-if ! timeout --kill-after=30s 600s docker compose run --rm --no-deps \
+SMOKE_OUTPUT="$(mktemp "${TMPDIR:-/tmp}/maestro-smoke-output.XXXXXX")"
+SMOKE_RC=0
+timeout --kill-after=30s 600s docker compose run --rm --no-deps \
         -e MAESTRO_SKIP_PIP_SYNC=1 \
         -v "$SMOKE_VOLUME":/workspace/data \
-        loop loop --smoke --max-iters 1; then
-    fail "Single-iteration smoke test failed or timed out"
+        loop loop --smoke --max-iters 1 2>&1 | tee "$SMOKE_OUTPUT" || SMOKE_RC=$?
+if [ "$SMOKE_RC" -eq "$SMOKE_INCONCLUSIVE_RC" ] \
+        && SMOKE_RESETS_AT="$(python3 -I "$(dirname "$0")/deploy_retry.py" smoke-marker "$SMOKE_OUTPUT")"; then
+    log "INCONCLUSIVE: single-iteration smoke rate-limited (resets_at=$SMOKE_RESETS_AT) — new build untested — restoring previous version"
+    if [ -n "${MAESTRO_DEPLOY_SMOKE_RESETS_AT_FILE:-}" ]; then
+        printf '%s\n' "$SMOKE_RESETS_AT" > "$MAESTRO_DEPLOY_SMOKE_RESETS_AT_FILE" \
+            || log "Warning: failed to record resets_at to $MAESTRO_DEPLOY_SMOKE_RESETS_AT_FILE"
+    fi
+    ROLLBACK_SUCCESS_EXIT=5
+    rollback
+elif [ "$SMOKE_RC" -ne 0 ]; then
+    fail "Single-iteration smoke test failed or timed out (rc=$SMOKE_RC)"
     rollback
 fi
 log "Single-iteration smoke test passed"

@@ -30,14 +30,14 @@ logger = logging.getLogger(__name__)
 # plus a superseding retraction row whenever live merge-truth later contradicts
 # one. Absent until the first reconcile, never read by a hot path, and additive
 # (append-only JSONL); :func:`load_settled_prs` collapses the rows last-row-wins
-# into the effective set. The phantom sensors pre-filter on that set, so each
+# into the effective set. The orphaned-cure rule pre-filters on that set, so each
 # finding fires at most once and then genuinely self-extinguishes.
 _SETTLED_VERDICTS_LEDGER = "settled_verdicts.jsonl"
 
 
 @dataclass(frozen=True)
 class SettledVerdictRecord:
-    """One settled-verdicts observation persisted for the phantom-rule pre-filter.
+    """One settled-verdicts observation persisted for the orphaned-cure pre-filter.
 
     The public record round-tripped by every :class:`SettledVerdictsBackend`
     (JSONL or SQLite) and produced by the :func:`load_all_settled_verdicts` seed
@@ -47,7 +47,7 @@ class SettledVerdictRecord:
     ``settled=False``, an empty ``kind``, no ``verdict_task_id``, and
     ``iteration`` its ``retracted_at_iteration``. Frozen so a ledger entry is
     never mutated in place — mirrors
-    :class:`~maestro.directive_ledger.DroppedDirective`.
+    :class:`~maestro.lever_capture.LeverAttempt`.
     """
 
     pr_number: int
@@ -62,17 +62,16 @@ class SettledVerdictsBackend(Protocol):
     """The settled-verdicts pre-filter persistence surface (proposal 106).
 
     Two last-row-wins collapse reads plus one batched append behind one seam so
-    the window-independent phantom-rule pre-filter can live in
+    the window-independent orphaned-cure pre-filter can live in
     ``settled_verdicts.jsonl`` (default) or in ``state.db`` behind
     ``[paths] sqlite_state_enabled`` with no call-site branching.
     :meth:`effective_settled_prs` is the settle/retract collapse read by
     :func:`load_settled_prs`; :meth:`merged_settled_prs` is the
-    ``kind == "merged"`` subset the base-advance-race sensor
-    (:func:`maestro.remediation_tracker.measure_base_advance_races`) needs. Both
+    ``kind == "merged"`` subset ``pr_remediation`` reads. Both
     collapse per ``pr_number``, last row wins. :meth:`append` writes settle
     *and* retraction rows in one batch. ``@runtime_checkable`` enables a
     structural ``isinstance`` check in the agent's selection tests. Mirrors the
-    :class:`~maestro.directive_ledger.DroppedDirectiveBackend` bundle.
+    :class:`~maestro.lever_capture.LeverAttemptsBackend` bundle.
     """
 
     def effective_settled_prs(self) -> frozenset[int]:
@@ -192,7 +191,7 @@ class JsonlSettledVerdictsLedger:
     :func:`maestro.remediation_tracker._read_merged_settled_prs`. :meth:`append`
     keeps the ``file_lock`` + append-JSONL block, one row per record. The ledger
     file is ``<data_dir>/settled_verdicts.jsonl``. Mirrors the
-    :class:`~maestro.directive_ledger.JsonlDroppedDirectiveLedger` idiom.
+    :class:`~maestro.lever_capture.JsonlLeverAttemptsLedger` idiom.
 
     Discriminating a **retraction** on row *shape* (an integer
     ``retracted_at_iteration`` key) rather than a ``kind`` value mirrors the
@@ -329,8 +328,8 @@ def load_settled_prs(backend: SettledVerdictsBackend) -> frozenset[int]:
     settle/retract last-row-wins collapse now owned by the backend
     (:class:`JsonlSettledVerdictsLedger` by default, or the SQLite store behind
     ``[paths] sqlite_state_enabled``). The collapse semantics and corruption
-    tolerance live with the backend; this remains the named reader the phantom
-    sensors' pre-filter is expressed in terms of.
+    tolerance live with the backend; this remains the named reader the
+    orphaned-cure pre-filter is expressed in terms of.
     """
     return backend.effective_settled_prs()
 
@@ -364,8 +363,9 @@ def reconcile_settled_verdicts(
     set the body maintains in ``recorded``. A PR settled in cycle *N* stays
     pre-filtered in cycle *N+k* with no further chokepoint call, even once its
     ``Remediate PR #N`` record has scrolled off the trailing window — the hole
-    that let rules 12/14 re-fire on a settled (especially closed-unmerged)
-    PR for as long as the *claiming* record survived the window.
+    that let a PR-keyed rule (such as the orphaned-cure rule) re-fire on a
+    settled (especially closed-unmerged) PR for as long as its evidence
+    survived the window.
 
     The complementary retraction path keeps the durable set honest **for the
     PRs this cycle's window names**: a PR the chokepoint now reports *not*
@@ -391,7 +391,7 @@ def reconcile_settled_verdicts(
     records share the one :meth:`SettledVerdictsBackend.append` call).
     Merge-truth is reached *only* through the injected chokepoint — no bare git
     subprocess in this body. Genuine errors surface to the audit-phase guard
-    exactly as the phantom rules' do; there is no broad swallow-and-continue
+    exactly as the audit rules' do; there is no broad swallow-and-continue
     guard here.
     """
     if n <= 0:

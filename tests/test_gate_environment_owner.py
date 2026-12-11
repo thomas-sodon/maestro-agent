@@ -290,10 +290,10 @@ def test_no_module_outside_the_owner_probes_a_sibling_itself() -> None:
 def test_sibling_probe_guard_flags_a_synthetic_rival_check() -> None:
     """A hand-rolled rival probe is detected, in either call spelling (control)."""
     bare = 'spec = find_spec("maestro_sdk.mcp_config")\n'
-    attribute = 'spec = importlib.util.find_spec("maestro_review")\n'
+    attribute = 'spec = importlib.util.find_spec("maestro_sdk")\n'
 
     assert _probes_a_sibling(bare) == {"maestro_sdk.mcp_config"}
-    assert _probes_a_sibling(attribute) == {"maestro_review"}
+    assert _probes_a_sibling(attribute) == {"maestro_sdk"}
     assert _probes_a_sibling('spec = find_spec("json")\n') == set()
     assert _probes_a_sibling('spec = find_spec(name)\n') == set()
     # A callable with no statically-known name is not the rival spelling.
@@ -306,7 +306,7 @@ def test_the_sibling_name_set_is_non_empty() -> None:
     Every name the detector matches on comes from ``_SIBLINGS``, so an emptied
     registry would silently make the walk above unable to find any violator.
     """
-    assert _sibling_names() >= {"maestro_sdk", "maestro_sdk.mcp_config", "maestro_review"}
+    assert _sibling_names() >= {"maestro_sdk", "maestro_sdk.mcp_config"}
 
 
 def test_kind_set_guard_flags_a_synthetic_restatement() -> None:
@@ -422,7 +422,7 @@ def _submodule_candidates(package: str, submodule: str) -> list[Path]:
     """The on-disk modules a registry pair's *submodule* could resolve to."""
     # The dotted name already starts with the package, so it is relative to the
     # sibling's *import* root: the repo-root directory for a flat layout
-    # (``maestro_review/review.py``), or its ``src/`` for a src layout
+    # (``<package>/<module>.py``), or its ``src/`` for a src layout
     # (``maestro_sdk/src/maestro_sdk/mcp_config.py``).
     relative = Path(*submodule.split("."))
     roots = (REPO_ROOT / relative, REPO_ROOT / package / "src" / relative)
@@ -458,7 +458,7 @@ def test_every_first_party_test_import_is_registered() -> None:
     # Non-vacuity: a discriminator that stopped matching would let an empty
     # first-party set pass the assertion below silently.
     first_party = _first_party_roots()
-    assert first_party == {"maestro_sdk", "maestro_review"}, (
+    assert first_party == {"maestro_sdk"}, (
         "the set of sibling distributions at the repo root moved; a new one must "
         "be added to both this pin and maestro/"
         f"{_OWNER}'s _SIBLINGS, or probe_provisioning will not check it: "
@@ -487,9 +487,9 @@ def test_registry_guard_flags_a_synthetic_unregistered_import() -> None:
     """
     seeded_import = "from maestro" + "_extra import x"
     seeded = "def test_thing() -> None:\n    " + seeded_import + "\n    import pytest\n"
-    first_party = frozenset({"maestro_sdk", "maestro_review", "maestro" + "_extra"})
+    first_party = frozenset({"maestro_sdk", "maestro" + "_extra"})
     # Seeded registry too: a hermetic control must not depend on live state.
-    registered = frozenset({"maestro_sdk", "maestro_review"})
+    registered = frozenset({"maestro_sdk"})
 
     offenders = _unregistered_first_party({"test_seeded.py": seeded}, first_party, registered)
 

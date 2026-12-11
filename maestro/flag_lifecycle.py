@@ -46,7 +46,7 @@ import functools
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Literal, Protocol
 
 
@@ -116,6 +116,16 @@ class CutoverFlag:
     #: ``None`` when no divergence gate is wired (the burn-in stays unmeasured).
     #: Appended last with a default so existing manifest entries need no change.
     gate: str | None = None
+
+
+def cutover_lifecycle(flag: CutoverFlag) -> str:
+    """Where ``flag`` sits on its collapse path — its lifecycle axis.
+
+    The sanctioned read of :attr:`CutoverFlag.stage` for callers outside this
+    module (the retired-concept guard reserves the ``stage`` field name here), so
+    they need neither reflect over the dataclass fields nor deep-copy the record.
+    """
+    return flag.stage
 
 
 @dataclass(frozen=True)
@@ -194,8 +204,8 @@ class EnvOverlayDivergence:
 FREEZE_DATE: date = date(2026, 10, 15)
 
 
-#: Curated starter set of genuinely opt-in, default-off ``Config`` flags. Fifteen
-#: carry a gate trace (a measurable fire-rate); thirty-two do not. ``review_by`` dates
+#: Curated starter set of genuinely opt-in, default-off ``Config`` flags. Ten
+#: carry a gate trace (a measurable fire-rate); twenty-two do not. ``review_by`` dates
 #: sit comfortably in the future — a crossed horizon is the intended red-build
 #: forcing function, not a same-week emergency.
 EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
@@ -221,34 +231,6 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         "instead of re-yielding its slot in silence.",
     ),
     ExperimentalFlag(
-        flag="sdk_single_use_evolution_calls_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="runs each evolution-lineage call on its own single-use session at "
-        "its registry effort instead of the shared slot-B session.",
-    ),
-    ExperimentalFlag(
-        flag="self_review_own_session_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="runs each self-review round on its own single-use session at "
-        "the registry's high effort instead of a turn on the implementer's.",
-    ),
-    ExperimentalFlag(
-        flag="sdk_call_policy_resolution_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="resolves every SDK call's effort from the call-policy registry "
-        "at the seam and refuses a session turn at a mismatched effort.",
-    ),
-    ExperimentalFlag(
-        flag="sdk_enforced_tool_surface_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="derives every SDK call's tools from its caller's declared tool "
-        "surface at the seam and refuses a call or session turn off-surface.",
-    ),
-    ExperimentalFlag(
         flag="session_landing_enabled",
         review_by="2027-05-31",
         gate=None,
@@ -268,77 +250,11 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         note="binds a mergeable-flip observation to a merge request.",
     ),
     ExperimentalFlag(
-        flag="phantom_premise_gate_enabled",
-        review_by="2027-09-30",
-        gate="phantom_premise",
-        note="refuses a generated goal claiming an existing defect in a .py "
-        "path absent from the tree, admitting a goal framed as creating that path.",
-    ),
-    ExperimentalFlag(
         flag="frame_discharge_bind_enabled",
         review_by="2027-08-31",
         gate=None,
         note="caps an investigation-framed-but-construction-discharged task's "
         "outcome to partial at record time.",
-    ),
-    ExperimentalFlag(
-        flag="phantom_escalation_delivery_enabled",
-        review_by="2027-07-31",
-        gate="phantom_escalation_delivery",
-        note="delivers a claimed escalation for a phantom-landed remediation.",
-    ),
-    ExperimentalFlag(
-        flag="unconfirmed_landing_forced_enabled",
-        review_by="2027-07-31",
-        gate="unconfirmed_landing_forced",
-        note="forces an unconfirmed-landing verdict to partial.",
-    ),
-    ExperimentalFlag(
-        flag="pre_mint_generation_gate_enabled",
-        review_by="2027-08-31",
-        gate=None,
-        note="proposal 120 pre-mint generation gate — the single pre-mint owner "
-        "for both self-initiated plan-mint channels (evolve()'s fuel-gated "
-        "propose_plan tail and _implement_approved_plans): generation_gate.may_mint_plan refuses a net-new mint on the same "
-        "backlog/theme inputs the submission door reads; each refused channel "
-        "skips its work and writes one prune/land directive, emits no "
-        "gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="self_model_external_anchor_enabled",
-        review_by="2027-08-31",
-        gate=None,
-        note="proposal 120 Phase C self-model external-capability anchor — "
-        "update_self_model's limitations_known vanity filter gains a fifth, "
-        "necessary admission test (a limitation qualifies only if it names an "
-        "external-observable capability, behaviour, or audience effect, not "
-        "solely the loop's own plan-mint / PR-remediation plumbing) and calls "
-        "the inward-plumbing case out as vanity by example; a prompt-only edit "
-        "behind the flag, emits no gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_flag_horizon_display_enabled",
-        review_by="2027-08-31",
-        gate=None,
-        note="proposal 117 rollout-cadence sensor — injects a FLAG-HORIZON "
-        "contemplation line naming EXPERIMENTAL_FLAGS entries within (or past) "
-        "their review_by; pure display, self-suppressing, emits no gate row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_split_due_sensor_enabled",
-        review_by="2027-10-31",
-        gate=None,
-        note="proposal 147 size-wall sensor — injects a SPLIT-DUE contemplation "
-        "line naming source files at or above the split-due line; read-only, "
-        "self-suppressing, emits no gate row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_split_due_directive_enabled",
-        review_by="2027-10-31",
-        gate="split_due_directive",
-        note="proposal 147 split-due directive bridge — fills an empty "
-        "next_task_directive with a concern-split directive for the worst "
-        "split-due source file; self-extinguishing, emits a gate row per fill.",
     ),
     ExperimentalFlag(
         flag="multi_pr_proposals_enabled",
@@ -347,7 +263,10 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         note="proposal 118 chain-emission arm — evolve() decomposes a too-large "
         "intent into an ordered chain of slice plans owned by one "
         "EvolutionProposal and submits only the head slice for review; read in "
-        "loop/self_health.evolve_with_fuel, emits no gate_activations row.",
+        "loop/self_health.evolve_with_fuel, emits no gate_activations row. "
+        "Under plan_workflow_enabled it instead lets the mint's author answer "
+        "proposal (a slice chain, each slice validated against its "
+        "predecessors' edits, persisted through submit_proposal_chain).",
     ),
     ExperimentalFlag(
         flag="plan_grounding_enabled",
@@ -361,18 +280,11 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
     ExperimentalFlag(
         flag="generator_reality_grounding_enabled",
         review_by="2027-09-30",
-        gate="generator_reality_grounding",
-        note="proposal 136 generator reality grounding — propose_plan declares "
-        "new_capability_names (a gap plan's problem is its issue), and "
-        "submit_for_review clears them against the reality inventory as its "
-        "first guard, recording a plan that re-proposes a shipped capability "
-        "obsolete "
-        "(gate=generator_reality_grounding) before any human is notified; a "
-        "cleared cli: declaration skips the shipped-CLI-surface guard, which "
-        "stays the backstop for every other plan (the pre-mint reflect arm was "
-        "deleted with reflect, proposal 155 step 4). The "
-        "measured-problem ids reach the generator through 143's "
-        "read_reality_inventory tool, so it is canaried alongside 143's.",
+        gate=None,
+        note="proposal 136 generator reality grounding — the door clearance and "
+        "the declared-names field were deleted by proposal 162 step 2, and the "
+        "advisory problem_ref parse it gated was deleted with the field; the flag "
+        "is now read-less, and proposal 175 step 4 retires it.",
     ),
     ExperimentalFlag(
         flag="gate_observation_enabled",
@@ -505,107 +417,14 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         flag="host_capacity_sensor_enabled",
         review_by="2027-09-30",
         gate=None,
-        note="proposal 125 host-capacity sensor — contemplate (and the loop's "
-        "hoisted iteration-start snapshot it reuses) reads live host load per "
-        "core, memory and swap residency, and free disk on the Docker root "
-        "(host_capacity.read_host_capacity) onto the diagnostic snapshot, so "
-        "summarize_health names any saturated resource and blind_spots stops "
-        "reporting host capacity as unmeasured; off, no reading is taken and the "
-        "health summary is byte-identical to today, while blind_spots still names "
-        "host capacity as an unmeasured gap. Read in agent.contemplate and the "
-        "loop's status hoist; emits no gate_activations row. The production "
+        note="proposal 125 host-capacity sensor — operational_review's evidence "
+        "pack (operational_review_trigger.collect_evidence_inputs), its only "
+        "reader, reads live host load per core, memory and swap residency, and "
+        "free disk on the Docker root (host_capacity.read_host_capacity) onto "
+        "the diagnostic snapshot for summarize_health (proposal 170 step 2); "
+        "off, no reading is taken. Emits no gate_activations row. The production "
         "canary is live (PROD_ONLY_CANARIES), calibrating the disk and swap "
         "thresholds over the deploy window.",
-    ),
-    ExperimentalFlag(
-        flag="audit_self_calibration_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="proposal 129 self-calibration input capture — the priced reflection "
-        "must state its loss condition in self_calibration.LOSS_CONDITION_GRAMMAR "
-        "plus a numeric CONFIDENCE, and each prediction row gains the confidence "
-        "and the parsed ProbeKind (or nothing when the grammar declines); no bet "
-        "is scored, the PRIOR VERDICT self-grade is untouched. A prompt-shape "
-        "change plus a ledger-field write, read by cli._build_agent and "
-        "agent.contemplate, emits no gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_calibration_verdict_authority_enabled",
-        review_by="2027-09-30",
-        gate="calibration_verdict_authority",
-        note="proposal 129 calibration verdict authority — agent.contemplate scores "
-        "each open reflection bet through self_calibration.score_loss_condition and "
-        "lets author_reflection_verdict, not the PRIOR VERDICT self-grade, author the "
-        "reflection ledger verdict; the self-grade rides along as narration and each "
-        "measured-vs-narrated divergence stamps a calibration_verdict_authority "
-        "gate_activations row. Independent of audit_self_calibration_enabled (grammar "
-        "capture); off, every persisted reflection_verdict row is byte-identical to "
-        "today's.",
-    ),
-    ExperimentalFlag(
-        flag="audit_closed_reference_enabled",
-        review_by="2027-04-07",
-        gate=None,
-        note="rule 23 closed-reference claim detector — _audit_self_model resolves "
-        "the #NNN numbers self-model entries cite through code_host.get_issue_state "
-        "(capped lookups) and check_closed_reference_claim flags an entry whose every "
-        "cited number is closed. Off: no lookup, run_all_checks byte-identical. Emits "
-        "no gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_evidence_bound_claims_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="proposal 129 evidence-bound self-knowledge — update_self_model asks the "
-        "model to cite each new/revised capabilities_known claim to something that "
-        "already happened (a successful task id, an archived merge SHA, or an emitted "
-        "behavioural-sensor tag) via a separate capability_evidence object, and the "
-        "citation is parsed + resolved (self_calibration.parse_claim_citation / "
-        "resolve_claim_citation) into SelfModel.claim_evidence recording existence + "
-        "polarity, never entailment. Off: no response key is read, no map entry is "
-        "written, and the update prompt is byte-identical (the empty map is omitted "
-        "from the serialised model). Written in agent.contemplate (which builds the "
-        "ClaimEvidenceSources bundle only when on); read back in loop.self_audit.audit_self_model "
-        "via run_all_checks, where check_unbound_capability_claim surfaces every "
-        "capabilities_known claim whose recorded evidence is absent or non-resolved as "
-        "an [audit] open question. Emits no gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="audit_refutation_accountability_enabled",
-        review_by="2027-09-30",
-        gate="refutation_accountability",
-        note="proposal 129 Phase C refutation accountability — after persisting the "
-        "audit cycle, loop.self_audit.audit_self_model runs "
-        "audit_checks.measure_refutation_rejections: a refuted [audit refuted] open "
-        "question whose rule is classed mechanical_fact in RULE_AUTHORITY (a "
-        "git-ancestry read, a plan-store transition, or the message/plan ledger) and "
-        "that keeps re-firing on the same target for "
-        "audit_refutation_rejection_cycles consecutive cycles is mechanically "
-        "restored to its canonical [audit] form, the override stamped to the journal "
-        "and a refutation_accountability gate_activations row, and surfaced on the "
-        "REALITY-REFUTATION contemplation line. Derived measures and heuristics stay "
-        "refutable indefinitely; self-extinguishing. Off: open_questions and the gate "
-        "trace are byte-identical.",
-    ),
-    ExperimentalFlag(
-        flag="conscious_workspace_broadcast_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="proposal 130 conscious-access workspace broadcast — the selected "
-        "ConsciousMoment is rendered to a bounded block "
-        "(conscious_workspace.render_active_moment) and prepended, per call, to "
-        "three cognitive consumers: contemplation and evolution (which route through "
-        "consciousness.introspect's workspace_moment param) and task generation "
-        "(prepended in TaskGenerator.generate_task, not via introspect); each "
-        "delivery records a conscious_workspace.BroadcastReceipt keyed to the moment's "
-        "selection_hash; the block is advisory prompt text — no capability, no plan "
-        "approval, no gate consults it. Off, every consumer receives an empty block "
-        "and every prompt is byte-identical; a no-op unless conscious_workspace_"
-        "observe_enabled is also on (no attend pass means no moment). Read in "
-        "agent._deliver_moment_to_consumer (behind the _broadcast_moment_prefix "
-        "block-only wrapper and the evolve + task-generation citation paths, the "
-        "latter two calling it directly to stamp cited item ids), emits no "
-        "gate_activations row.",
     ),
     ExperimentalFlag(
         flag="attempt_disposition_enabled",
@@ -643,34 +462,6 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         "implementation prompt are byte-identical to today. Read in "
         "agent.implement_plan, agent._process_messages, agent._readmit_blocked_plan, "
         "agent._abandon_blocked_plan, and evolution.implement, emits no "
-        "gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="stale_repeat_bet_guard_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="stale-repeat bet guard — agent.contemplate computes the set of "
-        "loss-condition strings already staked at/above the repeat threshold "
-        "without ever scoring 'correct' (the comfort bet) via "
-        "self_calibration.stale_repeat_loss_conditions and passes it into the "
-        "priced-reflection prompt, which names each under a 'do not reuse' block "
-        "so the next bet cannot verbatim-repeat a stale loser (whitespace/case-"
-        "normalised matching only). Off: the banned set is empty and the rendered "
-        "prompt is byte-identical. Read in agent.contemplate; a prompt-only edge, "
-        "emits no gate_activations row.",
-    ),
-    ExperimentalFlag(
-        flag="grounded_reflection_enabled",
-        review_by="2027-09-30",
-        gate=None,
-        note="proposal 132 grounded contemplation — gates building the priced "
-        "contemplation (slot-A) reflection session with the bounded, structurally "
-        "read-only reflection_retrieval surface "
-        "(build_bounded_reflection_tool_set) instead of tools=[], so a falsifiable "
-        "bet can pull the one fact it hinges on. Read by "
-        "MaestroAgent._grounded_reflection_active (which also degrades under "
-        "budget_throttle_active) and _build_contemplation_session_options; "
-        "flag-off keeps the session tools=[] and byte-identical. Emits no "
         "gate_activations row.",
     ),
     ExperimentalFlag(
@@ -785,35 +576,93 @@ EXPERIMENTAL_FLAGS: tuple[ExperimentalFlag, ...] = (
         "gate_activations row.",
     ),
     ExperimentalFlag(
-        flag="loop_obsolete_directive_actuator_enabled",
-        review_by="2027-04-30",
-        gate="obsolete_directive_actuator",
-        note="audit_self_model fires mark_plan_obsolete (fire_and_capture + "
-        "verify_obsolete_persisted) on the single pending_review plan a "
-        "next_task_directive names for that lever, records an owned_prune deed "
-        "and clears the directive; a single named plan already off "
-        "pending_review just clears it. Runs with self_directed_tasks_enabled "
-        "off. Off, the directive and plan store are untouched.",
+        flag="plan_workflow_enabled",
+        review_by="2027-06-30",
+        gate="plan_workflow",
+        note="proposal 163's mint workflow: evolve_with_fuel mints a gap plan "
+        "through EvolutionEngine.mint_gap_plan (frame, one plan_author node, "
+        "plan_validity with at most one second turn: a refusal's fix, or a "
+        "review of the accepted draft's reference sites) instead of propose_plan / "
+        "propose_plan_chain (under multi_pr_proposals_enabled its author may "
+        "answer a proposal slice chain). An abstention (needs_human or no_plan) writes one "
+        "plan_workflow gate row and no plan row; off, byte-identical. "
+        "An abstention parks its gap under needs-decision "
+        "(evolution_fuel.park_abstained_gap), so the gap leaves fuel until "
+        "Thomas decides it rather than re-abstaining every tick.",
+    ),
+    ExperimentalFlag(
+        flag="plan_lineage_enabled",
+        review_by="2027-06-30",
+        gate="plan_lineage",
+        note="proposal 164's plan lineage: under the mint workflow, "
+        "maestro/planning/plan_lineage.py keys each plan by what it touches; an "
+        "open lineage appends fenced priors to the author prompt, the draft must "
+        "answer each prior id in answers_prior, and a V3 INVALID writes one "
+        "plan_lineage gate row. Off, byte-identical.",
+    ),
+    ExperimentalFlag(
+        flag="plan_critic_enabled",
+        review_by="2027-06-30",
+        gate="plan_critic",
+        note="proposal 166's K1-K3 plan critics in shadow after a PLAN mint: one "
+        "plan_critic shadow:<decision> gate row, the plan untouched. Off, byte-identical.",
+    ),
+    ExperimentalFlag(
+        flag="plan_unaffected_sites_enabled",
+        review_by="2027-06-30",
+        gate=None,
+        note="proposal 163 V4 disclaims: under the mint workflow the author may list "
+        "unaffected_sites for a same-named reference site of a deleted symbol; V4 "
+        "checks each exists and carries a reason; content-hashed and shown to the "
+        "reviewer. Read in evolution.mint_gap_plan, emits no gate_activations row. "
+        "Off, byte-identical.",
+    ),
+    ExperimentalFlag(
+        flag="plan_forced_callsites_enabled",
+        review_by="2027-06-30",
+        gate=None,
+        note="proposal 163 V5 forced call sites: under the mint workflow the author "
+        "may declare caller files a signature change elsewhere in the plan breaks; "
+        "V5 exempts each from the code-file cap only once AST-proven; content-hashed "
+        "and shown to the reviewer. Read in evolution.mint_gap_plan, emits no "
+        "gate_activations row. Off, byte-identical.",
+    ),
+    ExperimentalFlag(
+        flag="plan_gap_survey_enabled",
+        review_by="2027-06-30",
+        gate=None,
+        note="proposal 163 gap survey: under the mint workflow the author is told "
+        "the gap's file list is the filer's survey, not a boundary; it edits every "
+        "file the change requires and explains unlisted ones in evidence, while the "
+        "gap's Acceptance still binds. Read in evolution.mint_gap_plan, emits no "
+        "gate_activations row. Off, byte-identical.",
     ),
 )
 
+#: The overhaul flags gate a workflow that replaces a legacy path; each is also
+#: an :data:`EXPERIMENTAL_FLAGS` entry.
+OVERHAUL_FLAGS: frozenset[str] = frozenset(
+    {"plan_workflow_enabled", "plan_lineage_enabled", "plan_critic_enabled"},
+)
 
-#: The default-on cut-over flags live on today's tree. A source census finds ten:
-#: seven genuine collapse targets once burned in (the proposal-089
+
+#: The default-on cut-over flags live on today's tree. A source census finds nine:
+#: five genuine collapse targets once burned in (the proposal-089
 #: observed ready-and-waiting stand-down ``observed_ready_standdown_enabled``,
 #: graduated 2026-08-25, the committed-but-unpushed push actuator
 #: ``owned_committed_push_actuator_enabled``, graduated 2026-08-26, the
 #: proposal-122 account-dashboard navigation shell ``account_ui_v2``, graduated
 #: 2026-09-03, and the proposal-128 merge-queue cutover kill-switch
-#: ``tend_main_merge_enabled``, plus the proposal-130 observe-only attend phase
-#: ``conscious_workspace_observe_enabled``, flipped on 2026-09-30, and the
-#: proposal-116 plan-mill closure levers ``generation_admission_enabled`` and
-#: ``retire_unlanded_limitations_enabled``, graduated 2026-10-07) and three whose off-path doubles as a permanent
-#: fallback (``enable_session_reuse``, ``structured_transcripts_enabled``,
-#: ``gate_lease_enabled``), recorded ``retain`` with their reason. The first
+#: ``tend_main_merge_enabled``, plus the proposal-161
+#: ``self_review_own_session_enabled``) and four whose off-path doubles as a
+#: permanent fallback (``enable_session_reuse``,
+#: ``structured_transcripts_enabled``, ``gate_lease_enabled``, and the
+#: proposal-159/160 freeze kill switch ``loop_implementation_enabled``),
+#: recorded ``retain`` with their reason. The first
 #: genuine collapse target the census found,
 #: ``live_work_corpus_enabled``, was collapsed and its entry dropped (proposal 111) —
-#: the runbook this mechanism exists to serve. A
+#: the runbook this mechanism exists to serve. The proposal-116 admission lever
+#: was deleted outright by proposal 165 step 2. A
 #: bounded, self-pruning registry: :func:`find_stage_violations` reds the build the
 #: moment an entry's stage and its off-path fall out of step, so a completed collapse
 #: must drop its entry rather than leaving a marker behind.
@@ -822,7 +671,7 @@ CUTOVER_FLAGS: tuple[CutoverFlag, ...] = (
         flag="enable_session_reuse",
         proposal=None,
         cutover_cycle="2026-04-18",
-        off_path_symbol="_get_or_create_session",
+        off_path_symbol="open_run_session",
         review_by="2027-04-30",
         stage="retain",
         note="stateless per-call query() off-path doubles as the create_session-"
@@ -936,60 +785,31 @@ CUTOVER_FLAGS: tuple[CutoverFlag, ...] = (
         "resync is confirmed retired.",
     ),
     CutoverFlag(
-        flag="conscious_workspace_observe_enabled",
-        proposal=130,
-        cutover_cycle="2026-09-30",
-        off_path_symbol="conscious_workspace_observe_enabled",
+        flag="loop_implementation_enabled",
+        proposal=159,
+        cutover_cycle="2026-10-23",
+        off_path_symbol="loop_implementation_enabled",
+        review_by="2027-04-30",
+        stage="retain",
+        note="deliberate operational kill switch ([loop] implementation_enabled, "
+        "proposal 159 W-A / step 160.1): flag-off makes _phase_will_run never "
+        "schedule implement_approved_plans; tend, remediation and run_task are "
+        "untouched. The production freeze it held was lifted by the proposal 159 "
+        "G-C flip (2026-12-02) and is re-applied if G-C is RETIRE. Retained, not "
+        "a collapse target.",
+    ),
+    CutoverFlag(
+        flag="self_review_own_session_enabled",
+        proposal=161,
+        cutover_cycle="2026-10-24",
+        off_path_symbol="self_review_own_session_enabled",
         review_by="2027-03-31",
         stage="cutover",
-        note="proposal 130 step 11 blind burn-in: observation flipped on "
-        "everywhere in one reversible base change (the proposal rules out a "
-        "prod-only canary — a fleet of one gains no isolation from environment "
-        "divergence). On, the zero-SDK attend phase between tend_evolution_prs "
-        "and contemplate assembles one ConsciousMoment and appends one episode "
-        "per pass; the moment is injected nowhere (broadcast stays dark behind "
-        "conscious_workspace_broadcast_enabled until step 12's human go/no-go). "
-        "Flag-off, read in loop.lifecycle.phase_will_run, the phase never runs "
-        "and state writes are byte-identical — the rollback. Window: >=100 "
-        "completed episodes and >=14 days, whichever is later; criteria in the "
-        "'Conscious-access observation burn-in (proposal 130)' subsection of "
-        "docs/self-evolution.md. Step 13 collapses the field and its guard "
-        "branch on positive evidence, or deletes the workspace, so the flag is "
-        "its own off_path_symbol. Emits no gate_activations row. Proposal 149 "
-        "flipped base off: no moment was ever cited, so this zero-citation "
-        "writer is stopped; collapse is left to the workspace decommission.",
-    ),
-    CutoverFlag(
-        flag="generation_admission_enabled",
-        proposal=116,
-        cutover_cycle="2026-10-07",
-        off_path_symbol="generation_admission_enabled",
-        review_by="2027-04-30",
-        stage="cutover",
-        note="proposal 116's evolution-plan admission gate, graduated 2026-10-07 "
-        "from a prod-only canary to base default-on after the 'Plan-mill closure "
-        "canary (proposal 116)' window moved every criterion the right way. "
-        "Flag-off skips the guard branch in Evolution.submit_for_review, "
-        "restoring the un-gated submission. Emits no gate_activations row. "
-        "Collapse deletes the field and makes the guard unconditional once a "
-        "further window confirms no starved legitimate mint, so the field is its "
-        "own off_path_symbol.",
-    ),
-    CutoverFlag(
-        flag="retire_unlanded_limitations_enabled",
-        proposal=116,
-        cutover_cycle="2026-10-07",
-        off_path_symbol="retire_unlanded_limitations_enabled",
-        review_by="2027-04-30",
-        stage="cutover",
-        note="proposal 116's retire-unlanded-limitations fuel-starve, graduated "
-        "2026-10-07 from a prod-only canary to base default-on after the "
-        "'Plan-mill closure canary (proposal 116)' window moved every criterion "
-        "the right way. Flag-off skips the guard branch in contemplate, "
-        "restoring mirroring of every limitation. Emits no gate_activations "
-        "row. Collapse deletes the field and makes the guard unconditional once "
-        "a further window confirms no over-filtered genuine limitation, so the "
-        "field is its own off_path_symbol.",
+        note="self_review's own-session arm (evolution_quality.self_review, "
+        "loop/implementation.implement_plan), base default-on since proposal 161 "
+        "step 4 made call-policy resolution unconditional; Config refuses false "
+        "because the implementer's session runs at a different effort tier. "
+        "Collapse deletes the field and the on-implementer-session off-branch.",
     ),
 )
 
@@ -1001,16 +821,14 @@ CUTOVER_FLAGS: tuple[CutoverFlag, ...] = (
 #: is future-dated relative to the day this manifest was authored (2026-08-21),
 #: mirroring the ``EXPERIMENTAL_FLAGS`` idiom — a crossed horizon is the intended
 #: red-build signal, not a same-week emergency — so a canary whose documented window
-#: already elapsed (the proposal-090 set) carries a near-future *grace* horizon with
+#: already elapsed carries a near-future *grace* horizon with
 #: the true deploy date + window recorded in its ``note``. Note that
-#: ``phantom_escalation_delivery_enabled``, ``unconfirmed_landing_forced_enabled``,
-#: ``pre_mint_generation_gate_enabled``, ``self_model_external_anchor_enabled``,
-#: ``refutable_standdown_enabled``, ``sdk_single_use_evolution_calls_enabled``,
-#: ``self_review_own_session_enabled``, ``sdk_call_policy_resolution_enabled``,
+#: ``refutable_standdown_enabled``,
 #: ``gate_environment_oracle_enabled``, ``gate_budget_lease_owned_enabled``,
 #: ``host_capacity_sensor_enabled``, ``grounded_planning_enabled``,
 #: ``grounded_planning_rejection_tool_enabled``,
-#: ``loop_plan_feedback_enabled``,
+#: ``loop_plan_feedback_enabled``, ``plan_workflow_enabled``,
+#: ``plan_lineage_enabled``, ``multi_pr_proposals_enabled``,
 #: and ``generator_reality_grounding_enabled`` also
 #: appear in
 #: :data:`EXPERIMENTAL_FLAGS` on the *base default-off* axis — the
@@ -1027,50 +845,6 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         "(5e4fd220).",
     ),
     EnvOverlayCanary(
-        flag="phantom_escalation_delivery_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 090 forced-arm canary; criteria in the 'Forced-arm "
-        "graduation criteria (proposal 090)' subsection of docs/self-evolution.md; "
-        "deployed 2026-07-11 (a9320f3c), 30-day window (elapsed 2026-08-10) — "
-        "near-future grace horizon keeps the lateness a live signal. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern). Re-dated "
-        "2026-10-01 from 2026-09-30: deferral only, no graduation verdict yet.",
-    ),
-    EnvOverlayCanary(
-        flag="unconfirmed_landing_forced_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 090 forced-arm canary; criteria in the 'Forced-arm "
-        "graduation criteria (proposal 090)' subsection of docs/self-evolution.md; "
-        "deployed 2026-07-11 (a9320f3c), 30-day window (elapsed 2026-08-10) — "
-        "near-future grace horizon keeps the lateness a live signal. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern). Re-dated "
-        "2026-10-01 from 2026-09-30: deferral only, no graduation verdict yet.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_reality_refutation_display_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 090 reality-refutation watchdog canary (TOML [audit] "
-        "reality_refutation_display_enabled); criteria in the 'Forced-arm "
-        "graduation criteria (proposal 090)' subsection of docs/self-evolution.md; "
-        "deployed 2026-07-11 (a9320f3c), 30-day window (elapsed 2026-08-10) — "
-        "near-future grace horizon keeps the lateness a live signal. Re-dated "
-        "2026-10-01 from 2026-09-30: deferral only, no graduation verdict yet.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_reality_refutation_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 090 reality-refutation watchdog canary (TOML [audit] "
-        "reality_refutation_enabled); criteria in the 'Forced-arm graduation "
-        "criteria (proposal 090)' subsection of docs/self-evolution.md; deployed "
-        "2026-07-11 (a9320f3c), 30-day window (elapsed 2026-08-10) — near-future "
-        "grace horizon keeps the lateness a live signal. Re-dated "
-        "2026-10-01 from 2026-09-30: deferral only, no graduation verdict yet.",
-    ),
-    EnvOverlayCanary(
         flag="gate_observation_enabled",
         env="production",
         review_by="2026-10-31",
@@ -1084,58 +858,6 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         "gate_convergence_terminal activation rows); flag-off is byte-identical, so "
         "a dark-launched off-everywhere build would gather none — the observation "
         "must run where the PRs are.",
-    ),
-    EnvOverlayCanary(
-        flag="pre_mint_generation_gate_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 120 pre-mint generation authority canary; criteria in the "
-        "'Pre-mint generation authority canary (proposal 120)' subsection of "
-        "docs/self-evolution.md; deployed 2026-09-07 on the production overlay "
-        "merge with a one-production-dream-window observation period. Shipped in "
-        "one canary with self_model_external_anchor_enabled (Step 9 depends on "
-        "Step 7). Also in EXPERIMENTAL_FLAGS on the base default-off axis "
-        "(distinct concern).",
-        justification="Observability, not a feature-gate: the per-channel "
-        "dead-on-arrival-mints evidence Step 9's decommission is gated on accrues "
-        "only where the autonomous loop actually mints plans (production), and the "
-        "saturation-only pre-mint arm (theme judged per-candidate at the "
-        "submission door since #4151) must be watched under real backlog "
-        "conditions before this can graduate to a base default.",
-    ),
-    EnvOverlayCanary(
-        flag="self_model_external_anchor_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 120 pre-mint generation authority canary (Phase C anchor); "
-        "criteria in the 'Pre-mint generation authority canary (proposal 120)' "
-        "subsection of docs/self-evolution.md; deployed 2026-09-07 on the "
-        "production overlay merge with a one-production-dream-window observation "
-        "period. Shipped in one canary with pre_mint_generation_gate_enabled (Step "
-        "9 depends on Step 7). Also in EXPERIMENTAL_FLAGS on the base default-off "
-        "axis (distinct concern).",
-        justification="Observability, not a feature-gate: the Phase C anchor must "
-        "be burned in before the Step 9 decommission lands, and its effect on the "
-        "limitations_known admission rate can only be measured where the loop runs "
-        "the priced update_self_model against a real backlog (production), so it is "
-        "a prod-only canary rather than a dark-launched off-everywhere feature.",
-    ),
-    EnvOverlayCanary(
-        flag="grounded_reflection_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 132 grounded contemplation canary; criteria in the "
-        "'Grounded contemplation canary (proposal 132)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge with a "
-        "one-production-dream-window observation period. Also in EXPERIMENTAL_FLAGS "
-        "on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the RCA #3842 introspect "
-        "terminal-error crash class only recurs (or stays closed) under the live "
-        "priced reflection, and reflection-cited premise accuracy can only be "
-        "measured where the loop runs contemplation against a real backlog "
-        "(production); flag-off is byte-identical, so a dark-launched off-everywhere "
-        "build would gather no crash-recurrence or premise-accuracy evidence — the "
-        "observation must run where the loop reflects.",
     ),
     EnvOverlayCanary(
         flag="attempt_disposition_enabled",
@@ -1166,96 +888,9 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         justification="Observability, not a feature-gate: the ungrounded-premise "
         "rejection rate the grounding guard produces only accrues where the "
         "autonomous loop actually authors and submits plans against a real backlog "
-        "(production) — the UNGROUNDED-RATE contemplation sensor and the "
-        "[ungrounded:<category>] obsolete reasons; flag-off is byte-identical, so a "
+        "(production) — the [ungrounded:<category>] obsolete reasons; flag-off is byte-identical, so a "
         "dark-launched off-everywhere build would gather no false-rejection "
         "evidence — the observation must run where plans are submitted.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_self_calibration_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 129 consciousness-as-measured-function canary (TOML [audit] "
-        "self_calibration_enabled); criteria in the 'Consciousness measured-function "
-        "canary (proposal 129)' subsection of docs/self-evolution.md; deployed by "
-        "this PR's production merge with a one-production-dream-window observation "
-        "period. Also in EXPERIMENTAL_FLAGS on the base default-off axis (distinct "
-        "concern).",
-        justification="Observability, not a feature-gate: a scored self-prediction "
-        "track record only accrues where the priced reflection actually confronts "
-        "resolved bets against measured task/gate/plan history (production) — the "
-        "SELF-CALIBRATION contemplation line and the predictions ledger; flag-off is "
-        "byte-identical, so a dark-launched off-everywhere build would gather no "
-        "calibration evidence — the observation must run where the loop reflects.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_calibration_verdict_authority_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 129 consciousness-as-measured-function canary (TOML [audit] "
-        "calibration_verdict_authority_enabled); criteria in the 'Consciousness "
-        "measured-function canary (proposal 129)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge with a "
-        "one-production-dream-window observation period. Also in EXPERIMENTAL_FLAGS "
-        "on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: measured-vs-narrated "
-        "verdict agreement/divergence only accrues where the oracle re-scores open "
-        "bets each cycle against real settlement (production) — the "
-        "calibration_verdict_authority gate-activation rows and the by_verdict_source "
-        "split; flag-off is byte-identical, so a dark-launched off-everywhere build "
-        "would gather no divergence evidence — the observation must run where the "
-        "loop reflects.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_evidence_bound_claims_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 129 consciousness-as-measured-function canary (TOML [audit] "
-        "evidence_bound_claims_enabled); criteria in the 'Consciousness "
-        "measured-function canary (proposal 129)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge with a "
-        "one-production-dream-window observation period. Also in EXPERIMENTAL_FLAGS "
-        "on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: whether capability claims "
-        "carry resolvable evidence only accrues where update_self_model authors real "
-        "claims against live task/SHA/sensor anchors (production) — the "
-        "SelfModel.claim_evidence resolution statuses and the unbound-claim [audit] "
-        "questions; flag-off writes nothing, so a dark-launched off-everywhere build "
-        "would gather no citation-resolution evidence — the observation must run "
-        "where the self-model is authored.",
-    ),
-    EnvOverlayCanary(
-        flag="audit_refutation_accountability_enabled",
-        env="production",
-        review_by="2026-11-30",
-        note="proposal 129 consciousness-as-measured-function canary (TOML [audit] "
-        "refutation_accountability_enabled); criteria in the 'Consciousness "
-        "measured-function canary (proposal 129)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge with a "
-        "one-production-dream-window observation period. Also in EXPERIMENTAL_FLAGS "
-        "on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: whether a refuted "
-        "mechanical_fact finding keeps recurring across the threshold only accrues "
-        "where the live loop re-audits real git/ledger state each cycle (production) "
-        "— the refutation_accountability gate-activation rows and the "
-        "REALITY-REFUTATION contemplation clause; flag-off keeps open_questions "
-        "byte-identical, so a dark-launched off-everywhere build would gather no "
-        "recurrence evidence — the observation must run where the audit re-fires.",
-    ),
-    EnvOverlayCanary(
-        flag="undercredited_landing_enabled",
-        env="production",
-        review_by="2026-12-31",
-        note="issue #3280 Tier 1 landing-credit grounding canary (TOML [audit] "
-        "undercredited_landing_enabled, audit rule 20); criteria in the "
-        "'Landing-credit grounding canary (issue #3280)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge.",
-        justification="Observability, not a feature-gate: whether a landing git "
-        "proves happened is being under-credited only accrues where the loop "
-        "authors real commits against a real origin/main (production) — the rule's "
-        "[audit] findings and audit_history.jsonl rows are computed from "
-        "extract_self_committed_shas over live task history, so a dark-launched "
-        "off-everywhere build would gather no under-credit evidence.",
     ),
     EnvOverlayCanary(
         flag="reconcile_near_miss_enabled",
@@ -1270,7 +905,7 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         "band only exists where real own PRs drift behind a real origin/main "
         "(production) — the rule measures commits_behind and merge truth on live "
         "host state, so off-everywhere there is no PR to measure and no "
-        "'Reconcile+push #N' directive to evaluate.",
+        "'Reconcile+push #N' finding to evaluate.",
     ),
     EnvOverlayCanary(
         flag="refutable_standdown_enabled",
@@ -1285,8 +920,7 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         justification="Observability, not a feature-gate: a handoff-ready latch "
         "can only be refuted where real sibling PRs merge against a real "
         "origin/main and flip an owned PR's live owed act to CODE_OWED "
-        "(production) — the standdown_refuted gate rows, the [standdown-refuted] "
-        "PR-LAPS clause and measure_contradicted_standdowns all fold over live "
+        "(production) — the standdown_refuted gate rows fold over live "
         "host/ledger state, so a dark-launched off-everywhere build would gather "
         "no release evidence; flag-off is byte-identical, and the deadlock this "
         "releases (a stood-down CONFLICTING PR starving the task queue) is itself "
@@ -1300,31 +934,14 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         "prestamp_merge_truth_gate_enabled, proposal 087); criteria in the "
         "'Landing-credit grounding canary (issue #3280)' subsection of "
         "docs/self-evolution.md; deployed by this PR's production merge. Paired "
-        "with the two Tier 1 [audit] canaries so both directions of the "
-        "credit/over-claim axis move together.",
+        "with the Tier 1 [audit] rule-21 near-band reconcile canary (the "
+        "rule-20 credit arm was retired in proposal 169 step 7).",
         justification="Observability, not a feature-gate: an over-claimed success "
         "naming #N can only be caught against a live is_pr_settled read of a real "
         "PR (production) — the write-time downgrade's provenance stamps and the "
-        "rule-14 finding rate it is meant to displace are both production-only "
+        "post-hoc over-claim rate it is meant to displace are both production-only "
         "measurements, so a dark-launched off-everywhere build would gather no "
         "over-claim evidence.",
-    ),
-    EnvOverlayCanary(
-        flag="sdk_single_use_evolution_calls_enabled",
-        env="production",
-        review_by="2026-12-31",
-        note="proposal 139 single-use evolution calls canary (TOML [sdk] "
-        "single_use_evolution_calls_enabled); criteria in the 'Single-use "
-        "evolution calls canary (proposal 139)' subsection of "
-        "docs/self-evolution.md; deployed by this PR's production merge with a "
-        ">=14-day observation window. Also in EXPERIMENTAL_FLAGS on the base "
-        "default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the chained-curate "
-        "self-refine rate and the per-caller context/cost figures come only from "
-        "real evolve -> curate -> dream chains, which run only where [loop] "
-        "curate_enabled is on (a PROD_ONLY_OPERATIONAL divergence) — so a "
-        "dark-launched off-everywhere build would gather no evidence; flag-off is "
-        "byte-identical to today's shared slot-B session.",
     ),
     EnvOverlayCanary(
         flag="cooldown_signature_keying_enabled",
@@ -1377,55 +994,6 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         "flag-off is byte-identical.",
     ),
     EnvOverlayCanary(
-        flag="self_review_own_session_enabled",
-        env="production",
-        review_by="2026-12-31",
-        note="proposal 140 declared-effort canary (TOML [loop] "
-        "self_review_own_session_enabled); criteria in the 'Declared-effort "
-        "canary (proposal 140)' subsection of docs/self-evolution.md; deployed by "
-        "this PR's production merge with a >=7-day observation window. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the independent-review "
-        "readings (first-round LGTM rate, zero-tool-call LGTM share, self-review "
-        "context p50) fold only over real implement -> self_review lineages, "
-        "which run only in the production loop, so a dark-launched "
-        "off-everywhere build would gather no evidence; flag-off is "
-        "byte-identical to today's review turn on the implementer's session.",
-    ),
-    EnvOverlayCanary(
-        flag="sdk_call_policy_resolution_enabled",
-        env="production",
-        review_by="2026-12-31",
-        note="proposal 140 declared-effort canary (TOML [sdk] "
-        "call_policy_resolution_enabled); criteria in the 'Declared-effort "
-        "canary (proposal 140)' subsection of docs/self-evolution.md; deployed by "
-        "this PR's production merge with a >=7-day observation window. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the per-caller tier "
-        "effort on cost_samples.jsonl rows and the implementation / planning "
-        "tripwires (failed/abandoned attempt share, auto_fix rounds, rejection "
-        "rate) fold only over the full evolve chain, which runs only in the "
-        "production loop; the seam's mismatch raise also needs the prod-only "
-        "single-use evolution calls canary on, so a dark-launched off-everywhere "
-        "build would gather no evidence; flag-off is byte-identical.",
-    ),
-    EnvOverlayCanary(
-        flag="sdk_enforced_tool_surface_enabled",
-        env="production",
-        review_by="2026-12-31",
-        note="proposal 142 enforced tool-surface canary (TOML [sdk] "
-        "enforced_tool_surface_enabled); criteria in the 'Enforced tool-surface "
-        "canary (proposal 142)' subsection of docs/self-evolution.md; deployed by "
-        "this PR's production merge with a >=14-day observation window. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the off-surface and "
-        "default-toolbelt figures maestro tool-surface-audit reports fold only "
-        "over real implement, auto_fix, self_review, execute_step and "
-        "respond_to_messages sidecars, which run only in the production loop, so "
-        "a dark-launched off-everywhere build would gather no evidence; flag-off "
-        "is byte-identical.",
-    ),
-    EnvOverlayCanary(
         flag="gate_budget_lease_owned_enabled",
         env="production",
         review_by="2026-12-31",
@@ -1458,7 +1026,7 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         justification="Observability, not a feature-gate: the saturation the "
         "sensor calibrates against — safe-deploy.sh build-cache disk churn and "
         "stop/rebuild swap pressure — happens only on the production host, since "
-        "CI runs off the production host and dev has no deploy window. "
+        "CI runs on the dedicated metronome host and dev has no deploy window. "
         "Off elsewhere the health summary stays byte-identical.",
     ),
     EnvOverlayCanary(
@@ -1525,25 +1093,116 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
         env="production",
         review_by="2027-01-31",
         note="proposal 136 generator reality grounding canary (TOML [loop] "
-        "generator_reality_grounding_enabled). Criteria in the 'Generator reality "
-        "grounding canary (proposal 136)' subsection of docs/self-evolution.md; "
-        "deployed by this PR's production merge with a window of >=30 "
-        "human-decided plans, shared with proposal 143's. Also in "
-        "EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern).",
-        justification="Observability, not a feature-gate: the falsification "
-        "figures — the already-shipped / false-premise / not-needed rejection "
-        "classes and the content-death share of measure-dead-on-arrival-mints — "
-        "accrue only where Thomas decides plans the live loop mints, and the "
-        "planner reads the measured-problem ids it must cite only through the "
-        "prod-only grounded planning canary's read_reality_inventory tool, so a "
-        "dark-launched off-everywhere build would gather no evidence; flag-off is "
-        "byte-identical to today's door.",
+        "generator_reality_grounding_enabled). Since proposal 162 step 2 the "
+        "advisory problem_ref parse it gated was its last read, and that parse "
+        "was deleted with the problem_ref field; the flag is now read-less and "
+        "proposal 175 step 4 retires the flag and this canary. See the "
+        "'Generator reality grounding canary (proposal 136)' subsection of "
+        "docs/self-evolution.md.",
+        justification="The flag is read-less now that the advisory problem_ref "
+        "parse was deleted with the field; the entry is kept only so proposal "
+        "175 step 4 retires the flag, both overlay lines and this canary "
+        "together.",
+    ),
+    EnvOverlayCanary(
+        flag="plan_workflow_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 159 G-C operator flip (2026-12-02, Thomas) (TOML [loop] "
+        "plan_workflow_enabled): the mint workflow (mint_gap_plan) replaces "
+        "propose_plan / propose_plan_chain in evolve_with_fuel. RETIRE rule: if "
+        "G-C is RETIRE, delete "
+        "this overlay line and restore the G-A freeze. Also in EXPERIMENTAL_FLAGS "
+        "on the base default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: the G-C minimums (plans minted, "
+        "human-decided, valid) accrue only where the live loop mints from "
+        "trusted gap fuel and Thomas decides the plans (production), so a "
+        "dark-launched off-everywhere build would gather none; base stays "
+        "byte-identical (flag off).",
+    ),
+    EnvOverlayCanary(
+        flag="plan_lineage_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 159 G-C operator flip (2026-12-02, Thomas) (TOML [loop] "
+        "plan_lineage_enabled): under the mint workflow, an open plan lineage appends "
+        "fenced priors to the author prompt and the draft must answer each prior id "
+        "in answers_prior (the closure refusal was deleted). RETIRE rule: if G-C is RETIRE, delete "
+        "this overlay line and restore the G-A freeze. Also in EXPERIMENTAL_FLAGS "
+        "on the base default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: the G-C minimums (plans minted, "
+        "human-decided, valid) accrue only where the live loop mints from "
+        "trusted gap fuel and Thomas decides the plans (production), so a "
+        "dark-launched off-everywhere build would gather none; base stays "
+        "byte-identical (flag off).",
+    ),
+    EnvOverlayCanary(
+        flag="multi_pr_proposals_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 167 operator flip (2026-12-09, Thomas) (TOML [loop] "
+        "multi_pr_proposals_enabled): under the mint workflow (167.2, #4871) the "
+        "author may answer an ordered slice chain, persisted through "
+        "submit_proposal_chain and sequenced by _advance_slice_rollouts; it never "
+        "routes through propose_plan_chain. Reversion: delete this overlay line. "
+        "Also in EXPERIMENTAL_FLAGS on the base default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: chain evidence (proposals "
+        "minted, head-slice decisions, slices promoted, paused or abandoned, dedup "
+        "exemptions for sibling slices) accrues only where the live loop mints from "
+        "trusted gap fuel and Thomas decides the plans (production); base stays "
+        "byte-identical (flag off).",
+    ),
+    EnvOverlayCanary(
+        flag="plan_unaffected_sites_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 163 V4 disclaims (TOML [loop] plan_unaffected_sites_enabled): "
+        "the mint author may list a same-named reference site of a deleted symbol "
+        "in unaffected_sites with a reason; V4 checks each exists, the list is "
+        "content-hashed and shown in the review message and PR body. Reversion: "
+        "delete this overlay line. Also in EXPERIMENTAL_FLAGS on the base "
+        "default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: disclaim evidence (listed "
+        "sites, their refusals, the reviewer's decisions on plans carrying them) "
+        "accrues only where the live loop mints from trusted gap fuel and Thomas "
+        "decides the plans (production); base stays byte-identical (flag off).",
+    ),
+    EnvOverlayCanary(
+        flag="plan_forced_callsites_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 163 V5 forced call sites (TOML [loop] "
+        "plan_forced_callsites_enabled): the mint author may declare caller files "
+        "a delete, rename or required-parameter removal elsewhere in the plan "
+        "breaks; V5 exempts each from the code-file cap only once AST-proven, the "
+        "list is content-hashed and shown in the review message and PR body. "
+        "Reversion: delete this overlay line. Also in EXPERIMENTAL_FLAGS on the "
+        "base default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: forced call-site evidence "
+        "(declarations, their refusals, the reviewer's decisions on plans carrying "
+        "them) accrues only where the live loop mints from trusted gap fuel and "
+        "Thomas decides the plans (production); base stays byte-identical (flag off).",
+    ),
+    EnvOverlayCanary(
+        flag="plan_gap_survey_enabled",
+        env="production",
+        review_by="2027-03-31",
+        note="proposal 163 gap survey (TOML [loop] plan_gap_survey_enabled): the "
+        "mint author instructions call the gap's file list, Scope and Evidence the "
+        "filer's survey, not a boundary; a no_plan grounded only on a file missing "
+        "from the list is not an honest answer; Acceptance still binds. Reversion: "
+        "delete this overlay line. Also in EXPERIMENTAL_FLAGS on the base "
+        "default-off axis (distinct concern).",
+        justification="Observability, not a feature-gate: the change in mint "
+        "abstention and park rates, and in the plans Thomas decides, shows up only "
+        "where the live loop mints from trusted gap fuel (production); base stays "
+        "byte-identical (flag off).",
     ),
 )
 
 
 #: Today's prod-only canary flag-set, frozen 2026-08-24 as a dated, grandfathered
-#: baseline. These five flags were enabled prod-only before this increment demoted
+#: baseline. These flags were enabled prod-only before this increment demoted
 #: environment divergence as a *feature-gating* tool, so each carries an empty
 #: :attr:`EnvOverlayCanary.justification` — they are grandfathered, not justified.
 #: Any *new* :data:`PROD_ONLY_CANARIES` entry (a flag **not** in this baseline) must
@@ -1559,10 +1218,6 @@ PROD_ONLY_CANARIES: tuple[EnvOverlayCanary, ...] = (
 PROD_ONLY_CANARY_BASELINE: frozenset[str] = frozenset(
     {
         "context7_mcp_enabled",
-        "phantom_escalation_delivery_enabled",
-        "unconfirmed_landing_forced_enabled",
-        "audit_reality_refutation_display_enabled",
-        "audit_reality_refutation_enabled",
     },
 )
 
@@ -1586,8 +1241,9 @@ PROD_ONLY_OPERATIONAL: tuple[EnvOverlayDivergence, ...] = (
         env="production",
         note="permanent: autonomous plan-curation phase (TOML [loop] "
         "curate_enabled) enabled in production only by operational choice; base "
-        "off. Enabled 2026-06-12 (2d6a6287). No graduation horizon — must stay "
-        "diverged.",
+        "off. Enabled 2026-06-12 (2d6a6287); frozen off by the 159 G-A freeze "
+        "(2026-10-27) and restored by the 159 G-C flip (2026-12-02). No "
+        "graduation horizon — must stay diverged.",
     ),
 )
 
@@ -1609,20 +1265,6 @@ PROD_ONLY_OPERATIONAL: tuple[EnvOverlayDivergence, ...] = (
 #: tracks the *base* default-on to collapse lifecycle, a distinct concern from this
 #: overlay divergence and deliberately not conflated with it.
 PROD_ONLY_DISABLED: tuple[EnvOverlayCanary, ...] = (
-    EnvOverlayCanary(
-        flag="branch_promotion_pressure_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 116 branch-promotion-pressure burn-in; criteria in the "
-        "'Plan-mill closure canary (proposal 116)' subsection of "
-        "docs/self-evolution.md; deployed 2026-08-21 (dab967dd) with a "
-        "one-production-dream-window observation period — same horizon as the "
-        "additive 116 canaries. The subsystem's deletion is prepared on a feature "
-        "branch and must not merge until that window confirms graduation.",
-        justification="The graduation decision rests on measuring the production "
-        "loop's behaviour with the subsystem inert; no other environment runs the "
-        "autonomous loop long enough to produce that evidence.",
-    ),
     EnvOverlayCanary(
         flag="tend_main_merge_enabled",
         env="production",
@@ -1650,20 +1292,6 @@ PROD_ONLY_DISABLED: tuple[EnvOverlayCanary, ...] = (
         justification="Branch reuse only has real conflict surface against the "
         "production repository's live branch set, so the suppression has to be "
         "scoped to production rather than turned off everywhere.",
-    ),
-    EnvOverlayCanary(
-        flag="self_directed_tasks_enabled",
-        env="production",
-        review_by="2026-10-31",
-        note="proposal 116 plan-mill closure lever: production-only hold on "
-        "self-directed task generation, keeping the production queue driven by "
-        "human and PR-remediation requests; criteria in the 'Plan-mill closure "
-        "canary (proposal 116)' subsection of docs/self-evolution.md; deployed "
-        "2026-08-21 (dab967dd) with a one-production-dream-window observation "
-        "period — the horizon the additive 116 canaries graduated under.",
-        justification="Only the production loop mints self-directed tasks against "
-        "the real repository, so the hold must be a production override rather "
-        "than a base default that would disable the path in tests and dev.",
     ),
 )
 
@@ -1885,64 +1513,6 @@ def find_overdue_flags[FlagT: _HasReviewBy](
     return [f for f in flags if parse_review_by(f.review_by) < today]
 
 
-#: How many days ahead of a ``review_by`` horizon the push-side sensor starts
-#: naming a flag — a monthly-cadence heads-up, so an approaching promote-or-delete
-#: deadline surfaces in contemplation before it reds the build. Kept a named
-#: constant (not a bare ``30`` inside the selector) so the approach window lives in
-#: one reviewable place, mirroring :data:`_MAX_BURN_IN_DIVERGENCES`.
-_HORIZON_APPROACH_DAYS = 30
-
-
-def find_horizons_within[FlagT: _HasReviewBy](
-    flags: Iterable[FlagT], today: date, within_days: int = _HORIZON_APPROACH_DAYS,
-) -> list[FlagT]:
-    """Return the entries whose ``review_by`` is within *within_days* of *today*.
-
-    The push-side analogue of :func:`find_overdue_flags`: where the CI guard fires
-    only *after* a horizon is crossed, this names a horizon that is merely
-    approaching, so the agent can weigh it during contemplation. An
-    already-overdue entry (``review_by`` before *today*, a negative day-delta) is
-    ``<= within_days`` too, so it is naturally included — the caller distinguishes
-    approaching from past. Deterministic and clock-free by the same contract as its
-    sibling: *today* is supplied by the caller, never read from the wall clock, and
-    it is generic over any record exposing a ``review_by`` string.
-    """
-    horizon = timedelta(days=within_days)
-    return [
-        f for f in flags if parse_review_by(f.review_by) - today <= horizon
-    ]
-
-
-def format_flag_horizon_summary(
-    flags: Iterable[ExperimentalFlag],
-    today: date,
-    within_days: int = _HORIZON_APPROACH_DAYS,
-) -> str:
-    """Render a single self-suppressing ``FLAG-HORIZON`` line for due flags.
-
-    A zero-cost measured-data sensor for ``contemplate`` (the push-side, agent-facing
-    analogue of the pull-only :func:`audit_flags_report`): selects the flags within
-    (or past) their ``review_by`` via :func:`find_horizons_within`, and names each
-    with its horizon date, marking the already-past ones ``OVERDUE`` and the merely
-    approaching ones with the remaining day-count. Returns ``""`` when no flag is
-    near or past its horizon — the standard self-suppression guard, so an empty
-    window adds no line. Pure formatting, clock-free (*today* supplied by the
-    caller), no SDK cost.
-    """
-    due = find_horizons_within(flags, today, within_days)
-    if not due:
-        return ""
-    parts: list[str] = []
-    for f in sorted(due, key=lambda flag: (flag.review_by, flag.flag)):
-        horizon = parse_review_by(f.review_by)
-        if horizon < today:
-            parts.append(f"{f.flag} OVERDUE (was {f.review_by})")
-        else:
-            days_left = (horizon - today).days
-            parts.append(f"{f.flag} due {f.review_by} ({days_left}d)")
-    return "FLAG-HORIZON: " + "; ".join(parts)
-
-
 def enabled_only_in_overlay(
     base_flat: Mapping[str, object], overlay_flat: Mapping[str, object],
 ) -> set[str]:
@@ -1954,7 +1524,7 @@ def enabled_only_in_overlay(
     "prod-only-enabled". A key is prod-only-enabled when its
     value is boolean ``True`` in the merged overlay but **not** boolean ``True`` in
     base (off, absent, or any non-``True`` value). Comparing ``is True`` rather than
-    truthiness keeps a numeric override like ``contemplate_every = 5`` — which is not
+    truthiness keeps a numeric override like ``task_every = 5`` — which is not
     a feature-flag enable — correctly out of scope.
     """
     return {
@@ -1977,7 +1547,7 @@ def disabled_only_in_overlay(
     — a base default-on behaviour the overlay turns off, the polarity a burn-in
     dormancy lever or a production kill-switch takes. Comparing ``is True`` on both
     sides rather than truthiness keeps a numeric override like
-    ``contemplate_every = 5`` — which is not a feature-flag disable — correctly out
+    ``task_every = 5`` — which is not a feature-flag disable — correctly out
     of scope, exactly as the additive sibling does.
     """
     return {

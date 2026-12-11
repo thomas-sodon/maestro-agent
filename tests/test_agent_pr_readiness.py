@@ -368,7 +368,7 @@ def test_current_task_focus_finds_owned_wip(make_agent):  # type: ignore[no-unty
     agent.evolution._host.get_open_evolution_pr_states = MagicMock(
         return_value={
             "maestro/evolve/a": SimpleNamespace(
-                number=7, created_at="2026-01-01T00:00:00Z",
+                number=7, created_at="2026-01-01T00:00:00Z", review_decision="",
             ),
         },
     )
@@ -388,7 +388,7 @@ def test_current_task_focus_discretionary_when_external(make_agent):  # type: ig
     agent.evolution._host.get_open_evolution_pr_states = MagicMock(
         return_value={
             "maestro/evolve/a": SimpleNamespace(
-                number=3, created_at="2026-01-01T00:00:00Z",
+                number=3, created_at="2026-01-01T00:00:00Z", review_decision="",
             ),
         },
     )
@@ -419,10 +419,10 @@ def test_current_task_focus_builds_map_over_multiple_prs(make_agent):  # type: i
     agent.evolution._host.get_open_evolution_pr_states = MagicMock(
         return_value={
             "maestro/evolve/a": SimpleNamespace(
-                number=1, created_at="2026-01-01T00:00:00Z",
+                number=1, created_at="2026-01-01T00:00:00Z", review_decision="",
             ),
             "maestro/evolve/b": SimpleNamespace(
-                number=2, created_at="2026-02-01T00:00:00Z",
+                number=2, created_at="2026-02-01T00:00:00Z", review_decision="",
             ),
         },
     )
@@ -443,8 +443,8 @@ def test_current_task_focus_builds_map_over_multiple_prs(make_agent):  # type: i
 def test_current_task_focus_memoizes_open_pr_enumeration(make_agent):  # type: ignore[no-untyped-def]
     """Two consults in one iteration share one ``get_open_evolution_pr_states``.
 
-    The head-of-chain ``wip_primacy`` gate and the audit→directive bridge can
-    both call ``_current_task_focus`` in a single iteration; the per-iteration
+    Evolve implementation deferral, the remediation streak cap and
+    ``self_health`` can each call ``_current_task_focus`` in a single iteration; the per-iteration
     enumeration snapshot (``_open_owned_pr_states_memo``) means the ``gh pr list``
     behind ``get_open_evolution_pr_states`` runs once, while a fresh iteration
     (memo cleared to ``None``) re-lists. Guards proposal-092 review finding r2.
@@ -453,7 +453,7 @@ def test_current_task_focus_memoizes_open_pr_enumeration(make_agent):  # type: i
     enumerate_mock = MagicMock(
         return_value={
             "maestro/evolve/a": SimpleNamespace(
-                number=7, created_at="2026-01-01T00:00:00Z",
+                number=7, created_at="2026-01-01T00:00:00Z", review_decision="",
             ),
         },
     )
@@ -488,7 +488,7 @@ def test_current_task_focus_threads_the_owed_act_binding(make_agent):  # type: i
     agent.evolution._host.get_open_evolution_pr_states = MagicMock(
         return_value={
             "maestro/evolve/a": SimpleNamespace(
-                number=7, created_at="2026-01-01T00:00:00Z",
+                number=7, created_at="2026-01-01T00:00:00Z", review_decision="",
             ),
         },
     )
@@ -504,3 +504,61 @@ def test_current_task_focus_threads_the_owed_act_binding(make_agent):  # type: i
     assert agent._current_task_focus() == TendOwnedPR(
         pr_number=7, owned_blocker="CI_FAILING",
     )
+
+
+def test_thread_scan_failed_reads_the_strict_thread_scan(make_agent):  # type: ignore[no-untyped-def]
+    """A strict-read VCSError reports a failed scan; a clean read does not."""
+    agent = make_agent()
+    agent.evolution._host.get_pr_review_threads_strict = MagicMock(
+        side_effect=VCSError("graphql down"),
+    )
+    assert agent._thread_scan_failed(7) is True
+    agent._thread_scan_failed_memo.clear()
+    agent.evolution._host.get_pr_review_threads_strict = MagicMock(return_value=[])
+    assert agent._thread_scan_failed(7) is False
+
+
+def test_thread_scan_failed_memoizes_the_fallback_probe(make_agent):  # type: ignore[no-untyped-def]
+    """The fallback strict probe runs once; later asks reuse its answer."""
+    agent = make_agent()
+    agent.evolution._host.get_pr_review_threads_strict = MagicMock(
+        side_effect=VCSError("graphql down"),
+    )
+    assert agent._thread_scan_failed(7) is True
+    agent.evolution._host.get_pr_review_threads_strict = MagicMock(return_value=[])
+    assert agent._thread_scan_failed(7) is True
+    agent.evolution._host.get_pr_review_threads_strict.assert_not_called()
+
+
+def test_thread_scan_failed_agrees_with_cached_readiness(make_agent):  # type: ignore[no-untyped-def]
+    """The probe answers from the read the cached readiness count came from.
+
+    A failed scan cached as ``unresolved_threads == 1`` keeps reading as
+    failed even once the host recovers, so the count and the probe never
+    disagree within the readiness memo's lifetime; a succeeding scan reads
+    as not failed even if the host later errors.
+    """
+    agent = make_agent()
+    _wire_clean(agent)
+    agent.evolution._host.get_pr_review_threads_strict = MagicMock(
+        side_effect=VCSError("graphql down"),
+    )
+    with patch(
+        "maestro.agent._fetch_eligible_overflow_findings",
+        return_value=([], True),
+    ):
+        readiness = agent.observe_pr_readiness(42, "b42")
+        assert readiness.unresolved_threads == 1
+        agent.evolution._host.get_pr_review_threads_strict = MagicMock(
+            return_value=[],
+        )
+        assert agent._thread_scan_failed(42) is True
+        agent.evolution._host.get_pr_review_threads_strict.assert_not_called()
+
+        agent._pr_readiness_memo.clear()
+        agent._thread_scan_failed_memo.clear()
+        agent.observe_pr_readiness(43, "b43")
+        agent.evolution._host.get_pr_review_threads_strict = MagicMock(
+            side_effect=VCSError("graphql down"),
+        )
+        assert agent._thread_scan_failed(43) is False

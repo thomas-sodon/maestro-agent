@@ -73,6 +73,7 @@ from maestro.flag_lifecycle import (
     CUTOVER_FLAGS,
     EXPERIMENTAL_FLAGS,
     FREEZE_DATE,
+    OVERHAUL_FLAGS,
     PROD_ONLY_CANARIES,
     PROD_ONLY_CANARY_BASELINE,
     PROD_ONLY_DISABLED,
@@ -83,10 +84,8 @@ from maestro.flag_lifecycle import (
     audit_flags_report,
     disabled_only_in_overlay,
     enabled_only_in_overlay,
-    find_horizons_within,
     find_overdue_flags,
     find_unjustified_canaries,
-    format_flag_horizon_summary,
     parse_review_by,
 )
 from maestro.toml_config import _KNOWN_EXTERNAL_SECTIONS
@@ -138,30 +137,23 @@ _PLUMBING_METHODS = frozenset(
 #: the build red. Wiring or deleting each flag is deliberately left to a later
 #: human-reviewed PR; this increment only makes them visible.
 _KNOWN_READERLESS_FIELDS: dict[str, str] = {
-    "email_thomas": (
-        "populated from MAESTRO_EMAIL_THOMAS in from_env() but read by no "
-        "consumer — the email surfaces never reference it"
-    ),
-    "shutdown_timeout": (
-        "validated only; the loop's shutdown waits go through "
-        "_safe_shutdown_wait with sleeps/cooldowns, never this field"
-    ),
     "construction_dominance_enabled": (
-        "check_construction_dominance sits in the audit registry list but "
-        "run_all_checks never dispatches it, so the flag never reaches it"
+        "readerless since the check_construction_dominance rule it gated was "
+        "deleted; retained for the config.py/config_settings.py/maestro.toml "
+        "follow-up plan that removes the three fields and TOML lines together"
     ),
     "construction_dominance_threshold": (
-        "consumed only by the undispatched check_construction_dominance rule"
+        "readerless since the check_construction_dominance rule that consumed "
+        "it was deleted; removed by the config/TOML follow-up plan"
     ),
     "construction_dominance_window": (
-        "consumed only by the undispatched check_construction_dominance rule"
+        "readerless since the check_construction_dominance rule that consumed "
+        "it was deleted; removed by the config/TOML follow-up plan"
     ),
-    "publication_license": (
-        "the publisher hardcodes MIT via _format_license_mit, never reading "
-        "this field"
-    ),
-    "publication_secret_scan_enabled": (
-        "the pre-push secret scan runs unconditionally, never gating on this flag"
+    "generator_reality_grounding_enabled": (
+        "read-less since its last reader — the advisory problem_ref parse in "
+        "EvolutionEngine._plan_from_spec — was deleted with the problem_ref "
+        "field; the flag and its canary are retired by proposal 175 step 4"
     ),
 }
 
@@ -296,9 +288,9 @@ def maestro_toml_scalar_pairs(
     replicates the declarative parser's flat-scalar carve-outs so the result is
     directly comparable to :func:`_section_model_pairs`:
 
-    * a top-level section in *external_sections* is skipped wholesale — the
-      ``[review]`` table is consumed by the sibling ``maestro_review`` package and
-      never mirrored into ``Config``;
+    * a top-level section in *external_sections* is skipped wholesale — such a
+      table is consumed by another tool sharing ``maestro.toml`` and never
+      mirrored into ``Config``;
     * a key whose value is a nested table (``dict``) is skipped — this drops the
       hand-parsed ``[sdk.pricing.*]`` and ``[sdk.cli_paced]`` sub-tables the parser
       pulls out with dedicated helpers rather than a section-model field;
@@ -651,7 +643,7 @@ def test_experimental_flags_gate_trace_count_matches_comment() -> None:
     trace; M do not' counts must match the live manifest.
 
     The counts live in prose, not a derived value, so appending a gate-less flag
-    (as ``generation_admission_enabled`` did) silently drifts the '... do not'
+    (as the proposal-116 admission lever did) silently drifts the '... do not'
     tally. Line-based coverage never exercises a comment, so nothing else catches
     it — this guard ties the comment to the data so the count stays honest.
     """
@@ -726,59 +718,6 @@ def test_frame_discharge_bind_flag_manifested_default_off() -> None:
     assert Config().frame_discharge_bind_enabled is False
 
 
-def test_pre_mint_generation_gate_flag_manifested_default_off() -> None:
-    """Proposal 120's ``pre_mint_generation_gate_enabled`` is a manifested
-    default-off experiment with no activation gate.
-
-    It ships ``false``, has a live reader in ``evolve`` (so
-    :func:`test_every_config_field_has_a_reader` passes without an allowlist
-    entry), and carries ``gate=None`` because the pre-mint gate emits no
-    ``gate_activations.jsonl`` row — so it is correctly excluded from the
-    orphan-gate scan. Mirrors
-    :func:`test_frame_discharge_bind_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "pre_mint_generation_gate_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "pre_mint_generation_gate_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().pre_mint_generation_gate_enabled is False
-
-
-def test_self_model_external_anchor_flag_manifested_default_off() -> None:
-    """Proposal 120 Phase C's ``self_model_external_anchor_enabled`` is a
-    manifested default-off experiment with no activation gate.
-
-    It ships ``false``, has live readers in ``contemplate``'s
-    ``update_self_model`` call (``agent.py``) and the rejection-learning path
-    (``evolution.py``) — so :func:`test_every_config_field_has_a_reader` passes
-    without an allowlist entry — and carries ``gate=None`` because the
-    prompt-only anchor emits no ``gate_activations.jsonl`` row, so it is
-    correctly excluded from the orphan-gate scan. Mirrors
-    :func:`test_pre_mint_generation_gate_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "self_model_external_anchor_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "self_model_external_anchor_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().self_model_external_anchor_enabled is False
-
-
 def test_retired_net_burn_objective_flag_absent_from_registries() -> None:
     """Proposal 155 Step 3 deleted the planning-objective flag outright, so it
     is in neither the experimental manifest nor the prod-only canaries."""
@@ -791,13 +730,12 @@ def test_host_capacity_sensor_flag_manifested_default_off() -> None:
     """Proposal 125's ``host_capacity_sensor_enabled`` is a manifested default-off
     experiment with no activation gate.
 
-    It ships ``false``, has live readers in ``contemplate``'s fallback snapshot
-    build and the loop's hoisted status snapshot (``agent.py``) — so
+    It ships ``false``, has a live reader in the loop's hoisted status
+    snapshot (``loop/iteration.py``) — so
     :func:`test_every_config_field_has_a_reader` passes without an allowlist entry
     — and carries ``gate=None`` because folding the reading emits no
     ``gate_activations.jsonl`` row, so it is correctly excluded from the
-    orphan-gate scan. Mirrors
-    :func:`test_self_model_external_anchor_flag_manifested_default_off`.
+    orphan-gate scan.
     """
     entry = next(
         (f for f in EXPERIMENTAL_FLAGS if f.flag == "host_capacity_sensor_enabled"),
@@ -850,30 +788,6 @@ def test_attempt_disposition_flag_manifested_default_off() -> None:
     assert Config().attempt_disposition_enabled is False
 
 
-def test_grounded_reflection_flag_manifested_default_off() -> None:
-    """Proposal 132's ``grounded_reflection_enabled`` is a manifested default-off
-    experiment with no activation gate.
-
-    It ships ``false`` and carries ``gate=None`` because the read-only reflection
-    retrieval surface emits no ``gate_activations.jsonl`` row, so it is correctly
-    excluded from the orphan-gate scan. The session-wiring increment has landed:
-    the flag now has real consumers (``MaestroAgent._grounded_reflection_active``
-    / ``_build_contemplation_session_options``), so it is **no longer** on
-    :data:`_KNOWN_READERLESS_FIELDS` and
-    :func:`test_every_config_field_has_a_reader` finds its reader directly.
-    Mirrors :func:`test_attempt_disposition_flag_manifested_default_off`.
-    """
-    entry = next(
-        (f for f in EXPERIMENTAL_FLAGS if f.flag == "grounded_reflection_enabled"),
-        None,
-    )
-    assert entry is not None, (
-        "grounded_reflection_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().grounded_reflection_enabled is False
-
-
 def test_cooldown_signature_keying_flag_manifested_default_off() -> None:
     """Proposal 137's ``cooldown_signature_keying_enabled`` is a manifested
     default-off experiment with no activation gate.
@@ -884,8 +798,7 @@ def test_cooldown_signature_keying_flag_manifested_default_off() -> None:
     correctly excluded from the orphan-gate scan. Its readers
     (``evolution_tend._signature_released``, reached from
     ``_in_conflict_cooldown`` / ``_in_quality_fix_cooldown``) are real, so it is
-    not on :data:`_KNOWN_READERLESS_FIELDS`. Mirrors
-    :func:`test_grounded_reflection_flag_manifested_default_off`.
+    not on :data:`_KNOWN_READERLESS_FIELDS`.
     """
     entry = next(
         (
@@ -926,34 +839,6 @@ def test_owed_act_binding_flag_manifested_default_off() -> None:
     assert Config().owed_act_binding_enabled is False
 
 
-def test_stale_repeat_bet_guard_flag_manifested_default_off() -> None:
-    """The stale-repeat bet guard's ``stale_repeat_bet_guard_enabled`` is a
-    manifested default-off experiment with a dated ``review_by`` and no gate.
-
-    It ships ``false`` (criterion 4), has a live reader in ``contemplate``
-    (``agent.py``) — so :func:`test_every_config_field_has_a_reader` passes without
-    an allowlist entry — and carries ``gate=None`` because the prompt-only ban
-    block emits no ``gate_activations.jsonl`` row, so it stays out of the
-    orphan-gate scan. Mirrors
-    :func:`test_grounded_reflection_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "stale_repeat_bet_guard_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "stale_repeat_bet_guard_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    # A dated, valid ISO review_by (criterion 4).
-    assert isinstance(parse_review_by(entry.review_by), date)
-    assert Config().stale_repeat_bet_guard_enabled is False
-
-
 def test_gate_lease_cgroup_reserve_flag_manifested_default_off() -> None:
     """Proposal 134's ``gate_lease_cgroup_reserve_enabled`` is a manifested
     default-off experiment with no activation gate.
@@ -962,8 +847,7 @@ def test_gate_lease_cgroup_reserve_flag_manifested_default_off() -> None:
     policy that emits no ``gate_activations.jsonl`` row — its effect is read from
     the ``available_mib`` / ``bounded_by`` fields stamped unconditionally on every
     ``gate_runs.jsonl`` row instead — so it is correctly excluded from the
-    orphan-gate scan. Mirrors
-    :func:`test_grounded_reflection_flag_manifested_default_off`.
+    orphan-gate scan.
     """
     entry = next(
         (
@@ -1007,36 +891,6 @@ def test_account_ui_v2_flag_manifested_cutover_default_on() -> None:
     assert entry.stage == "cutover"
     assert entry.gate is None
     assert Config().account_ui_v2 is True
-
-
-def test_generation_admission_flag_manifested_cutover_default_on() -> None:
-    """Proposal 116's ``generation_admission_enabled`` graduated onto the cut-over axis.
-
-    Promoted 2026-10-07 from a prod-only canary to the base default, it must
-    leave ``EXPERIMENTAL_FLAGS`` and be tracked in ``CUTOVER_FLAGS`` as still
-    burning in, with no ``gate_activations.jsonl`` row.
-    """
-    assert all(f.flag != "generation_admission_enabled" for f in EXPERIMENTAL_FLAGS)
-    entry = next((f for f in CUTOVER_FLAGS if f.flag == "generation_admission_enabled"), None)
-    assert entry is not None
-    assert entry.stage == "cutover"
-    assert entry.gate is None
-    assert Config().generation_admission_enabled is True
-
-
-def test_retire_unlanded_limitations_flag_manifested_cutover_default_on() -> None:
-    """Proposal 116's ``retire_unlanded_limitations_enabled`` graduated onto the cut-over axis.
-
-    Promoted 2026-10-07 from a prod-only canary to the base default, it must
-    leave ``EXPERIMENTAL_FLAGS`` and be tracked in ``CUTOVER_FLAGS`` as still
-    burning in, with no ``gate_activations.jsonl`` row.
-    """
-    assert all(f.flag != "retire_unlanded_limitations_enabled" for f in EXPERIMENTAL_FLAGS)
-    entry = next((f for f in CUTOVER_FLAGS if f.flag == "retire_unlanded_limitations_enabled"), None)
-    assert entry is not None
-    assert entry.stage == "cutover"
-    assert entry.gate is None
-    assert Config().retire_unlanded_limitations_enabled is True
 
 
 def test_gate_scope_impacted_flag_manifested_with_its_gate() -> None:
@@ -1305,237 +1159,6 @@ def test_audit_flags_report_marks_overdue_row_and_joins_activations() -> None:
     assert by_flag["future_flag"]["activations"] is None
 
 
-def test_find_horizons_within_selects_approaching_and_overdue() -> None:
-    """The push-side selector (proposal 117) returns entries within the window —
-    including already-overdue ones (negative delta) — and excludes a comfortably
-    distant horizon, over synthetic entries and a *fixed* reference date.
-
-    Mirrors :func:`test_overdue_detector_fires_on_seeded_past_horizon`: deterministic
-    (caller-supplied *today*), so the window arithmetic is exercised independent of
-    the wall clock. Uses the default 30-day window.
-    """
-    reference = date(2026, 6, 15)
-    overdue = ExperimentalFlag(
-        flag="overdue_flag", review_by="2026-06-01", gate=None, note="past",
-    )
-    approaching = ExperimentalFlag(
-        flag="approaching_flag", review_by="2026-07-01", gate=None, note="near",
-    )
-    distant = ExperimentalFlag(
-        flag="distant_flag", review_by="2027-01-01", gate=None, note="far",
-    )
-    due = find_horizons_within([overdue, approaching, distant], reference)
-    assert sorted(f.flag for f in due) == ["approaching_flag", "overdue_flag"]
-
-
-def test_find_horizons_within_respects_custom_window() -> None:
-    """A tighter *within_days* excludes a horizon the default window would include —
-    exercising the parameterized window, not just the default."""
-    reference = date(2026, 6, 15)
-    approaching = ExperimentalFlag(
-        flag="approaching_flag", review_by="2026-07-01", gate=None, note="near",
-    )
-    due = find_horizons_within([approaching], reference, within_days=5)
-    assert due == []
-
-
-def test_format_flag_horizon_summary_renders_marks_and_self_suppresses() -> None:
-    """The formatter (proposal 117) renders a ``FLAG-HORIZON`` line naming an
-    approaching flag with its remaining days and marking an overdue one ``OVERDUE``,
-    and returns ``""`` when no flag is near or past its horizon.
-
-    Fixed reference date so the day-count and the empty-window suppression are both
-    exercised deterministically, no wall-clock read.
-    """
-    reference = date(2026, 6, 15)
-    overdue = ExperimentalFlag(
-        flag="overdue_flag", review_by="2026-06-01", gate=None, note="past",
-    )
-    approaching = ExperimentalFlag(
-        flag="approaching_flag", review_by="2026-07-01", gate=None, note="near",
-    )
-    distant = ExperimentalFlag(
-        flag="distant_flag", review_by="2027-01-01", gate=None, note="far",
-    )
-    line = format_flag_horizon_summary([overdue, approaching, distant], reference)
-    assert line.startswith("FLAG-HORIZON: ")
-    assert "overdue_flag OVERDUE (was 2026-06-01)" in line
-    assert "approaching_flag due 2026-07-01 (16d)" in line
-    assert "distant_flag" not in line
-    # Self-suppression: a window holding no due flag renders nothing.
-    assert format_flag_horizon_summary([distant], reference) == ""
-
-
-def test_format_flag_horizon_summary_real_manifest_shape() -> None:
-    """Smoke over the live ``EXPERIMENTAL_FLAGS`` with the real clock: the sensor
-    either self-suppresses or renders a well-formed ``FLAG-HORIZON`` line.
-
-    Asserts shape, not content — the manifest's real dates move over time, so the
-    exact due-set is not pinned; what must hold is that the sensor never emits a
-    malformed line.
-    """
-    line = format_flag_horizon_summary(EXPERIMENTAL_FLAGS, FREEZE_DATE)
-    assert line == "" or line.startswith("FLAG-HORIZON: ")
-
-
-def test_flag_horizon_display_flag_manifested_default_off() -> None:
-    """Proposal 117's ``audit_flag_horizon_display_enabled`` is a manifested
-    default-off experiment with no activation gate.
-
-    It ships ``false``, has a live reader in ``contemplate`` (so
-    :func:`test_every_config_field_has_a_reader` passes without an allowlist entry),
-    and carries ``gate=None`` because the pure display sensor emits no
-    ``gate_activations.jsonl`` row. Mirrors
-    :func:`test_frame_discharge_bind_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "audit_flag_horizon_display_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "audit_flag_horizon_display_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().audit_flag_horizon_display_enabled is False
-
-
-def test_split_due_sensor_flag_manifested_default_off() -> None:
-    """Proposal 147's ``audit_split_due_sensor_enabled`` is a manifested
-    default-off experiment with no activation gate — the read-only display
-    sensor emits no ``gate_activations.jsonl`` row. Mirrors
-    :func:`test_flag_horizon_display_flag_manifested_default_off`.
-    """
-    entry = next(
-        (f for f in EXPERIMENTAL_FLAGS if f.flag == "audit_split_due_sensor_enabled"),
-        None,
-    )
-    assert entry is not None, (
-        "audit_split_due_sensor_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().audit_split_due_sensor_enabled is False
-
-
-def test_split_due_directive_flag_manifested_default_off() -> None:
-    """Proposal 147's split-due directive bridge is a manifested default-off
-    experiment whose fills are traced under the ``split_due_directive`` gate.
-    """
-    entry = next(
-        (f for f in EXPERIMENTAL_FLAGS if f.flag == "audit_split_due_directive_enabled"),
-        None,
-    )
-    assert entry is not None
-    assert entry.gate == "split_due_directive"
-    assert Config().audit_split_due_directive_enabled is False
-
-
-def test_self_calibration_flag_manifested_default_off() -> None:
-    """Proposal 129's ``audit_self_calibration_enabled`` is a manifested default-off
-    experiment with no activation gate.
-
-    It ships ``false``, has live readers in ``cli._build_agent`` and
-    ``agent.contemplate`` (so :func:`test_every_config_field_has_a_reader` passes
-    without an allowlist entry), and carries ``gate=None`` because the prompt-shape
-    change plus ledger-field write emits no ``gate_activations.jsonl`` row. Mirrors
-    :func:`test_flag_horizon_display_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "audit_self_calibration_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "audit_self_calibration_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().audit_self_calibration_enabled is False
-
-
-def test_calibration_verdict_authority_flag_manifested_default_off() -> None:
-    """Proposal 129's ``audit_calibration_verdict_authority_enabled`` is a manifested
-    default-off experiment that carries a gate trace.
-
-    It ships ``false``, has a live reader in ``agent.contemplate`` (so
-    :func:`test_every_config_field_has_a_reader` passes without an allowlist entry),
-    and carries ``gate="calibration_verdict_authority"`` because each measured
-    verdict stamps a ``gate_activations.jsonl`` row. Distinct from the
-    input-capture flag ``audit_self_calibration_enabled`` — the two roll out
-    independently.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "audit_calibration_verdict_authority_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "audit_calibration_verdict_authority_enabled must be tracked in "
-        "EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate == "calibration_verdict_authority"
-    assert Config().audit_calibration_verdict_authority_enabled is False
-
-
-def test_evidence_bound_claims_flag_manifested_default_off() -> None:
-    """Proposal 129's ``audit_evidence_bound_claims_enabled`` is a manifested
-    default-off experiment with no activation gate.
-
-    It ships ``false``, has a live reader in ``agent.contemplate`` (so
-    :func:`test_every_config_field_has_a_reader` passes without an allowlist entry),
-    and carries ``gate=None`` because the prompt-shape change plus the
-    ``claim_evidence`` map write emits no ``gate_activations.jsonl`` row. Mirrors
-    :func:`test_self_calibration_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "audit_evidence_bound_claims_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "audit_evidence_bound_claims_enabled must be tracked in EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate is None
-    assert Config().audit_evidence_bound_claims_enabled is False
-
-
-def test_refutation_accountability_flag_manifested_default_off() -> None:
-    """Proposal 129 Phase C's ``audit_refutation_accountability_enabled`` is a
-    manifested default-off experiment that carries a gate trace.
-
-    It ships ``false``, has a live reader in ``agent._audit_self_model`` (so
-    :func:`test_every_config_field_has_a_reader` passes without an allowlist entry),
-    and carries ``gate="refutation_accountability"`` because each mechanically
-    overturned refutation stamps a ``gate_activations.jsonl`` row. Mirrors
-    :func:`test_calibration_verdict_authority_flag_manifested_default_off`.
-    """
-    entry = next(
-        (
-            f
-            for f in EXPERIMENTAL_FLAGS
-            if f.flag == "audit_refutation_accountability_enabled"
-        ),
-        None,
-    )
-    assert entry is not None, (
-        "audit_refutation_accountability_enabled must be tracked in "
-        "EXPERIMENTAL_FLAGS"
-    )
-    assert entry.gate == "refutation_accountability"
-    assert Config().audit_refutation_accountability_enabled is False
-
-
 def test_prod_only_enabled_flags_are_all_declared() -> None:
     """Every flag enabled in ``maestro.production.toml`` but off in base is declared.
 
@@ -1682,15 +1305,14 @@ def test_every_prod_only_disabled_flag_carries_justification() -> None:
     )
 
 
-#: The issue #3280 landing-credit grounding canary's flag set: Tier 1's two
-#: affirmative audit rules plus Tier 2's write-time downgrade. Tier 3's mechanical
+#: The issue #3280 landing-credit grounding canary's flag set: Tier 1's
+#: rule-21 audit flag plus Tier 2's write-time downgrade. Tier 3's mechanical
 #: actuators (``session_landing_enabled``, ``mergeable_merge_request_enabled``,
 #: ``obligation_fork_floor_enabled``) are deliberately **not** here — they change
 #: outward behaviour and are held for a separate PR landed only after this canary
 #: has been observed.
 _LANDING_CREDIT_CANARY_FLAGS: frozenset[str] = frozenset(
     {
-        "undercredited_landing_enabled",
         "reconcile_near_miss_enabled",
         "prestamp_merge_truth_gate_enabled",
     },
@@ -1711,7 +1333,7 @@ def test_landing_credit_canaries_declared() -> None:
     file text. The disable-direction blind spot of
     :func:`test_prod_only_enabled_flags_are_all_declared` is why this direct pin
     exists: that guard classifies only prod-only *enables*, so it would not notice
-    these three lines being dropped from the overlay.
+    these two lines being dropped from the overlay.
     """
     base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
     prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
@@ -1741,34 +1363,10 @@ def test_landing_credit_canaries_declared() -> None:
         )
 
 
-def test_single_use_evolution_calls_canary_declared() -> None:
-    """Proposal 139's single-use evolution calls flag is a justified prod-only canary.
-
-    Pins the three axes the canary rests on, mirroring
-    :func:`test_landing_credit_canaries_declared`: the flag resolves ``True`` in
-    the base+production merge, stays ``False`` in base ``maestro.toml``, and is
-    declared as a post-baseline :class:`EnvOverlayCanary` with a dated
-    ``review_by`` and a non-empty ``justification``. Dropping the overlay line
-    reds here even though the enable-direction guard would stay silent.
-    """
-    flag = "sdk_single_use_evolution_calls_enabled"
-    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
-    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
-    canaries = {c.flag: c for c in PROD_ONLY_CANARIES}
-    assert prod_config.sdk_single_use_evolution_calls_enabled is True
-    assert base_config.sdk_single_use_evolution_calls_enabled is False
-    entry = canaries.get(flag)
-    assert entry is not None
-    assert entry.env == "production"
-    assert parse_review_by(entry.review_by) > date(2026, 9, 27)
-    assert entry.justification != ""
-    assert flag not in PROD_ONLY_CANARY_BASELINE
-
-
 def test_owed_act_chokepoint_canaries_declared() -> None:
     """Proposal 137's two owed-act flags are justified prod-only canaries.
 
-    Mirrors :func:`test_single_use_evolution_calls_canary_declared` for
+    Mirrors :func:`test_gate_environment_oracle_canary_declared` for
     ``cooldown_signature_keying_enabled`` and ``owed_act_binding_enabled``: each
     resolves ``True`` in the base+production merge, ``False`` in base, and is a
     post-baseline :class:`EnvOverlayCanary` with a dated ``review_by`` and a
@@ -1796,7 +1394,7 @@ def test_owed_act_chokepoint_canaries_declared() -> None:
 def test_gate_environment_oracle_canary_declared() -> None:
     """Proposal 133's gate-runnability oracle flag is a justified prod-only canary.
 
-    Mirrors :func:`test_single_use_evolution_calls_canary_declared`: the flag
+    Mirrors :func:`test_gate_budget_lease_owned_canary_declared`: the flag
     resolves ``True`` in the base+production merge, stays ``False`` in base
     ``maestro.toml``, and is declared as a post-baseline :class:`EnvOverlayCanary`
     with a dated ``review_by`` and a non-empty ``justification``.
@@ -1837,59 +1435,10 @@ def test_gate_budget_lease_owned_canary_declared() -> None:
     assert flag not in PROD_ONLY_CANARY_BASELINE
 
 
-def test_declared_effort_canary_declared() -> None:
-    """Proposal 140's two declared-effort flags are justified prod-only canaries.
-
-    Mirrors :func:`test_single_use_evolution_calls_canary_declared`: both flags
-    resolve ``True`` in the base+production merge, stay ``False`` in base
-    ``maestro.toml``, and are declared as post-baseline
-    :class:`EnvOverlayCanary` entries with a dated ``review_by`` and a non-empty
-    ``justification``.
-    """
-    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
-    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
-    canaries = {c.flag: c for c in PROD_ONLY_CANARIES}
-    assert prod_config.self_review_own_session_enabled is True
-    assert prod_config.sdk_call_policy_resolution_enabled is True
-    assert base_config.self_review_own_session_enabled is False
-    assert base_config.sdk_call_policy_resolution_enabled is False
-    for flag in (
-        "self_review_own_session_enabled",
-        "sdk_call_policy_resolution_enabled",
-    ):
-        entry = canaries.get(flag)
-        assert entry is not None
-        assert entry.env == "production"
-        assert parse_review_by(entry.review_by) > date(2026, 9, 30)
-        assert entry.justification != ""
-        assert flag not in PROD_ONLY_CANARY_BASELINE
-
-
-def test_enforced_tool_surface_canary_declared() -> None:
-    """Proposal 142's enforced tool-surface flag is a justified prod-only canary.
-
-    Mirrors :func:`test_declared_effort_canary_declared`: the flag resolves
-    ``True`` in the base+production merge, stays ``False`` in base
-    ``maestro.toml``, and is a post-baseline :class:`EnvOverlayCanary` entry
-    with a dated ``review_by`` and a non-empty ``justification``.
-    """
-    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
-    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
-    canaries = {c.flag: c for c in PROD_ONLY_CANARIES}
-    assert prod_config.sdk_enforced_tool_surface_enabled is True
-    assert base_config.sdk_enforced_tool_surface_enabled is False
-    entry = canaries.get("sdk_enforced_tool_surface_enabled")
-    assert entry is not None
-    assert entry.env == "production"
-    assert parse_review_by(entry.review_by) > date(2026, 9, 30)
-    assert entry.justification != ""
-    assert "sdk_enforced_tool_surface_enabled" not in PROD_ONLY_CANARY_BASELINE
-
-
 def test_grounded_planning_canary_declared() -> None:
     """Proposal 143's grounded planning flag is a justified prod-only canary.
 
-    Mirrors :func:`test_enforced_tool_surface_canary_declared`: the flag resolves
+    Mirrors :func:`test_gate_environment_oracle_canary_declared`: the flag resolves
     ``True`` in the base+production merge, stays ``False`` in base
     ``maestro.toml``, and is a post-baseline :class:`EnvOverlayCanary` entry
     with a dated ``review_by`` and a non-empty ``justification``. The caller
@@ -1933,6 +1482,52 @@ def test_plan_feedback_canary_declared() -> None:
     assert flag not in PROD_ONLY_CANARY_BASELINE
 
 
+@pytest.mark.parametrize("flag", ["plan_workflow_enabled", "plan_lineage_enabled"])
+def test_plan_workflow_canaries_declared(flag: str) -> None:
+    """The proposal 159 G-C flip's mint-workflow flags are justified prod-only canaries.
+
+    Mirrors :func:`test_plan_feedback_canary_declared`: each flag resolves
+    ``True`` in the base+production merge, stays ``False`` in base, and is a
+    post-baseline :class:`EnvOverlayCanary` with a dated ``review_by`` and a
+    non-empty ``justification``.
+    """
+    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
+    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
+    canaries = {c.flag: c for c in PROD_ONLY_CANARIES}
+    assert getattr(prod_config, flag) is True
+    assert getattr(base_config, flag) is False
+    entry = canaries.get(flag)
+    assert entry is not None
+    assert entry.env == "production"
+    assert parse_review_by(entry.review_by) > date(2026, 12, 2)
+    assert entry.justification != ""
+    assert flag not in PROD_ONLY_CANARY_BASELINE
+
+
+def test_multi_pr_proposals_canary_declared() -> None:
+    """The proposal 167 flip of the mint workflow's slice-chain arm is a justified canary.
+
+    It resolves ``True`` only in the production merge, carries a dated horizon and
+    a justification, stays an experimental (not overhaul) flag, and ships only
+    alongside ``plan_workflow_enabled`` so ``propose_plan_chain`` stays unreachable.
+    """
+    flag = "multi_pr_proposals_enabled"
+    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
+    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
+    canaries = {c.flag: c for c in PROD_ONLY_CANARIES}
+    assert prod_config.multi_pr_proposals_enabled is True
+    assert base_config.multi_pr_proposals_enabled is False
+    assert prod_config.plan_workflow_enabled is True
+    entry = canaries.get(flag)
+    assert entry is not None
+    assert entry.env == "production"
+    assert parse_review_by(entry.review_by) > date(2026, 12, 9)
+    assert entry.justification != ""
+    assert flag not in PROD_ONLY_CANARY_BASELINE
+    assert flag in {f.flag for f in EXPERIMENTAL_FLAGS}
+    assert flag not in OVERHAUL_FLAGS
+
+
 def test_generator_reality_grounding_canary_declared() -> None:
     """Proposal 136's generator reality grounding flag is a justified prod-only canary.
 
@@ -1953,6 +1548,67 @@ def test_generator_reality_grounding_canary_declared() -> None:
     assert parse_review_by(entry.review_by) > date(2026, 10, 7)
     assert entry.justification != ""
     assert flag not in PROD_ONLY_CANARY_BASELINE
+    # Both manifest notes record the flag as read-less now that the advisory
+    # problem_ref parse they used to describe was deleted with the field — the
+    # stale "it still gates/parses problem_ref" claim must be gone.
+    assert "read-less" in entry.note
+    assert "gates only the advisory problem_ref parse" not in entry.note
+    assert "read-less" in entry.justification
+    exp = next(f for f in EXPERIMENTAL_FLAGS if f.flag == flag)
+    assert "read-less" in exp.note
+    assert "now only parses an advisory problem_ref" not in exp.note
+
+
+def test_base_toml_flag_comment_read_less() -> None:
+    """maestro.toml's flag comment states read-less, not a problem_ref parse.
+
+    Criterion 1: the base-overlay comment above
+    ``generator_reality_grounding_enabled`` must no longer claim that
+    ``propose_plan`` parses an advisory ``problem_ref`` and must declare the
+    flag read-less, retired by proposal 175 step 4.
+    """
+    text = _MAESTRO_TOML.read_text(encoding="utf-8")
+    idx = text.index("generator_reality_grounding_enabled = false")
+    comment = text[:idx]
+    block_start = comment.rindex("# Generator reality grounding")
+    block = text[block_start:idx]
+    assert "read-less" in block
+    assert "proposal 175 step 4" in block
+    assert "propose_plan parses an advisory" not in block
+
+
+def test_production_canary_comment_read_less() -> None:
+    """maestro.production.toml's canary comment states read-less.
+
+    Criterion 2: the canary comment must no longer claim the flag gates the
+    problem_ref parse and must declare it read-less pending proposal 175 step 4.
+    """
+    prod_toml = _REPO_ROOT / "maestro.production.toml"
+    text = prod_toml.read_text(encoding="utf-8")
+    idx = text.index("generator_reality_grounding_enabled = true")
+    comment = text[:idx]
+    block_start = comment.rindex("# Proposal 136 — generator reality grounding canary")
+    block = text[block_start:idx]
+    assert "read-less" in block
+    assert "proposal 175 step 4" in block
+    assert "gates only the advisory problem_ref parse" not in block
+
+
+def test_self_evolution_doc_read_less() -> None:
+    """docs/self-evolution.md's grounding paragraph states read-less.
+
+    Criterion 3: the generator reality grounding paragraph must no longer claim
+    the flag gates the problem_ref parse and must declare it read-less pending
+    proposal 175 step 4.
+    """
+    doc = _REPO_ROOT / "docs" / "self-evolution.md"
+    text = doc.read_text(encoding="utf-8")
+    start = text.index("Proposal 136 shipped one reality inventory")
+    end = text.index("\n", start)
+    paragraph = text[start:end]
+    assert "read-less" in paragraph
+    assert "proposal 175 step 4" in paragraph
+    assert "gates only the advisory `problem_ref` parse" not in paragraph
 
 
 def test_landing_credit_tier_three_actuators_stay_off() -> None:
@@ -2000,6 +1656,25 @@ def test_prod_overlay_pins_tend_main_merge_off() -> None:
     assert prod_config.tend_main_merge_enabled is False
     base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
     assert base_config.tend_main_merge_enabled is True
+
+
+def test_prod_overlay_lifts_the_g_a_freeze() -> None:
+    """The proposal 159 G-C flip lifts the G-A production freeze.
+
+    Production implements, evolves on the base cadence and curates again:
+    ``loop_implementation_enabled`` is no longer a prod-only disabled lever, and
+    ``loop_curate_enabled`` is back as a permanent operational divergence.
+    """
+    prod_config = build_config_via_pydantic(_REPO_ROOT, env_name="production")
+    base_config = build_config_via_pydantic(_REPO_ROOT, env_name=None)
+    assert prod_config.loop_implementation_enabled is True
+    assert prod_config.loop_evolve_every == base_config.loop_evolve_every
+    assert prod_config.loop_evolve_every > 0
+    assert prod_config.loop_curate_enabled is True
+    disabled = {entry.flag for entry in PROD_ONLY_DISABLED}
+    assert "loop_implementation_enabled" not in disabled
+    operational = {entry.flag for entry in PROD_ONLY_OPERATIONAL}
+    assert "loop_curate_enabled" in operational
 
 
 def test_no_prod_only_canary_is_overdue() -> None:
@@ -2225,14 +1900,6 @@ def _lifecycle_managed_flags() -> set[str]:
 #: promoted, deleted, or default-flipped flag turns its stale entry red.
 _UNMANIFESTED_DEFAULT_OFF: dict[str, str] = {
     # --- Non-experimental toggles (never need a review horizon) ---
-    "audit_costume_display_enabled": (
-        "observability opt-in — surfaces the audit costume-signature display; a "
-        "diagnostic toggle, never a time-boxed experiment"
-    ),
-    "audit_undefined_coinage_display_enabled": (
-        "observability opt-in — surfaces undefined-coinage findings in the audit "
-        "display; a diagnostic toggle, not an experiment"
-    ),
     "long_context_implementation_enabled": (
         "model-selection mode — extends the long-context cap to Session C / "
         "Executor; a capability toggle, not an experiment"
@@ -2240,10 +1907,6 @@ _UNMANIFESTED_DEFAULT_OFF: dict[str, str] = {
     "peak_throttle_enabled": (
         "operating-mode toggle — enables peak-hour LLM-phase throttling; a "
         "permanent mode switch, not an experiment"
-    ),
-    "conscious_workspace_observe_enabled": (
-        "cut-over flag tracked in CUTOVER_FLAGS, off in base (proposal 149); "
-        "deleted with the workspace decommission"
     ),
     "require_claude_md_update": (
         "prompt-policy toggle — requires a CLAUDE.md update in the implementation "
@@ -2271,46 +1934,18 @@ _UNMANIFESTED_DEFAULT_OFF: dict[str, str] = {
     ),
     # --- Behavioral experiments grandfathered pending an EXPERIMENTAL_FLAGS
     # horizon (the follow-on increment) ---
-    "audit_stall_block_enabled": (
-        "opt-in audit-rule experiment (stall block) awaiting an EXPERIMENTAL_FLAGS "
-        "review_by horizon (the follow-on increment)"
-    ),
-    "audit_undefined_coinage_directive_enabled": (
-        "opt-in audit-rule experiment (undefined-coinage directive) awaiting an "
-        "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
-    "audit_ungrounded_closure_enabled": (
-        "opt-in audit-rule experiment (ungrounded closure) awaiting an "
-        "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
     "banked_owned_act_enabled": (
         "opt-in audit-rule experiment (banked-owned-act reperformance) awaiting an "
-        "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
-    "dropped_directive_replay_enabled": (
-        "opt-in behavioral experiment (dropped-directive replay gate) awaiting an "
-        "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
-    "loop_restatement_concept_key_enabled": (
-        "opt-in behavioral experiment (restatement concept-key) awaiting an "
-        "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
-    "phantom_partial_prune_enabled": (
-        "opt-in behavioral experiment (phantom-partial prune) awaiting an "
         "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
     ),
     "progress_aware_lap_budget_enabled": (
         "opt-in behavioral experiment (progress-aware lap budget) awaiting an "
         "EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
     ),
-    "readmission_construction_directive_enabled": (
-        "opt-in behavioral experiment (readmission construction directive) "
-        "awaiting an EXPERIMENTAL_FLAGS review_by horizon (the follow-on)"
-    ),
     # --- Dead flags (readerless; disposal is a separate cleanup) ---
     "construction_dominance_enabled": (
-        "dead flag — gates the undispatched check_construction_dominance rule "
-        "(run_all_checks never dispatches it), so it changes no behaviour; also in "
+        "dead flag — the check_construction_dominance rule it gated was "
+        "deleted, so it changes no behaviour; also in "
         "_KNOWN_READERLESS_FIELDS, disposal is a separate cleanup"
     ),
     "verbose": (
@@ -2423,18 +2058,15 @@ def test_default_off_population_matches_false_default_not_falsy() -> None:
     assert _default_off_bool_field_names(_PopulationProbe) == {"off_flag"}
 
 
-def test_enforced_tool_surface_flag_is_experimental() -> None:
-    """Proposal 142's seam enforcement flag carries a dated review horizon."""
-    entry = next(
-        f for f in EXPERIMENTAL_FLAGS
-        if f.flag == "sdk_enforced_tool_surface_enabled"
-    )
-    assert entry.gate is None
-    assert entry.review_by == "2027-09-30"
-
-
 def test_freeze_date_precedes_every_manifest_horizon() -> None:
     """``FREEZE_DATE`` must not post-date any dated horizon, else a frozen CI is red."""
     entries = [*EXPERIMENTAL_FLAGS, *PROD_ONLY_DISABLED, *PROD_ONLY_CANARIES]
     stale = [e.flag for e in entries if parse_review_by(e.review_by) < FREEZE_DATE]
     assert stale == [], f"entries dated before FREEZE_DATE: {stale}"
+
+
+def test_plan_lineage_canary_note_names_no_deleted_closure_guard() -> None:
+    """The plan_lineage canary note describes the live priors path, not the deleted D4 closure refusal."""
+    entry = {c.flag: c for c in PROD_ONLY_CANARIES}["plan_lineage_enabled"]
+    assert "closed plan lineage is refused" not in entry.note
+    assert "answers_prior" in entry.note

@@ -2,8 +2,8 @@
 
 Covers ``contributions.check_merge_clean`` (the zero-side-effect
 ``git merge-tree`` probe) and its wiring into ``MaestroAgent.run`` —
-the ``merge_clean`` task-history field plus the auto-promotion
-``next_task_directive`` bridge for cleanly-mergeable branches.
+the ``merge_clean`` task-history field. A cleanly-mergeable branch writes no
+self-model state.
 """
 
 from __future__ import annotations
@@ -154,97 +154,18 @@ async def test_merge_clean_field_in_task_history(make_agent) -> None:  # type: i
 
 
 @pytest.mark.asyncio
-async def test_directive_set_on_clean(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """merge_clean True + empty directive → promotion hint is queued."""
-    agent = make_agent()
-    agent._vcs.has_changes.return_value = True
-    # Precondition: no directive queued.
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
-    plan_response, plan, exec_, agent_q = _patch_queries()
-
-    with plan as mock_plan, exec_ as mock_exec, agent_q, patch(
-        "maestro.loop.task_delivery.check_merge_clean", return_value=True,
-    ):
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response="Step done")
-        record = await agent.run("goal with branch")
-
-    updated = agent.consciousness.load_self_model()
-    assert updated.next_task_directive == (
-        f"Branch {record.branch} merges cleanly — "
-        f"promote via source_task_id={record.task_id}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_directive_preserved_when_set(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """An already-populated directive is never overwritten by the bridge."""
-    agent = make_agent()
-    agent._vcs.has_changes.return_value = True
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "existing directive"
-    agent.consciousness.save_self_model(model)
-    plan_response, plan, exec_, agent_q = _patch_queries()
-
-    with plan as mock_plan, exec_ as mock_exec, agent_q, patch(
-        "maestro.loop.task_delivery.check_merge_clean", return_value=True,
-    ):
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response="Step done")
-        await agent.run("goal with branch")
-
-    updated = agent.consciousness.load_self_model()
-    assert updated.next_task_directive == "existing directive"
-
-
-@pytest.mark.asyncio
-async def test_directive_skipped_when_promotion_pressure_disabled(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """Proposal 116, step 6: with the branch-promotion-pressure master switch off,
-    a cleanly-mergeable kept branch writes no promotion directive, even though the
-    slot is empty (the empty-slot guard is preserved only for the flag-on path)."""
-    agent = make_agent()
-    agent._vcs.has_changes.return_value = True
-    agent.config.branch_promotion_pressure_enabled = False
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
-    plan_response, plan, exec_, agent_q = _patch_queries()
-
-    with plan as mock_plan, exec_ as mock_exec, agent_q, patch(
-        "maestro.loop.task_delivery.check_merge_clean", return_value=True,
-    ):
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response="Step done")
-        record = await agent.run("goal with branch")
-
-    assert record.merge_clean is True
-    updated = agent.consciousness.load_self_model()
-    assert not updated.next_task_directive
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("verdict", [False, None])
-async def test_directive_untouched_when_not_clean(  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize("verdict", [True, False, None])
+async def test_merge_clean_verdict_writes_no_self_model(  # type: ignore[no-untyped-def]
     make_agent, verdict,
 ) -> None:
-    """✏️ #2640: a non-True verdict + empty directive leaves it empty.
-
-    Acceptance criterion 3 requires the promotion directive to be set
-    *only* when ``merge_clean`` is exactly ``True``. The existing tests
-    only cover the ``True`` paths; a regression such as
-    ``if merge_clean is not None`` would fabricate a bogus promotion
-    directive on conflicting (``False``) or unknown (``None``) branches
-    and nothing would catch it. Start from an empty directive, run a
-    successful kept-branch task whose probe returns ``False``/``None``,
-    and assert the directive stays empty.
-    """
+    """Any merge-clean verdict is stamped on the record and writes no self-model."""
     agent = make_agent()
     agent._vcs.has_changes.return_value = True
-    # Precondition: no directive queued.
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
+    # Materialise the self-model first so the missing-file seed inside
+    # ``load_self_model`` cannot account for a ``save_self_model`` call.
+    agent.consciousness.load_self_model()
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.mutate_self_model = MagicMock()  # type: ignore[method-assign]
     plan_response, plan, exec_, agent_q = _patch_queries()
 
     with plan as mock_plan, exec_ as mock_exec, agent_q, patch(
@@ -255,5 +176,5 @@ async def test_directive_untouched_when_not_clean(  # type: ignore[no-untyped-de
         record = await agent.run("goal with branch")
 
     assert record.merge_clean is verdict
-    updated = agent.consciousness.load_self_model()
-    assert not updated.next_task_directive
+    agent.consciousness.mutate_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()

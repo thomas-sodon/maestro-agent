@@ -54,7 +54,6 @@ async def _drive(agent: Any, cfg: Config, iterations: range) -> None:
             evolve_every=cfg.loop_evolve_every,
             dream_every=cfg.loop_dream_every,
             audit_self_every=cfg.loop_audit_self_every,
-            contemplate_every=cfg.loop_contemplate_every,
             curate_every=cfg.loop_curate_every,
             curate_enabled=cfg.loop_curate_enabled,
             body_frozen=False,

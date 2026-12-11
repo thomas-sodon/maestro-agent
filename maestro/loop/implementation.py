@@ -3,8 +3,7 @@
 Holds the approved-plan implementation path formerly on ``MaestroAgent``:
 ``implement_plan`` (Session C plus the post-implementation quality gate and
 PR open), the ``_implement_approved_plans`` dispatcher with its slice
-rollout and deferral helpers, the scope gate's ``_replan_for_scope`` and
-``_slice_scope_rejected_plan``, ``_assess_criteria_outcome``,
+rollout and deferral helpers, the scope gate's ``_replan_for_scope``,
 ``_snapshot_version`` and ``_demote_plan_to_failed``, plus the module-level
 ``next_eligible_slice`` and ``_check_uncalled_symbol_gate`` that only this
 cluster uses. It is one concern moved intact to bring ``maestro/agent.py``
@@ -12,8 +11,7 @@ under its source budget.
 
 The extraction is behaviour-preserving: the same bodies, the same call
 order, the same effects — only the receiver changed from ``self`` to a first
-positional ``agent`` argument, matching
-:func:`maestro.loop.contemplation.contemplate`. ``MaestroAgent`` keeps a
+positional ``agent`` argument. ``MaestroAgent`` keeps a
 one-line delegator per moved method, and calls between the moved functions
 still dispatch through ``agent.<name>`` so instance-level patches keep
 intercepting. Every module global the bodies read is imported from its
@@ -35,10 +33,8 @@ from typing import TYPE_CHECKING
 from maestro import diagnostics
 from maestro.attempt_disposition import classify_attempt
 from maestro.config import Config
-from maestro.evolution import _MAX_WARNING_BULLETS, ProposalParseError, _symbol_has_call_site
-from maestro.evolution_submission import SUPERSEDED_BY_PROPOSAL_PREFIX
+from maestro.evolution import _MAX_WARNING_BULLETS, _symbol_has_call_site
 from maestro.gate_observation import render_identities
-from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
 from maestro.loop import plan_holds
 from maestro.loop.plan_refusal import dispose_over_cap_plan, journal_plan_refusal
 from maestro.memory import (
@@ -52,14 +48,12 @@ from maestro.memory import (
     slice_ended_without_pr,
 )
 from maestro.planner import _find_unverified_code_files, check_plan_scope, check_plan_scope_detailed
-from maestro.prompt_caps import MAX_TASK_GOAL_BYTES, cap_utf8
-from maestro.prompts.defaults import CRITERIA_ASSESSMENT_PROMPT, SCOPE_REPLAN_PROMPT
+from maestro.planning.slice_settlement import SliceSettlement, slice_settlement
+from maestro.prompts.defaults import SCOPE_REPLAN_PROMPT
 from maestro.sdk import (
     LONG_CONTEXT_BETA,
     QueryOptions,
     SDKError,
-    _note_session_effort_override,
-    chars_complete,
     create_session,
     disconnect_session,
     is_environment_fault,
@@ -68,7 +62,6 @@ from maestro.sdk import (
     query_on_session,
 )
 from maestro.sdk import TRANSIENT_SDK_CATEGORIES as _TRANSIENT_SDK_CATEGORIES
-from maestro.types import TaskOutcome
 from maestro.uncalled_scope import UNCALLED_GREP_EXCLUDES, counts_for_uncalled_scan
 from maestro.vcs import VCSError, evolution_branch
 
@@ -86,14 +79,11 @@ _ADDED_SYMBOL_RE = re.compile(
 )
 
 
-# Bounds for rendering gate failure identities into a *directive* — the two hold
-# arms of ``implement_plan`` (proposal 124's inherited hold and the environment
-# hold). Both render through ``gate_observation.render_identities``, and the
-# inherited arm's rendering is what fills ``{identities}`` in
-# ``loop/plan_holds.py::_INHERITED_BASE_REPAIR_DIRECTIVE`` — whose 133 static
-# chars plus at most ``_INHERITED_HOLD_DIRECTIVE_IDENTITY_CHARS`` (60) keep the
-# whole directive under ``Consciousness.MAX_DIRECTIVE_CHARS`` (200) *before*
-# ``save_self_model`` (called in ``plan_holds``) truncates as a backstop.
+# Tight bounds for rendering gate failure identities into the two hold arms of
+# ``implement_plan`` (proposal 124's inherited hold and the environment hold):
+# the hold WARNING and the inherited hold's journal note
+# (``plan_holds.record_inherited_hold``). Both render through
+# ``gate_observation.render_identities``.
 _INHERITED_HOLD_DIRECTIVE_IDENTITY_LIMIT = 3
 
 
@@ -108,7 +98,7 @@ _INHERITED_HOLD_DIRECTIVE_IDENTITY_CHARS = 60
 # byte slice — and the held-red ``partial`` notes the two record-time landing arms
 # stamp (``_land_uncommitted_owned_edit`` / ``_push_committed_unpushed_owned_head``).
 # Each names the gate failures that actually held or demoted the plan, so it is
-# generous where the ``_INHERITED_HOLD_DIRECTIVE_*`` directive above is tight —
+# generous where the ``_INHERITED_HOLD_DIRECTIVE_*`` bounds above are tight —
 # sized to the ``raw_output[-500:]`` tail it replaces.
 _GATE_RECORD_IDENTITY_LIMIT = 50
 
@@ -127,37 +117,38 @@ def next_eligible_slice(
     The single owner of the question *"given a multi-slice ``EvolutionProposal``,
     which slice is eligible to work now?"* (proposal 118). A multi-PR
     self-improvement lands one thin slice per PR, and a slice becomes eligible
-    only once its immediate predecessor's PR has *settled* — merged or closed —
-    so eligibility is a pure function of ``phase_index`` ordering plus
+    only once its immediate predecessor's PR has *landed* on ``main`` — so
+    eligibility is a pure function of ``phase_index`` ordering plus
     merge-truth. Both are injected: *slices* are the proposal's slice plans (its
     ``EvolutionPlan``s, filtered by ``parent_plan_id``) and *is_settled* is the
-    settlement seam. Keeping settlement injected (mirroring
-    :func:`maestro.audit_checks_phantom.check_reconcile_near_miss`'s ``is_settled=``
-    seam) leaves this predicate pure and testable; the closure that reads a
-    slice's PR through the one merge-truth door (``pr_url`` →
-    ``_pr_number_from_url`` → :meth:`is_pr_settled`) belongs to a later wiring
-    increment, not here. Nothing in the loop calls this yet — inert scaffolding
-    that establishes the single door the later behavioral increments wire to.
+    settlement seam, answering "this slice's PR landed" (proposal 167's
+    :func:`~maestro.planning.slice_settlement.slice_settlement` is
+    ``LANDED``). Keeping settlement injected (mirroring
+    :func:`maestro.audit_checks_phantom.check_reconcile_near_miss`'s
+    ``is_settled=`` seam) leaves this predicate pure and testable; the loop
+    supplies the merge-truth closure (``_read_slice_settlement``) from
+    ``_advance_slice_rollouts`` and ``_slice_defers_implementation``.
 
     Returns ``None`` when *proposal* is already terminal (``status`` is
-    ``"complete"`` or ``"abandoned"``). Otherwise walks *slices* in ascending
+    ``"complete"`` or ``"abandoned"``) or ``"paused"`` (a slice PR closed
+    unlanded, awaiting a human decision). Otherwise walks *slices* in ascending
     ``phase_index`` order and returns the lowest-``phase_index`` slice that is
-    not yet settled — the head slice has no predecessor and is eligible until it
-    settles, and every later slice's predecessor is settled by construction of
-    "lowest unsettled". Returns ``None`` when every slice has settled (the
-    proposal is complete in fact) and, defensively, when a *settled* slice sits
-    at a higher ``phase_index`` than an unsettled one: a successor cannot settle
+    not yet landed — the head slice has no predecessor and is eligible until it
+    lands, and every later slice's predecessor has landed by construction of
+    "lowest unlanded". Returns ``None`` when every slice has landed (the
+    proposal is complete in fact) and, defensively, when a *landed* slice sits
+    at a higher ``phase_index`` than an unlanded one: a successor cannot land
     before its predecessor under in-order rollout, so an inconsistent chain
     yields no eligible slice rather than a guessed one. Pure, zero SDK cost.
     """
-    if proposal.status in ("complete", "abandoned"):
+    if proposal.status in ("complete", "abandoned", "paused"):
         return None
     ordered = sorted(slices, key=lambda plan: plan.phase_index)
     eligible: EvolutionPlan | None = None
     for slice_ in ordered:
         if is_settled(slice_):
             if eligible is not None:
-                # A settled slice sits after an unsettled predecessor — the
+                # A landed slice sits after an unlanded predecessor — the
                 # chain cannot advance out of order, so no slice is eligible.
                 return None
             continue
@@ -327,11 +318,12 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
     ):
         return
 
-    # Plan-scope gate: reject multi-file plans without per-file
-    # verification before any code is written.  EvolutionPlan stores
-    # changes as plain strings in ``proposed_changes``; wrap them as
-    # synthetic PlanStep objects so check_plan_scope can operate on
-    # the uniform PlanStep interface.
+    # Plan-scope gate: reject multi-code-file (non-test, non-doc,
+    # non-root-TOML) plans without per-file verification before any code
+    # is written.
+    # EvolutionPlan stores changes as plain strings in
+    # ``proposed_changes``; wrap them as synthetic PlanStep objects so
+    # check_plan_scope can operate on the uniform PlanStep interface.
     synthetic_steps = [
         PlanStep(step_id=f"pc_{i}", description=change)
         for i, change in enumerate(plan.proposed_changes)
@@ -346,31 +338,12 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
         # we already replanned once and refuse to pay again.
         replan_ok = False
         if plan.failure_count == 0:
-            # Proposal 118, Step 6: with ``[loop] multi_pr_proposals_enabled``
-            # offer a too-large intent to multi-PR chain emission first; a
-            # chain supersedes (retires obsolete) the original, never
-            # demoting it. Flag off, or a lone-plan collapse, falls through
-            # to ``_replan_for_scope`` unchanged.
-            #
-            # Never re-slice a chain slice (``parent_plan_id`` set): slicing
-            # mints a competing ``EvolutionProposal`` and retires the slice
-            # obsolete, so it never opens a PR, never settles, and strands
-            # the parent in ``rolling_out``. A too-large slice falls through
-            # to the in-place rewrite-or-fail path instead.
-            scope_call = "slice"
             try:
-                if (
-                    agent.config.multi_pr_proposals_enabled
-                    and not plan.parent_plan_id
-                    and await agent._slice_scope_rejected_plan(plan, scope_reason)
-                ):
-                    return
-                scope_call = "replan"
                 rewritten = await agent._replan_for_scope(
                     plan, scope_reason, gaps=scope_gaps,
                 )
             except SDKError as exc:
-                # #4063/#4162, both priced calls: a transient error or an
+                # #4063/#4162, the one priced call: a transient error or an
                 # environment fault re-raises with the approval unspent;
                 # anything else demotes naming the call, then re-raises —
                 # ``_implement_approved_plans`` assumes it demoted (#4039).
@@ -379,14 +352,14 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                     or is_environment_fault(exc)
                 ):
                     logger.warning(
-                        "Plan %s scope-%s hit %s SDK error "
+                        "Plan %s scope-replan hit %s SDK error "
                         "(exit_code=%s); keeping approval, re-raising",
-                        plan_id, scope_call, exc.category.value,
+                        plan_id, exc.category.value,
                         exc.exit_code,
                     )
                     raise
                 await agent._demote_plan_to_failed(
-                    plan, f"Scope {scope_call} SDK call failed: {exc.detail}",
+                    plan, f"Scope replan SDK call failed: {exc.detail}",
                 )
                 raise
             if rewritten is not None:
@@ -429,13 +402,23 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                 content=scope_reason,
                 triggered_by=f"scope_gate:{plan_id}",
             )
-            agent.memory.update_plan_status(
-                plan_id, "failed",
-                rejection_reason=scope_reason,
-                failure_count=plan.failure_count + 1,
-                last_failure_at=datetime.now(UTC).isoformat(),
-                last_failure_reason=scope_reason,
+            # The scope gate is a *deterministic* refusal: the single replan
+            # chance is spent on the first iteration (``failure_count == 0``),
+            # so a later iteration re-pays ``_bind_existing_pr`` only to hit the
+            # same verdict again. Route through ``_demote_plan_to_failed`` (so
+            # ``_notify_best_effort`` fires and the terminal GitHub issue opens)
+            # rather than a bare write-and-return, and land the stored count
+            # exactly at the cap so ``_implement_approved_plans`` never
+            # re-selects the plan — mirroring ``dispose_over_cap_plan``'s
+            # terminalisation of the same re-selectable deterministic shape.
+            # ``_demote_plan_to_failed`` adds its own +1, so force the pre-demote
+            # count to ``max_attempts - 1`` (never lowering a higher count), which
+            # also keeps the attempt line honest (no "attempt 4/3").
+            plan.failure_count = max(
+                plan.failure_count,
+                agent.config.max_implementation_attempts - 1,
             )
+            await agent._demote_plan_to_failed(plan, scope_reason)
             return
 
     logger.info("Implementing plan: %s (status=%s)", plan.title, plan.status)
@@ -678,7 +661,6 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                             ) if observation is not None else "<no identities>",
                         )
                         try:
-                            model = agent.consciousness.load_self_model()
                             agent.journal.record_event(
                                 content=(
                                     f"Held plan {plan.title}: the local "
@@ -690,20 +672,13 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                                 entry_type="evolution_note",
                                 triggered_by=f"environment_hold:{plan_id}",
                             )
-                            if not model.next_task_directive and verdict:
-                                model.next_task_directive = (
-                                    plan_holds.environment_repair_directive(
-                                        verdict,
-                                    )
-                                )
-                                agent.consciousness.save_self_model(model)
                         except (OSError, ValueError):
                             # Narrow rather than broad: ``implement_plan``'s
                             # exempted-handler count is pinned shrink-only
                             # (``tests/test_no_silenced_exceptions.py``), and
                             # the only failures this note has to survive are
-                            # the state-file ones — an unwritable journal or a
-                            # corrupt self-model row. Anything else is a bug
+                            # the state-file ones — an unwritable journal.
+                            # Anything else is a bug
                             # that must crash loudly; the hold's stamp is
                             # already persisted above, so it survives either
                             # way.
@@ -719,8 +694,7 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                         # base on re-admission), stamp the ``origin/main`` head the
                         # base red was measured against so
                         # ``_implement_approved_plans`` declines to re-buy the same
-                        # red until the base moves, and bridge a base-repair
-                        # directive into an empty slot. Honoured regardless of the
+                        # red until the base moves. Honoured regardless of the
                         # flag — the oracle returns this verdict only while the hold
                         # budget is unspent, exactly as the bespoke branch did.
                         agent.evolution.cleanup_branch(plan_id)
@@ -753,15 +727,13 @@ async def implement_plan(agent: MaestroAgent, plan_id: str) -> None:
                             new_hold_count,
                             agent.config.max_implementation_attempts - 1,
                         )
-                        # The self-model bookkeeping — note and base-repair
-                        # directive — and the ``maestro:gate`` gap issue
+                        # The journal note and the ``maestro:gate`` gap issue
                         # (opened or reused via
                         # ``self_health.open_inherited_gate``) belong to
                         # ``plan_holds``, which owns this hold; each of its
                         # writes is separately guarded there (#3814).
                         plan_holds.record_inherited_hold(
-                            agent, plan, directive_identities, new_hold_count,
-                            held_main_sha,
+                            agent, plan, directive_identities, held_main_sha,
                         )
                         return
                     new_baseline = sorted(current_failing)
@@ -1114,29 +1086,23 @@ async def _implement_approved_plans(
 
     When ``[loop] max_open_evolution_prs > 0`` and the last
     ``tend_evolution_prs`` sweep found at least that many open PRs,
-    this method returns early without implementing anything. It writes
-    no ``next_task_directive``: the integrate-existing-branches intent is
-    carried at task-generation time by the promotable-backlog and
-    integration-cadence bridges, and the head-of-chain ``wip_primacy``
-    gate is the sole author of the finish-this-PR directive.
+    this method returns early without implementing anything.
 
     *iteration* keys the proposal-133 runnability probe (see
     :mod:`maestro.loop.plan_holds`); ``None`` leaves every caller unaffected.
     """
     # Multi-PR rollout sequencing (proposal 118): promote the next eligible
-    # slice of any in-flight EvolutionProposal (and complete a fully-settled
+    # slice of any in-flight EvolutionProposal (and complete a fully-landed
     # chain) before the WIP/PR-cap early returns. Promotion is zero-SDK and
     # opens no PR of its own; one-slice-open already prevents pile-up because
-    # an unsettled predecessor keeps the next slice ineligible. No-op when
+    # an unlanded predecessor keeps the next slice ineligible. No-op when
     # ``multi_pr_proposals_enabled`` is off.
     await agent._advance_slice_rollouts()
     # WIP-primacy stand-down (proposal 092): while owned WIP with a
     # self-clearable blocker is open, minting a *new* evolution PR only piles
     # more unfinished work onto the leak. Decline before the concurrency cap
-    # so the deferral holds even below ``max_open_evolution_prs``. Author no
-    # ``next_task_directive`` — the head-of-chain ``wip_primacy`` gate is the
-    # sole author of the finish-this-PR directive; this path only declines to
-    # open new work. Inert while the flag is off (``_wip_owns_slot``
+    # so the deferral holds even below ``max_open_evolution_prs``; this path
+    # only declines to open new work. Inert while the flag is off (``_wip_owns_slot``
     # short-circuits) and under ``Discretionary`` focus, so the count-based
     # gate below is unchanged for both parity paths.
     if agent._wip_owns_slot():
@@ -1145,31 +1111,6 @@ async def _implement_approved_plans(
             "evolution-PR implementation this iteration",
             agent._current_task_focus(),
         )
-        return
-    # Pre-mint generation gate (proposal 120, Phase B). Turning an approved
-    # plan into a fresh evolution PR opens net-new plan work, so route it
-    # through the same generation authority ``evolve()`` consults, on the
-    # same live-backlog inputs — no new threshold. This channel implements an
-    # already-approved plan and has no single candidate to theme-classify, so
-    # it uses the candidate-independent backlog-saturation arm only: a
-    # human-approved plan is never theme-refused. On a refusal, skip implementation and write the
-    # bounded prune/land directive into an empty ``next_task_directive`` slot
-    # (first-writer-wins), so the next self-directed pass disposes an
-    # existing plan instead of piling on. Runs *after*
-    # ``_advance_slice_rollouts`` above, so in-flight multi-PR slice chains
-    # keep advancing even under a saturated backlog. Inert while the flag is
-    # off (verdict is ``None``); the count-based cap below is unchanged.
-    verdict = agent._pre_mint_generation_verdict()
-    if verdict is not None and not verdict.admit:
-        logger.info(
-            "Pre-mint generation gate refused a net-new evolution PR (%s) — "
-            "skipping approved-plan implementation this iteration",
-            verdict.reason,
-        )
-        model = agent.consciousness.load_self_model()
-        if not model.next_task_directive:
-            model.next_task_directive = GENERATION_STANDDOWN_DIRECTIVE
-            agent.consciousness.save_self_model(model)
         return
     pr_cap = agent.config.max_open_evolution_prs
     if pr_cap > 0 and agent._open_evolution_pr_count >= pr_cap:
@@ -1272,172 +1213,6 @@ async def _implement_approved_plans(
                 "already demoted, continuing with remaining plans",
                 plan.plan_id,
             )
-
-
-async def _slice_scope_rejected_plan(
-    agent: MaestroAgent,
-    plan: EvolutionPlan,
-    scope_reason: str,
-) -> bool:
-    """Route a scope-rejected, too-large plan to multi-PR chain emission.
-
-    Proposal 118, Step 6. Called from ``implement_plan`` when the plan-scope
-    gate rejects a plan and ``[loop] multi_pr_proposals_enabled`` is on,
-    *before* the ``_replan_for_scope`` rewrite-or-fail fallback and under the
-    same once-per-lifetime (``failure_count == 0``) guard. Synthesises a
-    intent from the rejected plan plus the scope gate's uncovered-file
-    ``scope_reason`` and offers it to ``propose_plan_chain``:
-
-    * On an ``(EvolutionProposal, slices)`` tuple — a genuinely-too-large
-      intent that decomposes into >=2 ordered slices — submit the chain
-      (head slice for review, downstream slices dormant) and, *only when the
-      head is accepted and the chain persisted* (``submit_proposal_chain``
-      returns ``True``), retire the original plan as ``obsolete``
-      (superseded / self-pruned, never demoted to ``failed`` nor fed to
-      rejection learning), journal the supersession, and return ``True``.
-    * On a lone ``EvolutionPlan`` — the intent still fits one PR (fewer than
-      two justified slices) — return ``False`` and leave the original plan
-      untouched, so the caller runs the unchanged rewrite-or-fail path.
-    * On a chain whose head is refused at the submission door (a saturation
-      block / dedup / shipped-CLI guard fires, so nothing is persisted) —
-      return ``False`` and leave the original plan untouched, so the caller
-      still falls back to ``_replan_for_scope`` rather than dropping the
-      plan for a chain that was never minted.
-
-    Contains no bare ``query()``: the single priced LLM call lives inside
-    ``propose_plan_chain`` (session-less, mirroring ``_replan_for_scope``'s
-    posture). A ``ProposalParseError`` from an unparseable chain reply is
-    caught and returns ``False`` — the caller then falls back to
-    ``_replan_for_scope`` exactly as if the flag were off.
-
-    Slicing mints net-new slice plans, so — like every self-initiated
-    priced-propose channel — this clears the shared generation authority
-    (``_pre_mint_generation_verdict``, proposal 120) *before* spending the
-    priced ``propose_plan_chain`` call. On a non-admit verdict it returns
-    ``False``, falling back to ``_replan_for_scope``'s in-place rewrite,
-    which mints no net-new plans and so stays outside the authority's
-    domain — the saturation-safe disposal for an already-approved plan.
-    """
-    # Pre-mint generation gate (proposal 120, Phase B). Consult the single
-    # generation-authority owner before the priced chain-emission call, on
-    # the candidate-independent (backlog-saturation-only) arm: this
-    # transforms an already-approved plan rather than producing a fresh
-    # self-measurement reflection, mirroring ``_implement_approved_plans``
-    # and the doc-proposal channel. Returns ``None`` (byte-identical) when
-    # ``[loop] pre_mint_generation_gate_enabled`` is off, so the default
-    # path is unchanged; zero SDK cost.
-    verdict = agent._pre_mint_generation_verdict()
-    if verdict is not None and not verdict.admit:
-        logger.info(
-            "Pre-mint generation gate refused slicing scope-rejected plan "
-            "%s into a chain (%s) — falling back to in-place replan",
-            plan.plan_id, verdict.reason,
-        )
-        return False
-    intent = (
-        "A plan was rejected by the plan-scope gate for spanning too many "
-        "files to land in one reviewable PR. It cannot be shrunk in place. "
-        "Decompose its intent into an ordered chain of thin slices, each a "
-        "standalone reviewable PR that builds on its predecessor.\n\n"
-        f"Title: {plan.title}\n"
-        f"Rationale: {plan.rationale}\n"
-        "Files affected:\n"
-        + "\n".join(f"- {p}" for p in plan.files_affected)
-        + "\nProposed changes:\n"
-        + "\n".join(
-            f"{i + 1}. {c}" for i, c in enumerate(plan.proposed_changes)
-        )
-        + "\nAcceptance criteria:\n"
-        + "\n".join(f"- {c}" for c in plan.acceptance_criteria)
-        + f"\n\nScope-gate rejection: {scope_reason}"
-    )
-    # A plan pinned to an open door-shaped gap issue (proposal 155) keeps
-    # the pin on its slices; an ``issue_number`` a planner reply chose itself
-    # names no gap and is not propagated.
-    gap_pinned = (
-        plan.issue_number is not None
-        and agent.evolution.is_open_gap_issue(plan.issue_number)
-    )
-    try:
-        result = await agent.evolution.propose_plan_chain(
-            intent, gap_pinned=gap_pinned,
-        )
-    except ProposalParseError as exc:
-        logger.warning(
-            "Plan %s scope-rejection chain emission returned an "
-            "unparseable reply — falling back to replan: %s",
-            plan.plan_id, exc,
-        )
-        return False
-    if not isinstance(result, tuple):
-        # Chain emission judged the intent still fits one PR (fewer than
-        # two justified slices); leave the plan untouched for the caller's
-        # rewrite-or-fail fallback.
-        return False
-
-    proposal, slices = result
-    exempt_saturation = False
-    if gap_pinned and plan.issue_number is not None:
-        # A gap plan's slices stay pinned to its issue (proposal 155): the
-        # chain keeps citing the gap (so it is not re-selected while live),
-        # and only the final slice's PR closes it.
-        # A red ``maestro:gate`` gap keeps the saturation exemption its
-        # original mint carried (``fuel.bypasses_gates``) across re-slicing.
-        exempt_saturation = agent.evolution.gap_issue_bypasses_gates(
-            plan.issue_number,
-        )
-        for slice_plan in slices:
-            slice_plan.issue_number = plan.issue_number
-            slice_plan.category = plan.category
-            slice_plan.problem_ref = None
-    submitted = await agent.evolution.submit_proposal_chain(
-        proposal, slices,
-        exempt_saturation=exempt_saturation,
-    )
-    if not submitted:
-        # The head slice was refused at the submission door (saturation
-        # block, dedup, shipped-CLI), so submit_proposal_chain persisted
-        # nothing — there is no chain to supersede the original. Leave the
-        # plan untouched and fall back to the caller's rewrite-or-fail path
-        # rather than dropping it with a false "superseded by proposal"
-        # reason and skipping ``_replan_for_scope`` entirely.
-        logger.info(
-            "Scope-rejection chain for plan %s was refused at the "
-            "submission door (no headless chain persisted); falling back "
-            "to replan",
-            plan.plan_id,
-        )
-        return False
-    disposed = agent.memory.mark_plan_obsolete(
-        plan.plan_id,
-        (
-            f"{SUPERSEDED_BY_PROPOSAL_PREFIX}{proposal.proposal_id} "
-            f"({len(slices)} slices): too large for one PR, sliced not "
-            "demoted"
-        ),
-        allow_approved=True,
-    )
-    if not disposed:
-        # The chain is already submitted; the original could not be retired
-        # (its status changed or it vanished between read and dispose).
-        # Surface loudly rather than silently leaving it approved.
-        logger.warning(
-            "Scope-sliced plan %s could not be retired as obsolete "
-            "(status changed or vanished); chain proposal %s already "
-            "submitted",
-            plan.plan_id, proposal.proposal_id,
-        )
-    agent.journal.record_event(
-        content=(
-            f"Sliced scope-rejected plan '{plan.title}' into multi-PR "
-            f"proposal {proposal.proposal_id} ({len(slices)} slices); "
-            "retired the original as obsolete rather than demoting to "
-            "failed."
-        ),
-        entry_type="evolution_note",
-        triggered_by=f"scope_slice:{plan.plan_id}",
-    )
-    return True
 
 
 async def _replan_for_scope(
@@ -1591,143 +1366,6 @@ def _bind_existing_pr(agent: MaestroAgent, plan: EvolutionPlan) -> bool:
         triggered_by=f"bind_existing_pr:{plan.plan_id}",
     )
     return True
-
-
-async def _assess_criteria_outcome(
-    agent: MaestroAgent,
-    step_based_outcome: TaskOutcome,
-    acceptance_criteria: list[str],
-    goal: str,
-    steps: list[PlanStep],
-    *,
-    session: Session | None = None,
-) -> tuple[TaskOutcome, list[dict[str, str]] | None]:
-    """Override *step_based_outcome* using per-criterion MET/UNMET assessment.
-
-    When *acceptance_criteria* is non-empty, the LLM assesses each
-    criterion against the step results.  A deterministic gate then
-    maps the verdicts to an outcome:
-
-    * all MET → ``success``
-    * some MET → ``partial``
-    * none MET → ``failure``
-
-    Returns ``(outcome, verdicts)`` where *verdicts* is a list of
-    ``{"criterion": ..., "verdict": "MET"|"UNMET", "evidence": ...}``
-    dicts persisted on the ``TaskRecord`` so downstream consumers can
-    trace the classification basis.  *verdicts* is ``None`` on every
-    early-exit / fallback path (no criteria, parse undercount, LLM
-    failure) so a fallback never persists a partial or misleading list.
-
-    If the LLM call fails, falls back to *step_based_outcome* so the
-    task record is never lost.
-    """
-    if not acceptance_criteria:
-        return step_based_outcome, None
-
-    try:
-        step_results = ""
-        for s in steps:
-            result_text = (s.result or "")[:500]
-            step_results += f"- [{s.status}] {s.description}: {result_text}\n"
-        step_results = step_results[:3000]
-
-        criteria_text = "\n".join(
-            f"{i}. {c}" for i, c in enumerate(acceptance_criteria, 1)
-        )
-        prompt = CRITERIA_ASSESSMENT_PROMPT.format(
-            goal=cap_utf8(goal, MAX_TASK_GOAL_BYTES),
-            criteria=criteria_text,
-            step_results=step_results or "(no step results)",
-        )
-
-        _note_session_effort_override(
-            "assess_criteria_outcome", "low", session,
-        )
-        # Scale the early-completion threshold by criterion count so a
-        # multi-criterion response with concrete per-line evidence isn't
-        # truncated before the last verdict is emitted.  A realistic
-        # 5-criterion reply easily exceeds 400 chars, well past a flat
-        # 300-char cap; the parser counts ``MET`` verdicts and would
-        # otherwise undercount, downgrading ``success`` to ``partial``.
-        char_budget = max(600, 200 * len(acceptance_criteria))
-        if session is not None:
-            result = await query_on_session(
-                session, prompt, caller="assess_criteria_outcome",
-                complete_on=chars_complete(char_budget),
-            )
-        else:
-            result = await query(
-                prompt=prompt,
-                options=QueryOptions(
-                    effort="low", caller="assess_criteria_outcome",
-                ),
-                complete_on=chars_complete(char_budget),
-            )
-
-        response_text = str(result.response)
-        # ``IGNORECASE`` returns the matched casing verbatim, so
-        # canonicalise to upper-case before the ``== "MET"`` tally below.
-        verdicts = [
-            v.upper()
-            for v in agent._CRITERION_VERDICT_RE.findall(response_text)
-        ]
-        total = len(acceptance_criteria)
-
-        # Parse-completeness assertion: if the regex did not recover
-        # one verdict per criterion the LLM's formatting drifted far
-        # enough that the count is untrustworthy.  Silent undercounts
-        # downgrade ``success`` → ``partial`` (or ``failure``), so
-        # we conservatively fall back to the step-based outcome and
-        # log a warning the operator can investigate.
-        if len(verdicts) != total:
-            logger.warning(
-                "Criteria verdict parse incomplete: matched %d of %d; "
-                "falling back to step-based outcome %s",
-                len(verdicts), total, step_based_outcome,
-            )
-            return step_based_outcome, None
-
-        met = sum(1 for v in verdicts if v == "MET")
-
-        # Parsing is complete and trustworthy (one verdict per
-        # criterion), so build the structured verdict list to persist
-        # on the task record.  Pair each criterion positionally with
-        # the verdict and evidence of the same evidence-regex match, whose
-        # single-line tail keeps it aligned with the verdict tally.  Each
-        # field is char-capped so a runaway LLM line cannot bloat it.
-        cap = agent._CRITERION_VERDICT_FIELD_MAX_CHARS
-        evidence_matches = agent._CRITERION_VERDICT_EVIDENCE_RE.findall(
-            response_text,
-        )
-        criteria_verdicts: list[dict[str, str]] = []
-        for i, criterion in enumerate(acceptance_criteria):
-            verdict, evidence = (
-                (evidence_matches[i][0].upper(), evidence_matches[i][1].strip())
-                if i < len(evidence_matches)
-                else (verdicts[i], "")
-            )
-            criteria_verdicts.append({
-                "criterion": criterion[:cap],
-                "verdict": verdict,
-                "evidence": evidence[:cap],
-            })
-
-        if met == total:
-            return "success", criteria_verdicts
-        if met == 0:
-            return "failure", criteria_verdicts
-        return "partial", criteria_verdicts
-    except SDKError:
-        raise
-    except Exception:
-        logger.warning(
-            "Failed to assess criteria outcome; falling back to "
-            "step-based outcome %s",
-            step_based_outcome,
-            exc_info=True,
-        )
-        return step_based_outcome, None
 
 
 def _snapshot_version(
@@ -1930,25 +1568,20 @@ async def _demote_plan_to_failed(
         )
 
 
-def _slice_pr_settled(agent: MaestroAgent, slice_plan: EvolutionPlan) -> bool:
-    """Return whether *slice_plan*'s PR has settled (merged or closed).
+def _read_slice_settlement(
+    agent: MaestroAgent, slice_plan: EvolutionPlan,
+) -> SliceSettlement:
+    """Read *slice_plan*'s settlement through the one merge-truth door."""
+    return slice_settlement(
+        slice_plan,
+        pr_number_from_url=agent.evolution._pr_number_from_url,
+        is_pr_settled=agent.is_pr_settled,
+    )
 
-    The single settlement closure both the rollout driver and the
-    implementation-time ordering gate pass into :func:`next_eligible_slice`
-    (proposal 118). A slice with no ``pr_url`` has not opened a PR, so it
-    cannot have settled — returns ``False``. Otherwise the PR number is read
-    through the one merge-truth door (``pr_url`` →
-    :meth:`~maestro.evolution.EvolutionEngine._pr_number_from_url` →
-    :meth:`is_pr_settled`); an unparseable ``pr_url`` is treated as
-    unsettled rather than crashing the driver.
-    """
-    if not slice_plan.pr_url:
-        return False
-    try:
-        pr_num = agent.evolution._pr_number_from_url(slice_plan.pr_url)
-    except ValueError:
-        return False
-    return agent.is_pr_settled(pr_num).settled
+
+def _in_plan_ids(plan_ids: set[str]) -> Callable[[EvolutionPlan], bool]:
+    """Return a settlement seam answering membership in *plan_ids*."""
+    return lambda s: s.plan_id in plan_ids
 
 
 async def _advance_slice_rollouts(agent: MaestroAgent) -> None:
@@ -1957,11 +1590,17 @@ async def _advance_slice_rollouts(agent: MaestroAgent) -> None:
     The processing arm of proposal 118. For each ``rolling_out``
     :class:`~maestro.memory.EvolutionProposal`, ask the single oracle
     :func:`next_eligible_slice` which slice may be worked next given each
-    slice's PR settlement. When that slice is still dormant (``"sliced"``),
-    promote it for review; when no slice is eligible yet every slice has
-    settled, advance the proposal to ``complete``; when the eligible slice
-    ended without a PR (:func:`~maestro.memory.slice_ended_without_pr`),
-    move it to ``abandoned`` and retire its dormant slices. Every action is a
+    slice's PR settlement (:func:`_read_slice_settlement`, read once per slice).
+    When that slice is still dormant (``"sliced"``), promote it for review;
+    when no slice is eligible yet every slice's PR has landed, advance the
+    proposal to ``complete``; when the eligible slice's PR closed unlanded,
+    flip the proposal to ``paused`` and promote nothing (proposal 167) — a
+    paused proposal is then skipped like any non-``rolling_out`` one (an
+    inconsistent chain where the oracle names no slice but some slice PR
+    closed unlanded pauses the same way, rather than stalling); when the
+    eligible slice ended without a PR
+    (:func:`~maestro.memory.slice_ended_without_pr`), move it to ``abandoned``
+    and retire its dormant slices. Every action is a
     zero-SDK status flip that opens no PR of its own and preserves per-slice
     human approval — a sequencing wrapper, never a merge or approval bypass.
 
@@ -1975,8 +1614,14 @@ async def _advance_slice_rollouts(agent: MaestroAgent) -> None:
         if proposal.status != "rolling_out":
             continue
         slices = agent.memory.get_slices_for_proposal(proposal.proposal_id)
+        settlements = {
+            s.plan_id: _read_slice_settlement(agent, s) for s in slices
+        }
+        landed = {
+            pid for pid, v in settlements.items() if v is SliceSettlement.LANDED
+        }
         eligible = next_eligible_slice(
-            proposal, slices, is_settled=agent._slice_pr_settled,
+            proposal, slices, is_settled=_in_plan_ids(landed),
         )
         if eligible is not None:
             if slice_ended_without_pr(
@@ -1987,6 +1632,8 @@ async def _advance_slice_rollouts(agent: MaestroAgent) -> None:
                     f"proposal {pid} abandoned: slice {eligible.plan_id} "
                     f"ended {eligible.status} without a PR"
                 )
+                if eligible.status == "obsolete" and eligible.obsolete_reason:
+                    why += f": {eligible.obsolete_reason}"
                 for s in slices:
                     if s.status == "sliced":
                         agent.memory.mark_plan_obsolete(
@@ -1997,12 +1644,31 @@ async def _advance_slice_rollouts(agent: MaestroAgent) -> None:
                 # mid-cascade leaves it rolling_out and re-fires.
                 agent.memory.update_evolution_proposal_status(pid, "abandoned")
                 agent._record_milestone(why, "slice_rollout_abandoned")
+            elif settlements[eligible.plan_id] is SliceSettlement.CLOSED_UNLANDED:
+                pid = proposal.proposal_id
+                agent.memory.update_evolution_proposal_status(pid, "paused")
+                agent._record_milestone(
+                    f"proposal {pid} paused: slice {eligible.plan_id} "
+                    "PR closed unlanded",
+                    "slice_rollout_paused",
+                )
             elif eligible.status == "sliced":
                 await agent.evolution.promote_slice(eligible)
-        elif slices and all(
-            agent._slice_pr_settled(s) for s in slices
-        ):
-            # Oracle yielded no eligible slice and every slice has settled —
+        elif closed := [
+            pid for pid, v in settlements.items()
+            if v is SliceSettlement.CLOSED_UNLANDED
+        ]:
+            # Inconsistent chain (an unlanded closed slice before a landed
+            # one, e.g. promoted under the old merged-or-closed reading): the
+            # oracle names no slice, so pause rather than stall silently.
+            pid = proposal.proposal_id
+            agent.memory.update_evolution_proposal_status(pid, "paused")
+            agent._record_milestone(
+                f"proposal {pid} paused: slice {closed[0]} PR closed unlanded",
+                "slice_rollout_paused",
+            )
+        elif slices and len(landed) == len(settlements):
+            # Oracle yielded no eligible slice and every slice PR landed —
             # the whole chain has landed, so the proposal is complete.
             agent.memory.update_evolution_proposal_status(
                 proposal.proposal_id, "complete",
@@ -2016,7 +1682,7 @@ def _slice_defers_implementation(agent: MaestroAgent, plan: EvolutionPlan) -> bo
     valid slice of a real :class:`~maestro.memory.EvolutionProposal` may be
     implemented only when it is the slice :func:`next_eligible_slice` names
     for that proposal — so an out-of-order slice cannot land ahead of an
-    unsettled predecessor, making the oracle the authority at implement time
+    unlanded predecessor, making the oracle the authority at implement time
     too. Returns ``True`` (defer) only for such an out-of-order slice.
 
     Non-slice plans (no ``parent_plan_id`` or one naming no real proposal)
@@ -2039,6 +1705,8 @@ def _slice_defers_implementation(agent: MaestroAgent, plan: EvolutionPlan) -> bo
     eligible_slice = next_eligible_slice(
         parent_proposal,
         agent.memory.get_slices_for_proposal(parent_proposal.proposal_id),
-        is_settled=agent._slice_pr_settled,
+        is_settled=lambda s: (
+            _read_slice_settlement(agent, s) is SliceSettlement.LANDED
+        ),
     )
     return eligible_slice is None or eligible_slice.plan_id != plan.plan_id

@@ -70,7 +70,7 @@ pins the grounding so the refusal and the proxy short-circuit cannot creep back.
 ## Production Evidence
 
 All measurements read strictly read-only from the live bind-mount
-`/opt/maestro/data` (host mount of the `maestro-loop` container).
+`/home/maestro/maestro/data` (host mount of the `maestro-loop` container).
 
 - **Whole-phase refusal dominates.** `logs/maestro.log`, window 2026-07-08 → 07-14 (~6 days):
 

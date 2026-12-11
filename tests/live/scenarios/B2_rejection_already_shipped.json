@@ -1,0 +1,13 @@
+{
+  "id": "B2_rejection_already_shipped",
+  "tier": "B",
+  "caller": "rejection_classifier",
+  "k": 3,
+  "need": 2,
+  "max_usd": 1.5,
+  "input": {
+    "title": "Add a --json flag to maestro cost-report",
+    "reason": "This already shipped: cost-report has accepted --json for months."
+  },
+  "oracles": ["rejection_category_in:duplicate,not_needed"]
+}

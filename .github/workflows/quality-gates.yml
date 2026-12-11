@@ -17,13 +17,15 @@ concurrency:
   # run on the same PR) but per-commit-SHA for push:[main] and
   # workflow_dispatch. A shared github.ref group on main would let a *pending*
   # run be cancelled when a third commit queues behind an in-progress one
-  # (GitHub cancels the previously-pending run regardless of cancel-in-progress);
-  # a unique per-SHA group never collides, so every main commit runs to
-  # completion and carries its own verdict.
+  # (GitHub cancels the previously-pending run regardless of cancel-in-progress),
+  # re-creating the undeployed-commit failure of #1249; a unique per-SHA group
+  # never collides, so every main commit runs to completion.
   group: quality-gates-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   # Cancel superseded runs only on pull requests, where a newer push should
   # supersede the older run for fast iteration. On push:[main] each commit
-  # runs to completion.
+  # must run to completion: deploy.yml fires on workflow_run only when
+  # conclusion == 'success', so a cancelled main run leaves that commit
+  # undeployed (see issue #1249).
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -67,13 +69,17 @@ jobs:
         # keeps a file's tests on one worker instead of xdist's default `load`
         # scheduler, so the module-scoped whole-tree AST fixtures in
         # tests/test_structural_guards.py are built once per worker rather than
-        # rebuilt per test. The job runs on a GitHub-hosted ephemeral runner, so
-        # `-n auto` sizes to that VM's CPU count.
+        # rebuilt per test. This job now owns its ephemeral runner container
+        # (off the production host), so the old serial-on-purpose constraint —
+        # parallel workers OOM-killed while sharing four cores with the live loop
+        # (PR #3385) — no longer describes it. The metronome runner sets
+        # PYTEST_XDIST_AUTO_NUM_WORKERS so `-n auto` sizes to the container's
+        # memory ceiling rather than the host's CPU count.
         #
         # Classified serial fallback: `--dist loadfile` bounds fixture-rebuild
         # cost but not peak memory, so a worker can still be OOM-killed and its
         # lost coverage trip --cov-fail-under=100 even though every test passed
-        # (seen in practice). A failed parallel run is therefore classified by the same
+        # (PR #3385). A failed parallel run is therefore classified by the same
         # owner scripts/quality-gates.sh's lease path uses (`maestro
         # gate-classify`, proposal 126, with the same 127 / >128 non-answer
         # mapping as its classify_gate_run) instead of being blindly re-run: a
@@ -85,16 +91,48 @@ jobs:
         # repeat them. A green parallel run exits immediately, keeping the
         # speed-up. The runner's default shell is `bash -e` without pipefail, so
         # the parallel run's status is read from PIPESTATUS behind `set +e`.
+        #
+        # Stall diagnostics (issue #4725): the parallel run has hung silently at
+        # ~99% until the job timeout. Each pytest run is tee'd into $log with
+        # scripts/pytest-stall-watchdog.sh beside it. After 5 minutes without
+        # output the watchdog prints the process tree, memory and every pytest
+        # process's Python stacks. Those come from the SIGUSR1 faulthandler that
+        # tests/_stack_dump.py registers when MAESTRO_PYTEST_STACK_DUMP_DIR is
+        # set. It only reports: the run, its verdict and the fallback are
+        # unchanged. The hang it found (xdist 3.8's loadfile scheduler deadlocking
+        # after replacing a crashed worker) is fixed upstream in 3.9;
+        # tests/conftest.py still sets the worker-restart limit to 0 so the first
+        # crash ends the run with a "worker crashed" report, which earns the
+        # serial re-run below.
         run: |
           args=(
             tests
             -v
           )
           log="$RUNNER_TEMP/pytest-parallel.log"
+          export MAESTRO_PYTEST_STACK_DUMP_DIR="$RUNNER_TEMP/pytest-stacks"
+          watchdog_pid=""
+          start_watchdog() {
+            rm -rf "$MAESTRO_PYTEST_STACK_DUMP_DIR"
+            mkdir -p "$MAESTRO_PYTEST_STACK_DUMP_DIR"
+            bash scripts/pytest-stall-watchdog.sh "$log" "$MAESTRO_PYTEST_STACK_DUMP_DIR" &
+            watchdog_pid=$!
+          }
+          stop_watchdog() {
+            if [[ -n "$watchdog_pid" ]]; then
+              kill "$watchdog_pid" 2>/dev/null || true
+              watchdog_pid=""
+            fi
+            # A dead worker's pid could be reused; never leave its file to be signalled.
+            rm -rf "$MAESTRO_PYTEST_STACK_DUMP_DIR"
+          }
+          trap stop_watchdog EXIT
+          start_watchdog
           set +e
           pytest "${args[@]}" -n auto --dist loadfile 2>&1 | tee "$log"
           rc="${PIPESTATUS[0]}"
           set -e
+          stop_watchdog
           if [[ "$rc" -eq 0 ]]; then
             exit 0
           fi
@@ -114,8 +152,13 @@ jobs:
           fi
           case "$kind" in
             COVERAGE|TIMEOUT|UNAVAILABLE)
-              echo "::warning::parallel pytest run failed ($kind); re-running serially"
-              pytest "${args[@]}"
+              echo "::warning::parallel pytest run failed ($kind); re-running serially (PR #3385)"
+              start_watchdog
+              set +e
+              pytest "${args[@]}" 2>&1 | tee -a "$log"
+              serial_rc="${PIPESTATUS[0]}"
+              set -e
+              exit "$serial_rc"
               ;;
             *)
               echo "::error::parallel pytest run failed ($kind); answered red, no serial re-run"
@@ -136,26 +179,17 @@ jobs:
         run: uv pip install -e ".[dev,browser]" -c constraints.txt
 
       - name: Install Playwright browsers
-        # --with-deps installs the system libraries Chromium needs on a
-        # GitHub-hosted Ubuntu image.
-        run: playwright install --with-deps chromium
+        run: playwright install chromium
 
       - name: Run browser tests
         run: pytest tests/browser -v -m browser --no-cov --browser chromium
 
   package-quality:
-    # The two standalone sibling packages (maestro_review/ and maestro_sdk/)
-    # share one runner: one checkout, one py-setup, one install, then
-    # both gate sets in sequence. Each set is a small, fast --no-cov triple, so
-    # collapsing the two former review-quality / sdk-quality jobs into one avoids
-    # paying the fixed per-job overhead (runner start, checkout, py-setup,
-    # uv pip install) twice. Neither sibling
-    # depends on the main maestro package (maestro_sdk has no deps;
-    # maestro_review depends only on claude-agent-sdk), so installing both in
-    # one venv still does NOT install maestro, preserving the
-    # tests/test_review_suite_isolation.py guarantee. The gate sets now run
-    # sequentially, so a red maestro_review step fails the job before the
-    # maestro_sdk steps run (fail-fast within the job).
+    # The standalone sibling package maestro_sdk/ gets its own small, fast
+    # --no-cov triple on one ephemeral runner container. maestro_sdk has no
+    # dependency on the main maestro package, so this job deliberately does NOT
+    # install maestro. (The AI reviewer that used to share this job is now the
+    # external Answerable project, gated in its own repository.)
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -166,16 +200,7 @@ jobs:
         uses: ./.github/actions/py-setup
 
       - name: Install dependencies
-        run: uv pip install -e "maestro_review/[dev]" -e "maestro_sdk/[dev]"
-
-      - name: Lint (ruff, maestro_review)
-        run: ruff check maestro_review/ tests/test_maestro_review/
-
-      - name: Type check (mypy, maestro_review)
-        run: mypy maestro_review/
-
-      - name: Tests (pytest, maestro_review)
-        run: pytest tests/test_maestro_review -v --no-cov
+        run: uv pip install -e "maestro_sdk/[dev]"
 
       - name: Lint (ruff, maestro_sdk)
         working-directory: maestro_sdk

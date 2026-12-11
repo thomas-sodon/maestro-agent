@@ -21,7 +21,6 @@ issues_page_size = 5
 
 [work]
 focus_profile = "self_evolution"
-task_framing = "self_evolution"
 repo_workspace = ""
 github_repo = ""
 gate_source_path = "maestro/"
@@ -36,7 +35,6 @@ selfcheck_max = 1350
 implement = 120
 pr_creation = 60
 gh = 30
-shutdown = 10.0
 
 [dashboard]
 port = 8420
@@ -57,12 +55,11 @@ account_ui_v2 = false
 interval = 60
 evolve_every = 5
 task_every = 3
-task_queue_max = 8
 dream_every = 10
 audit_self_every = 10
-contemplate_every = 1
 curate_every = 0
 curate_enabled = false
+implementation_enabled = true
 curate_min_plan_age_hours = 0.0
 plan_feedback_enabled = false
 curate_skip_serviced_enabled = false
@@ -70,23 +67,15 @@ duplicate_pending_plan_threshold = 0.5
 pending_plan_cluster_threshold = 2
 pending_cluster_threshold = 0.35
 pending_cluster_max = 2
-pending_cluster_sweep_enabled = true
-restatement_sweep_enabled = true
-obsolete_directive_actuator_enabled = false
-restatement_concept_key_enabled = false
-pending_plan_submit_block_threshold = 5  # default; now honoured by from_env (proposal 106)
-plan_review_expiry_days = 21
 max_replans = 1
 max_consecutive_remediation = 4
 checkpoint_max_age_days = 7
 post_implement_review = true
 self_review_max_rounds = 2
-self_review_own_session_enabled = false
+self_review_own_session_enabled = true
 auto_fix_max_rounds = 3
 gate_convergence_ceiling = 20
 gate_observation_enabled = false
-conscious_workspace_observe_enabled = false
-conscious_workspace_broadcast_enabled = false
 gate_lease_enabled = false
 gate_lease_cgroup_reserve_enabled = false
 gate_lease_admission_cap_enabled = false
@@ -118,12 +107,6 @@ peak_throttle_weekdays_only = true
 peak_throttle_rate_multiplier = 0.5
 task_branch_reuse_enabled = true
 planning_excludes_remediation_enabled = false
-self_directed_tasks_enabled = true
-generation_admission_enabled = false
-generation_admission_theme_fraction = 0.75
-generation_admission_window = 20
-pre_mint_generation_gate_enabled = false
-self_model_external_anchor_enabled = false
 tend_prs_enabled = true
 tend_prs_every = 5
 tend_bug_comments_enabled = true
@@ -143,21 +126,6 @@ version_archive_enabled = true
 version_archive_window_iterations = 10
 startup_rate_limit_cooldown_seconds = 60
 long_context_implementation_enabled = false
-experiment_cadence = 5
-promotable_backlog_threshold = 3
-promotable_backlog_directive_enabled = true
-promotable_branch_hint_enabled = true
-promotable_branch_max_shown = 5
-prior_task_context_enabled = true
-integration_cadence = 5
-investigation_streak_threshold = 3
-investigation_streak_enabled = true
-investigation_rate_window = 10
-investigation_rate_threshold = 0.4
-investigation_rate_enabled = true
-branchless_streak_threshold = 3
-readmission_construction_directive_enabled = false
-readmission_construction_ratio_threshold = 0.5
 remediation_noop_threshold = 2
 remediation_noop_gate_enabled = true
 branch_resolved_gate_enabled = true
@@ -183,28 +151,27 @@ refutable_standdown_enabled = false
 standdown_refutation_release_cap = 2
 owned_act_preempt_enabled = false
 multi_pr_proposals_enabled = false
+plan_workflow_enabled = false
+plan_lineage_enabled = false
+plan_critic_enabled = false
+plan_unaffected_sites_enabled = false
+plan_forced_callsites_enabled = false
+plan_gap_survey_enabled = false
 unwinnable_race_re_entry_threshold = 3
 require_claude_md_update = false
 session_landing_enabled = false
 obligation_fork_floor_enabled = false
 owned_committed_push_actuator_enabled = false
 progress_aware_lap_budget_enabled = false
-dropped_directive_replay_enabled = false
 max_open_evolution_prs = 5
 uncalled_symbol_gate_enabled = true
 uncalled_symbol_max_allowed = 0
 criteria_alignment_enabled = true
-quiet_skip_enabled = true
-compound_scope_gate_enabled = true
-investigation_observable_gate_enabled = true
 plan_grounding_enabled = false
 generator_reality_grounding_enabled = false
-phantom_premise_gate_enabled = false
-grounded_reflection_enabled = false
 grounded_planning_enabled = false
 grounded_planning_callers = ["propose_plan"]
 grounded_planning_rejection_tool_enabled = false
-stale_repeat_bet_guard_enabled = false
 
 [sdk]
 warning_throttle_base_seconds = 10
@@ -213,9 +180,6 @@ warning_hold_threshold = 3
 warning_hold_probe_interval = 60
 warning_hold_min_utilization = 0.95
 max_concurrent_queries = 2
-single_use_evolution_calls_enabled = false
-call_policy_resolution_enabled = false
-enforced_tool_surface_enabled = false
 task_budget_tokens = 0
 provider = "anthropic"
 enable_session_reuse = true
@@ -266,37 +230,13 @@ serena_enabled = false
 serena_command = "uvx"
 serena_args = ["--from", "serena-agent==1.5.3", "serena", "start-mcp-server"]
 
-[review]
-max_diff_chars = 80000
-max_files = 50
-gh_timeout = 30
-
-[artifacts]
-review_enabled = false
-review_every = 20
-review_batch_size = 3
-review_max_file_bytes = 4096
-review_max_files_per_task = 10
-review_max_bundle_bytes = 12288
-
-[publication]
-enabled = false
-owner = ""
-copyright_holder = "Thomas Sodon"
-license = "MIT"
-secret_scan_enabled = true
-executing_stale_timeout_seconds = 600
-push_retry_limit = 3
-
 [evolution_fuel]
 max_plans_per_gap = 2
+max_live_mints = 1
 red_main_grace_hours = 12.0
 operator_github_logins = []
 
 [audit]
-stall_threshold = 5
-stall_block_enabled = false
-stale_entry_enabled = false
 impact_review_enabled = true
 impact_review_after_days = 7
 impact_review_window = 10
@@ -306,17 +246,9 @@ orphaned_cure_enabled = true
 orphaned_cure_age_cycles = 3
 orphaned_cure_retire_enabled = true
 orphaned_cure_retire_age_cycles = 30
-phantom_escalation_enabled = true
-phantom_escalation_delivery_enabled = false
-unconfirmed_landing_enabled = true
-unconfirmed_landing_age_cycles = 3
-unconfirmed_landing_forced_enabled = false
-ungrounded_closure_enabled = false
 construction_dominance_enabled = false
 construction_dominance_threshold = 0.6
 construction_dominance_window = 10
-phantom_partial_prune_enabled = false
-undercredited_landing_enabled = false
 reconcile_near_miss_enabled = false
 reconcile_near_max_behind = 10
 green_ready_handoff_enabled = true
@@ -324,24 +256,6 @@ banked_owned_act_enabled = false
 owned_act_drought_enabled = true
 owned_act_drought_window = 5
 owned_act_drought_min_backlog = 2
-branch_promotion_pressure_enabled = true
-reality_refutation_display_enabled = false
-reality_refutation_threshold = 3
-reality_refutation_enabled = false
-costume_display_enabled = false
-undefined_coinage_display_enabled = false
-flag_horizon_display_enabled = false
-split_due_sensor_enabled = false
-split_due_directive_enabled = false
-undefined_coinage_directive_enabled = false
-retire_unlanded_limitations_enabled = false
-generative_debt_threshold = 3
-self_calibration_enabled = false
-calibration_verdict_authority_enabled = false
-evidence_bound_claims_enabled = false
-closed_reference_enabled = false
-refutation_accountability_enabled = false
-refutation_rejection_cycles = 3
 """
 
 
@@ -358,7 +272,6 @@ def test_config_from_env_with_real_toml(tmp_path, monkeypatch):
     assert config.log_dates_shown == 5
     assert config.cov_fail_under == 97
     assert config.task_branch_reuse_enabled is True
-    assert config.self_directed_tasks_enabled is True
 
 
 def test_config_env_overlay(tmp_path, monkeypatch):
@@ -401,16 +314,16 @@ def test_config_from_env_wires_overridden_sdk_provider(tmp_path, monkeypatch):
     overlay.write_text("""\
 [sdk]
 provider = "openai"
-artifact_review_provider = "cli_paced"
+rejection_provider = "cli_paced"
 """)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-test")
     monkeypatch.setenv("MAESTRO_ENV", "staging")
     config = Config.from_env(env_file=None, config_dir=tmp_path)
     assert config.sdk_provider == "openai"
     assert config.resolved_sdk_provider() == "openai"
-    assert config.sdk_phase_providers == {"artifact_review": "cli_paced"}
-    assert config.provider_for_phase("artifact_review") == "cli_paced"
-    assert config.provider_for_phase("contemplation") == "openai"
+    assert config.sdk_phase_providers == {"rejection": "cli_paced"}
+    assert config.provider_for_phase("rejection") == "cli_paced"
+    assert config.provider_for_phase("evolution") == "openai"
 
 
 def test_config_from_env_wires_cli_paced_overrides(tmp_path, monkeypatch):
@@ -472,7 +385,6 @@ def test_config_auth_check_oauth_token(monkeypatch):
 # coupling it to the overlay's current size.
 _PRODUCTION_OVERRIDDEN_LEVERS = (
     "gate_observation_enabled",
-    "grounded_reflection_enabled",
     "attempt_disposition_enabled",
     "host_capacity_sensor_enabled",
 )
@@ -535,6 +447,5 @@ def test_component_config_fixture_ignores_ambient_env(_production_env, config):
 
     # The behavior-changing levers the original leak turned on/off.
     assert config.gate_observation_enabled is False
-    assert config.grounded_reflection_enabled is False
     assert config.attempt_disposition_enabled is False
     assert config.host_capacity_sensor_enabled is False

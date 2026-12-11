@@ -39,6 +39,7 @@ from maestro.sdk import (
     configure_sdk_transcripts,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER
 from tests.test_sdk import (
     _result_msg,
 )
@@ -69,7 +70,7 @@ class TestQuery:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "hello world"
         assert result.tool_calls == []
@@ -84,7 +85,7 @@ class TestQuery:
             )
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == ""
         assert result.tool_calls == []
@@ -106,7 +107,7 @@ class TestQuery:
             yield result_msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert len(result.tool_calls) == 1
         tc = result.tool_calls[0]
@@ -135,7 +136,7 @@ class TestQuery:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.tool_calls[0].is_error is True
         assert result.tool_calls[0].result == "command failed"
@@ -152,7 +153,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.INFO, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # First ThinkingBlock per batch is INFO so long think-only spans
         # stay visible in maestro.log even at INFO-only log levels.
@@ -180,7 +181,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.DEBUG, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         records = [r for r in caplog.records if "SDK thinking" in r.message]
         assert len(records) == 3
@@ -206,7 +207,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.DEBUG, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         records = [r for r in caplog.records if "SDK text" in r.message]
         assert len(records) == 2
@@ -231,7 +232,7 @@ class TestQuery:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # ResultMessage overwrites duration_ms, but tokens/tool_uses come from progress
         assert result.usage.total_tokens == 500
@@ -249,7 +250,7 @@ class TestQuery:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.usage.total_cost_usd == 0.0123
         assert result.usage.num_turns == 3
@@ -275,7 +276,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.INFO, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "SDK task completed: all done" in caplog.text
 
@@ -294,7 +295,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.WARNING, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "SDK rate limit: allowed_warning" in caplog.text
         assert result.rate_limit_events == ["allowed_warning"]
@@ -329,7 +330,7 @@ class TestQuery:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk._update_warning_throttle_state") as upd:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         upd.assert_called_once_with(True, 0.9, 100)
 
@@ -352,7 +353,7 @@ class TestQuery:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk._update_warning_throttle_state") as upd:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         upd.assert_called_once_with(True, None, 300)
 
@@ -378,7 +379,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.WARNING, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         expected = (
@@ -403,7 +404,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.WARNING, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert "SDK rate limit: allowed_warning" in messages
@@ -425,7 +426,7 @@ class TestQuery:
             yield _result_msg()
 
         with caplog.at_level(logging.DEBUG, logger="maestro"), patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # Message is captured at DEBUG level, never WARNING.
         debug_hit = any(
@@ -453,7 +454,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].include_partial_messages is True
@@ -488,7 +489,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         records = [
             r for r in caplog.records
@@ -522,7 +523,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         records = [
             r for r in caplog.records
@@ -574,7 +575,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         info_records = [
             r for r in caplog.records
@@ -628,7 +629,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         info_records = [
             r for r in caplog.records
@@ -659,7 +660,7 @@ class TestQuery:
         with caplog.at_level(logging.DEBUG, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert not any(
             "SDK thinking" in r.message or "SDK text" in r.message
@@ -710,7 +711,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         thinking_records = [
             r for r in caplog.records
@@ -758,7 +759,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         info_records = [
             r for r in caplog.records
@@ -811,7 +812,7 @@ class TestQuery:
         with caplog.at_level(logging.INFO, logger="maestro"), patch(
             "maestro.sdk._query", side_effect=gen,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         text_records = [
             r for r in caplog.records
@@ -842,7 +843,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(allowed_tools=[]))
+            await query(prompt="test", options=QueryOptions(allowed_tools=[], caller=SEAM_CALLER))
 
         # The SDK should receive options with an explicit empty allowed_tools list.
         assert "options" in captured_kwargs
@@ -862,7 +863,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(tools=[]))
+            await query(prompt="test", options=QueryOptions(tools=[], caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].tools == []
@@ -879,7 +880,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await sdk_module._query_impl(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].tools is None
@@ -895,7 +896,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # stderr callback is always injected for CLI error capture.
         assert "options" in captured_kwargs
@@ -914,7 +915,7 @@ class TestQuery:
         with patch("maestro.sdk._query", side_effect=gen):
             await query(
                 prompt="test",
-                options=QueryOptions(cwd="/only-cwd"),
+                options=QueryOptions(cwd="/only-cwd", caller=SEAM_CALLER),
             )
 
         assert "options" in captured_kwargs
@@ -930,9 +931,9 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(
+            await sdk_module._query_impl(
                 prompt="test",
-                options=QueryOptions(allowed_tools=["Read"], max_turns=5),
+                options=QueryOptions(allowed_tools=["Read"], max_turns=5, caller=SEAM_CALLER),
             )
 
         assert "options" in captured_kwargs
@@ -948,7 +949,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", system="You are helpful.")
+            await query(prompt="test", system="You are helpful.", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_kwargs["options"].system_prompt == "You are helpful."
 
@@ -963,7 +964,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].stderr is not None
@@ -981,7 +982,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(max_turns=0))
+            await query(prompt="test", options=QueryOptions(max_turns=0, caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].max_turns == 0
@@ -996,7 +997,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(model="claude-sonnet-4-5-20250514"))
+            await query(prompt="test", options=QueryOptions(model="claude-sonnet-4-5-20250514", caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].model == "claude-sonnet-4-5-20250514"
@@ -1011,7 +1012,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(effort="low"))
+            await query(prompt="test", options=QueryOptions(effort="low", caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].effort == "low"
@@ -1028,7 +1029,7 @@ class TestQuery:
         try:
             configure_sdk_model("claude-opus-4-6")
             with patch("maestro.sdk._query", side_effect=gen):
-                await query(prompt="test", options=QueryOptions(effort="high"))
+                await sdk_module._query_impl(prompt="test", options=QueryOptions(effort="high", caller=SEAM_CALLER))
         finally:
             configure_sdk_model(None)
 
@@ -1052,7 +1053,7 @@ class TestQuery:
                     prompt="test",
                     options=QueryOptions(
                         model="claude-sonnet-4-6", effort="high",
-                    ),
+                    caller=SEAM_CALLER),
                 )
         finally:
             configure_sdk_model(None)
@@ -1075,7 +1076,7 @@ class TestQuery:
                     yield _result_msg("ok")
 
                 with patch("maestro.sdk._query", side_effect=gen):
-                    await query(prompt="test", options=QueryOptions(effort=effort))
+                    await sdk_module._query_impl(prompt="test", options=QueryOptions(effort=effort, caller=SEAM_CALLER))
 
                 assert captured_kwargs["options"].model == "claude-opus-4-6"
                 assert captured_kwargs["options"].effort == effort
@@ -1095,7 +1096,7 @@ class TestQuery:
                 yield _result_msg("ok")
 
             with patch("maestro.sdk._query", side_effect=gen):
-                await query(prompt="test", options=QueryOptions(effort="high"))
+                await query(prompt="test", options=QueryOptions(effort="high", caller=SEAM_CALLER))
 
             assert "options" in captured_kwargs
             # When no override is configured, model should be None in
@@ -1115,7 +1116,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(output_format=schema))
+            await query(prompt="test", options=QueryOptions(output_format=schema, caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].output_format == schema
@@ -1135,7 +1136,7 @@ class TestQuery:
 
         with patch("maestro.sdk._query", side_effect=gen):
             result = await query(
-                prompt="test", options=QueryOptions(output_format=schema),
+                prompt="test", options=QueryOptions(output_format=schema, caller=SEAM_CALLER),
             )
 
         assert result.structured_output == data
@@ -1152,7 +1153,7 @@ class TestQuery:
             yield _result_msg("some text")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test", options=QueryOptions())
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.structured_output is sdk_module._STRUCTURED_UNSET
 
@@ -1215,7 +1216,7 @@ class TestQuery:
 
         mcp = {"github": {"command": "npx", "args": ["-y", "pkg"], "env": {"TOKEN": "x"}}}
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions(mcp_servers=mcp))
+            await sdk_module._query_impl(prompt="test", options=QueryOptions(mcp_servers=mcp, caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].mcp_servers == mcp
@@ -1231,7 +1232,7 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test", options=QueryOptions())
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "options" in captured_kwargs
         assert captured_kwargs["options"].stderr is not None
@@ -1248,9 +1249,9 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(
+            await sdk_module._query_impl(
                 prompt="test",
-                options=QueryOptions(allowed_tools=["Read"]),
+                options=QueryOptions(allowed_tools=["Read"], caller=SEAM_CALLER),
             )
 
         assert "options" in captured_kwargs
@@ -1266,9 +1267,9 @@ class TestQuery:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(
+            await sdk_module._query_impl(
                 prompt="test",
-                options=QueryOptions(disallowed_tools=[]),
+                options=QueryOptions(disallowed_tools=[], caller=SEAM_CALLER),
             )
 
         assert "options" in captured_kwargs
@@ -1286,7 +1287,7 @@ class TestQuery:
         with patch("maestro.sdk._query", side_effect=gen):
             await query(
                 prompt="test",
-                options=QueryOptions(disallowed_tools=["Agent", "Bash"]),
+                options=QueryOptions(disallowed_tools=["Agent", "Bash"], caller=SEAM_CALLER),
             )
 
         assert "options" in captured_kwargs
@@ -1303,7 +1304,7 @@ class TestQuery:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "final answer"
 
@@ -1315,7 +1316,7 @@ class TestQuery:
             yield  # make it an async generator
 
         with patch("maestro.sdk._query", side_effect=empty_gen):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == ""
 
@@ -1334,7 +1335,7 @@ class TestQuery:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              pytest.raises(SDKError) as ei:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert ei.value.category is ErrorCategory.STREAM_STALL
         assert "unproductive" in str(ei.value)
@@ -1362,7 +1363,7 @@ class TestQuery:
 
         with patch("maestro.sdk._query", side_effect=mock_query_gen), \
              patch("maestro.sdk._sdk_log_dir", None):
-            result = await query("test prompt")
+            result = await query("test prompt", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.usage.total_tokens == 1500
         assert result.usage.tool_uses == 3
@@ -1390,7 +1391,7 @@ class TestQuery:
             drained.set()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query(prompt="hi")
+            result = await query(prompt="hi", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "ok"
         assert drained.is_set(), (
@@ -1412,7 +1413,7 @@ class TestQuery:
         teardown runs synchronously here. Without it the generator survives
         until GC, whose ``async_generator_athrow`` finalizes the scope from
         whatever task is alive at GC time and leaks ``CancelledError`` into
-        an unrelated ``await`` (observed crashing ``review_artifacts``).
+        an unrelated ``await`` (observed crashing a loop phase).
         """
         closed_in_caller_task = asyncio.Event()
         caller_task: asyncio.Task[Any] | None = None
@@ -1440,7 +1441,7 @@ class TestQuery:
             result = await query(
                 prompt="hi",
                 complete_on=lambda _m, buf: bool(buf),
-            )
+            options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "enough"
         assert closed_in_caller_task.is_set(), (
@@ -1497,7 +1498,7 @@ class TestQuery:
             result = await query(
                 prompt="hi",
                 complete_on=lambda _m, buf: bool(buf),
-            )
+            options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "enough"
         assert "task" in spawned_child, (
@@ -1548,7 +1549,7 @@ class TestQuery:
         try:
             with patch("maestro.sdk._query", side_effect=gen), \
                  pytest.raises(SDKError) as exc_info:
-                await query(prompt="hi")
+                await query(prompt="hi", options=QueryOptions(caller=SEAM_CALLER))
         finally:
             with contextlib.suppress(
                 asyncio.CancelledError, GeneratorExit, RuntimeError,

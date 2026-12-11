@@ -27,9 +27,6 @@ from maestro.memory import PlanStep, TaskRecord
 # (the lift copies nothing). Annotated to the param types so the mutable literals
 # are accepted by mypy without an invariant-dict/list mismatch.
 _STEPS: list[PlanStep] = [PlanStep(step_id="s1", description="do the thing")]
-_CRITERIA: list[dict[str, str]] = [
-    {"criterion": "c1", "verdict": "MET", "evidence": "e"},
-]
 _READINESS: dict[str, object] = {"threads": 0, "behind": False}
 
 
@@ -40,15 +37,12 @@ def _assemble(
     kept_branch: str | None = "maestro/task/abc123",
     key_findings: str | None = "found it",
     linked_question: str | None = "what is the record shape?",
-    criteria_verdicts: list[dict[str, str]] | None = None,
     pr_head_sha_stamp: str | None = "deadbeef",
     base_head_sha_stamp: str | None = "cafef00d",
     merge_clean: bool | None = True,
     pr_readiness_snapshot_stamp: dict[str, object] | None = None,
     push_delivered: bool | None = True,
     push_error: str | None = "push failed once",
-    workspace_moment_id: str | None = "moment-1",
-    workspace_item_ids: list[str] | None = None,
 ) -> TaskRecord:
     """Call the stage with distinct, testable values, overridable per test so a
     per-field assertion catches a swapped, dropped, or mis-renamed mapping."""
@@ -67,15 +61,12 @@ def _assemble(
         artifacts_path=Path("/fake/artifacts/t-assemble"),
         replans=2,
         linked_question=linked_question,
-        criteria_verdicts=criteria_verdicts,
         pr_head_sha_stamp=pr_head_sha_stamp,
         base_head_sha_stamp=base_head_sha_stamp,
         merge_clean=merge_clean,
         pr_readiness_snapshot_stamp=pr_readiness_snapshot_stamp,
         push_delivered=push_delivered,
         push_error=push_error,
-        workspace_moment_id=workspace_moment_id,
-        workspace_item_ids=workspace_item_ids,
     )
 
 
@@ -85,9 +76,7 @@ def test_maps_every_local_to_its_field(make_agent):  # type: ignore[no-untyped-d
 
     record = _assemble(
         agent,
-        criteria_verdicts=_CRITERIA,
         pr_readiness_snapshot_stamp=_READINESS,
-        workspace_item_ids=["item-a", "item-b"],
     )
 
     assert isinstance(record, TaskRecord)
@@ -100,13 +89,10 @@ def test_maps_every_local_to_its_field(make_agent):  # type: ignore[no-untyped-d
     assert record.key_findings == "found it"
     assert record.replans == 2
     assert record.linked_question == "what is the record shape?"
-    assert record.criteria_verdicts == _CRITERIA
     assert record.merge_clean is True
     assert record.pr_readiness_snapshot == _READINESS
     assert record.push_delivered is True
     assert record.push_error == "push failed once"
-    assert record.workspace_moment_id == "moment-1"
-    assert record.workspace_item_ids == ["item-a", "item-b"]
     # Renamed fields.
     assert record.plan is _STEPS
     assert record.result_summary == "all steps done"
@@ -139,29 +125,22 @@ def test_optional_fields_pass_through_none(make_agent):  # type: ignore[no-untyp
         kept_branch=None,
         key_findings=None,
         linked_question=None,
-        criteria_verdicts=None,
         pr_head_sha_stamp=None,
         base_head_sha_stamp=None,
         merge_clean=None,
         pr_readiness_snapshot_stamp=None,
         push_delivered=None,
         push_error=None,
-        workspace_moment_id=None,
-        workspace_item_ids=None,
     )
 
     assert record.branch is None
     assert record.key_findings is None
     assert record.linked_question is None
-    assert record.criteria_verdicts is None
     assert record.pr_head_sha is None
     assert record.base_head_sha is None
     assert record.merge_clean is None
     assert record.pr_readiness_snapshot is None
     assert record.push_delivered is None
     assert record.push_error is None
-    assert record.workspace_moment_id is None
-    assert record.workspace_item_ids is None
-
 
 

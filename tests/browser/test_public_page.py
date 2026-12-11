@@ -101,31 +101,21 @@ def test_stats_reflect_identity_payload(
     assert "shipped" in ratio_text
 
 
-def test_self_portrait_renders_capabilities_and_limitations(
+def test_self_model_prose_sections_absent(
     page: Any,
     public_page_server: tuple[str, dict[str, Any]],
 ) -> None:
-    """Capabilities and limitations render as a single self-portrait section.
-
-    The earlier two-card layout implied parity; the merged self-portrait
-    keeps both lists but lets CSS encode the asymmetry.
-    """
-    url, data = public_page_server
-    data["public_identity"]["capabilities_known"] = ["draft plans", "merge prs"]
-    data["public_identity"]["limitations_known"] = ["context loss", "loop bias"]
+    """The frozen public page renders no SelfModel prose sections."""
+    url, _ = public_page_server
     page.goto(url)
     page.wait_for_load_state("networkidle")
     page.wait_for_function(
-        "() => document.querySelectorAll('#capabilities-list li').length === 2"
-        " && document.querySelectorAll('#limitations-list li').length === 2",
+        "() => document.getElementById('stat-evolutions').textContent !== '\u2014'",
         timeout=5000,
     )
-    portrait = page.locator(".self-portrait")
-    assert portrait.count() == 1
-    groups = page.locator(".self-portrait .portrait-group")
-    assert groups.count() == 2
-    headings = [h.strip() for h in page.locator(".self-portrait .portrait-group h4").all_text_contents()]
-    assert headings == ["What I can do", "What I can't do"]
+    assert page.locator("#identity-section").count() == 0
+    assert page.locator(".self-portrait").count() == 0
+    assert page.locator("#values-section").count() == 0
 
 
 @pytest.mark.browser_context_args(timezone_id="UTC")

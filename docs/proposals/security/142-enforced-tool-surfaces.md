@@ -38,7 +38,7 @@ The house has fixed this one site at a time for six months. `allowed_tools=[]` w
 
 ## Production Evidence
 
-`$DATA_DIR` = `/opt/maestro/data` (host bind mount of `maestro-loop`), read-only. Window: the full retained SDK transcript sidecars `logs/sdk/2026-08-16` … `logs/sdk/2026-09-28` (42 day directories, 9,301 `.jsonl` sidecars). 183 sidecars tagged `caller="unknown"` are test-fixture output that leaked into live logs, the ground of proposal 138. They are excluded, which leaves 9,118 production sidecars. "Executed" means the paired `tool_result` is not a `No such tool available` refusal.
+`$DATA_DIR` = `/home/maestro/maestro/data` (host bind mount of `maestro-loop`), read-only. Window: the full retained SDK transcript sidecars `logs/sdk/2026-08-16` … `logs/sdk/2026-09-28` (42 day directories, 9,301 `.jsonl` sidecars). 183 sidecars tagged `caller="unknown"` are test-fixture output that leaked into live logs, the ground of proposal 138. They are excluded, which leaves 9,118 production sidecars. "Executed" means the paired `tool_result` is not a `No such tool available` refusal.
 
 **Gated sessions ran built-ins outside their declared `allowed_tools`.** Declared: `Read, Write, Edit, Bash, Glob, Grep` (+ declared `mcp__*`).
 

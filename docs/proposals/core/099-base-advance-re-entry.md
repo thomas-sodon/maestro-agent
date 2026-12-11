@@ -32,7 +32,7 @@ The end state: Maestro re-enters the resolution race whenever the base moves, ex
 
 ## Production Evidence
 
-Live data via the host bind-mount of `maestro-loop` at `/opt/maestro/data` (strictly read-only).
+Live data via the host bind-mount of `maestro-loop` at `/home/maestro/maestro/data` (strictly read-only).
 
 **The deadlock (`gate_activations.jsonl`, `task_history.jsonl`, 2026-07-18 → 07-19).** Zero tasks executed between 2026-07-18T22:03 and 2026-07-19T18:54 — roughly 21 hours across ~10 iterations. 58 of the last 60 gate activations are `wip_primacy` → `blocked`, `pr=#3112 blocker=CONFLICTING`. `task_queue.json` is empty; `pending_pr_requests` holds exactly one entry, `Remediate PR #3112`.
 

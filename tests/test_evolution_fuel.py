@@ -13,6 +13,7 @@ import pytest
 from maestro.config import Config
 from maestro.evolution_fuel import (
     GAP_LABELS,
+    GAP_OPENERS,
     GAP_PREFIXES,
     MAX_EVIDENCE_CHARS,
     GapOpener,
@@ -94,9 +95,6 @@ def _open(
     [
         ("maestro:gate", "gate"),
         ("maestro:source_budget:maestro/memory.py", "source_budget"),
-        ("maestro:toolchain:node20", "toolchain"),
-        ("capability:act_kind:publish", "capability"),
-        ("capability:completion_check:ci", "capability"),
     ],
 )
 def test_parse_owner_id_accepts_each_form(text: str, prefix: str) -> None:
@@ -113,6 +111,9 @@ def test_parse_owner_id_accepts_each_form(text: str, prefix: str) -> None:
         "maestro:gate ",
         "maestro:source_budget:../etc/passwd.py",
         "maestro:source_budget:maestro/x.txt",
+        "maestro:toolchain:node20",
+        "capability:act_kind:publish",
+        "capability:completion_check:ci",
         "capability:feature:x",
         "phase:launch",
         "milestone:first/launch",
@@ -126,8 +127,40 @@ def test_parse_owner_id_rejects(text: object) -> None:
 
 
 def test_each_prefix_maps_to_one_label() -> None:
-    assert {label for label, _ in GAP_PREFIXES.values()} == set(GAP_LABELS)
+    assert {label for label, _ in GAP_PREFIXES.values()} == {"gap:maestro"}
     assert all(len(openers) == 1 for _, openers in GAP_PREFIXES.values())
+
+
+def test_gap_opener_detector_only() -> None:
+    """GapOpener is the single-member "detector" Literal (no refusal_caller)."""
+    assert GAP_OPENERS == ("detector",)
+    assert "refusal_caller" not in GAP_OPENERS
+    for _, openers in GAP_PREFIXES.values():
+        assert openers == frozenset({"detector"})
+
+
+def test_no_retired_stream_prefixes() -> None:
+    """The toolchain/capability owner-id grammar is gone from every vocabulary."""
+    retired = {"toolchain", "capability"}
+    from maestro.evolution_fuel import _OWNER_ID_FORMS, _TITLE_SUMMARY
+
+    assert retired.isdisjoint(GAP_PREFIXES)
+    assert retired.isdisjoint(_TITLE_SUMMARY)
+    assert retired.isdisjoint({prefix for prefix, _ in _OWNER_ID_FORMS})
+    # gap:capability stays a valid label even with no prefix minting it.
+    assert "gap:capability" in GAP_LABELS
+
+
+def test_no_stream_prose_in_source() -> None:
+    """No source under maestro/ refers to a stream toolchain or capability."""
+    banned = ("stream toolchain", "a capability a stream", "refusal_caller")
+    offenders: list[str] = []
+    for path in Path("maestro").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for phrase in banned:
+            if phrase in text:
+                offenders.append(f"{path}: {phrase!r}")
+    assert offenders == []
 
 
 def test_title_round_trip_refuses_foreign_text() -> None:
@@ -317,7 +350,11 @@ def test_reopen_failure_writes_no_row(mem_fs: dict[str, str]) -> None:
 
 def test_opener_not_admitted_for_prefix_refused(mem_fs: dict[str, str]) -> None:
     host, tracker, store = _rig()
-    result = _open(tracker, store, "maestro:gate", opener="refusal_caller")
+    # An opener outside the single-member GapOpener vocabulary is refused at
+    # runtime before any host call (the retired "refusal_caller" opener among
+    # them).
+    bogus: Any = "refusal_caller"
+    result = _open(tracker, store, "maestro:gate", opener=bogus)
     assert (result.outcome, result.reason) == ("refused", "opener-not-admitted")
     assert host.created_issues == []
 

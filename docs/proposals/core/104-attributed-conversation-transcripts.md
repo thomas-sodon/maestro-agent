@@ -87,7 +87,7 @@ self-describing rather than a wall of `HH-MM-SS_<hex>.log` files.
 
 ## Production Evidence
 
-Live data dir: `/opt/maestro/data` (host bind-mount of `maestro-loop`).
+Live data dir: `/home/maestro/maestro/data` (host bind-mount of `maestro-loop`).
 All reads strictly read-only.
 
 **Volume — the surface has abundant data and none of it is browsable.** Under

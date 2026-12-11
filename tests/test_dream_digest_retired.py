@@ -30,7 +30,6 @@ from maestro.loop.lifecycle import (
     DEDUPED_CADENCE_PHASES,
     LifecycleController,
 )
-from maestro.reflection_retrieval import READ_ONLY_REFLECTION_TOOLS
 from maestro.tools import memory_tools
 from tests.test_loop_lifecycle import _stub_agent
 
@@ -60,7 +59,6 @@ def test_no_dream_knob_but_cadence_survives() -> None:
 
 
 def test_read_dream_digest_tool_gone() -> None:
-    assert "read_dream_digest" not in READ_ONLY_REFLECTION_TOOLS
     names = [t.name for t in memory_tools(MagicMock())]
     assert "read_dream_digest" not in names
 
@@ -156,7 +154,6 @@ async def test_run_loop_frozen_throttle_runs_dream_once(  # type: ignore[no-unty
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]

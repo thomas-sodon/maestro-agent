@@ -412,13 +412,11 @@ async def test_evolve_aborts_on_quality_gates_failure(make_agent):  # type: igno
     agent = make_agent()
 
     with patch.object(agent.evolution, "run_quality_gates", side_effect=RuntimeError("ruff crashed")), \
-         patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_c, \
          patch("maestro.evolution.query", new_callable=AsyncMock) as mock_e:
 
         await agent.evolve()
 
     # Should NOT have called any Claude queries — evolution aborted early
-    mock_c.assert_not_called()
     mock_e.assert_not_called()
 
     # No plans should be created
@@ -582,14 +580,7 @@ async def test_check_merged_plans_hoists_snapshot_for_batch(  # type: ignore[no-
     inside one synchronous loop body and are now computed once.
     """
     agent = make_agent()
-    # The attend phase reads recent tasks too; keep it out of the count.
-    agent.config.conscious_workspace_observe_enabled = False
     _stub_loop_externals(agent)
-    # Suppress the iteration-start status snapshot so the only
-    # ``build_diagnostic_snapshot`` call we observe is the batch hoist
-    # under test. Iteration 1 is the only iteration we run; setting the
-    # cursor to 1 makes the status block's gate (``!= iteration``) skip.
-    agent._last_status_iteration = 1
     # ``audit_self_model`` (the other in-loop snapshot caller) defaults
     # to ``audit_self_every=10``, so it will not fire on iteration 1.
     agent._audit_self_model = AsyncMock()  # type: ignore[method-assign]
@@ -664,7 +655,6 @@ async def test_check_merged_plans_falls_back_to_per_plan_on_hoist_failure(  # ty
     """
     agent = make_agent()
     _stub_loop_externals(agent)
-    agent._last_status_iteration = 1
     agent._audit_self_model = AsyncMock()  # type: ignore[method-assign]
 
     plan_a = EvolutionPlan(
@@ -815,15 +805,8 @@ async def test_implement_skipped_when_above_cap(make_agent, mem_fs):  # type: ig
 
 
 @pytest.mark.asyncio
-async def test_cap_skip_writes_no_directive(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """Cap-skip with an empty directive slot writes no directive (092).
-
-    The legacy "Too many open evolution PRs…" nudge is retired: the
-    ``wip_primacy`` gate is the sole finish-this-PR directive author, and
-    the integrate-existing-branches intent is carried at task-generation
-    time by the promotable-backlog / integration-cadence bridges. The
-    cap-skip only declines to mint; it never touches the directive slot.
-    """
+async def test_cap_skip_writes_no_self_model(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """Cap-skip only declines to mint; it never writes the self-model (092)."""
     agent = make_agent()
     agent.config.max_open_evolution_prs = 2
     agent._open_evolution_pr_count = 3
@@ -841,54 +824,13 @@ async def test_cap_skip_writes_no_directive(make_agent, mem_fs):  # type: ignore
     )
     agent.memory.save_evolution_plan(plan)
 
-    # Ensure directive starts empty
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = None
-    agent.consciousness.save_self_model(model)
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
 
     with patch.object(agent, "implement_plan", AsyncMock()) as mock_impl:
         await agent._implement_approved_plans()
         mock_impl.assert_not_awaited()
 
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_cap_preserves_existing_directive(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """Cap-skip leaves a pre-existing directive untouched (092).
-
-    With the cap directive-write retired the method never touches the slot,
-    so any directive set by another writer survives a cap-skip verbatim.
-    """
-    agent = make_agent()
-    agent.config.max_open_evolution_prs = 2
-    agent._open_evolution_pr_count = 3
-
-    plan = EvolutionPlan(
-        plan_id="dir_keep",
-        title="Test plan",
-        category="capability",
-        rationale="r",
-        proposed_changes=["c"],
-        files_affected=["maestro/agent.py"],
-        expected_impact="none",
-        status="approved",
-        acceptance_criteria=["Coverage stays at 100%"],
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    # Set an existing directive
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "Investigate memory usage"
-    agent.consciousness.save_self_model(model)
-
-    with patch.object(agent, "implement_plan", AsyncMock()) as mock_impl:
-        await agent._implement_approved_plans()
-        mock_impl.assert_not_awaited()
-
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive == "Investigate memory usage"
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -972,9 +914,118 @@ def test_wip_owns_slot_true_only_flag_on_and_tend_owned_pr(make_agent, mem_fs): 
     assert agent._wip_owns_slot() is False
 
 
+def _standdown_agent(make_agent, *, threads: int = 0, seed: bool = True, budget: int = 6):  # type: ignore[no-untyped-def]
+    """An agent with one open conflicting own PR #3911, optionally stood down."""
+    from maestro.pr_facts import PRReadiness
+    from maestro.standdown_validity import StanddownClaim
+    from maestro.vcs import PrMergeState
+
+    agent = make_agent()
+    agent.config.wip_primacy_enabled = True
+    agent.config.pr_remediation_lap_budget = budget
+    agent.evolution.code_host.get_open_evolution_pr_states = MagicMock(
+        return_value={
+            "maestro/evolve/x": PrMergeState(
+                number=3911, head_ref="maestro/evolve/x", title="", body="",
+                state="OPEN", mergeable="CONFLICTING",
+                merge_state_status="DIRTY", review_decision="",
+                created_at="2026-09-18T00:00:00Z",
+                updated_at="2026-09-18T00:00:00Z", url="",
+            ),
+        },
+    )
+    agent.observe_pr_readiness = MagicMock(  # type: ignore[method-assign]
+        return_value=PRReadiness(
+            pr_number=3911, branch_landed=False, branch_behind=False,
+            branch_conflicting=True, ci_state="GREEN",
+            unresolved_threads=threads, unaddressed_overflow=0,
+            awaiting_approval=False, ready_and_waiting=False,
+            source="host_api", observed_at=0.0,
+        ),
+    )
+    if seed:
+        agent.escalation_standdowns.mutate(
+            lambda standdowns: standdowns.__setitem__(
+                3911,
+                {
+                    "head_sha": "",
+                    "delivered_at": "2026-09-18T00:00:00+00:00",
+                    "serviced_comment_ids": [],
+                    "claim": StanddownClaim.LAP_BUDGET_EXHAUSTED.value,
+                },
+            ),
+        )
+    return agent
+
+
+def test_wip_slot_released_for_lap_budget_stood_down_conflicting_pr(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """A stood-down conflicting PR with no unanswered thread frees the slot."""
+    from maestro.wip_primacy import Discretionary
+
+    agent = _standdown_agent(make_agent)
+    assert agent._wip_owns_slot() is False
+    assert agent._current_task_focus() == Discretionary()
+
+
+def test_wip_slot_held_by_conflicting_pr_without_standdown(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """Without a stand-down the conflicting PR still owns the slot."""
+    from maestro.wip_primacy import TendOwnedPR
+
+    agent = _standdown_agent(make_agent, seed=False)
+    assert agent._wip_owns_slot() is True
+    assert agent._current_task_focus() == TendOwnedPR(
+        pr_number=3911, owned_blocker="CONFLICTING",
+    )
+
+
+def test_wip_slot_held_by_stood_down_pr_with_unanswered_thread(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """The carve-out: an unanswered thread keeps the slot as THREADS_UNRESOLVED."""
+    agent = _standdown_agent(make_agent, threads=1)
+    assert agent._wip_owns_slot() is True
+    assert agent._current_task_focus().owned_blocker == "THREADS_UNRESOLVED"
+
+
+def test_wip_slot_released_for_threaded_standdown_when_bug_comments_off(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """tend_bug_comments off: no carve-out ids are routed, so the slot frees."""
+    agent = _standdown_agent(make_agent, threads=1)
+    agent.config.tend_bug_comments_enabled = False
+    assert agent._wip_owns_slot() is False
+
+
+def test_wip_slot_ignores_standdown_when_lap_budget_disabled(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """Lap budget 0: route_feedback ignores stand-downs, so WIP does too."""
+    agent = _standdown_agent(make_agent, budget=0)
+    assert agent._wip_owns_slot() is True
+
+
+@pytest.mark.asyncio
+async def test_implement_proceeds_when_only_owned_pr_is_stood_down(make_agent, mem_fs):  # type: ignore[no-untyped-def]
+    """End to end: a stood-down-only owned PR no longer defers implementation."""
+    agent = _standdown_agent(make_agent)
+    agent.config.max_open_evolution_prs = 5
+    agent._open_evolution_pr_count = 0
+    plan = EvolutionPlan(
+        plan_id="wip_standdown",
+        title="Test plan",
+        category="capability",
+        rationale="r",
+        proposed_changes=["c"],
+        files_affected=["maestro/agent.py"],
+        expected_impact="none",
+        status="approved",
+        acceptance_criteria=["Coverage stays at 100%"],
+    )
+    agent.memory.save_evolution_plan(plan)
+
+    with patch.object(agent, "implement_plan", AsyncMock()) as mock_impl:
+        await agent._implement_approved_plans()
+
+    mock_impl.assert_awaited_once_with("wip_standdown")
+
+
 @pytest.mark.asyncio
 async def test_implement_deferred_under_owned_wip(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """Flag on + ``TendOwnedPR``: mint nothing and write no directive."""
+    """Flag on + ``TendOwnedPR``: mint nothing and write no self-model."""
     from maestro.wip_primacy import TendOwnedPR
 
     agent = make_agent()
@@ -998,17 +1049,13 @@ async def test_implement_deferred_under_owned_wip(make_agent, mem_fs):  # type: 
     )
     agent.memory.save_evolution_plan(plan)
 
-    # Directive must be untouched — the ``wip_primacy`` gate, not this path,
-    # authors the finish-this-PR directive.
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = None
-    agent.consciousness.save_self_model(model)
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
 
     with patch.object(agent, "implement_plan", AsyncMock()) as mock_impl:
         await agent._implement_approved_plans()
 
     mock_impl.assert_not_awaited()
-    assert agent.consciousness.load_self_model().next_task_directive is None
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -6,9 +6,11 @@ Each test is focused on a specific uncovered branch or line.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -151,6 +153,36 @@ def test_cmd_email_no_client_exits(mem_fs: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 # cli.py:700 — main() with --verbose flag
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def _restore_http_logger_levels() -> Iterator[None]:
+    import logging
+    saved = {n: logging.getLogger(n).level for n in ("httpx", "httpcore")}
+    yield
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+
+
+@pytest.mark.usefixtures("_restore_http_logger_levels")
+@pytest.mark.parametrize("argv", [
+    ["maestro", "status"], ["maestro", "--verbose", "status"],
+])
+def test_main_pins_http_client_loggers_to_warning(argv: list[str]) -> None:
+    """httpx/httpcore log the token-bearing Bot API URL; main() quiets them."""
+    import logging
+    logging.getLogger("httpx").setLevel(logging.NOTSET)
+    logging.getLogger("httpcore").setLevel(logging.NOTSET)
+    with patch("sys.argv", argv), \
+         patch("maestro.cli._build_agent") as mock_build, \
+         patch("maestro.cli.cmd_status"), \
+         patch("logging.basicConfig"):
+        mock_build.return_value = MagicMock()
+        from maestro.cli import main
+        with contextlib.suppress(SystemExit):
+            main()
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
 
 
 def test_main_verbose_flag_sets_debug_logging() -> None:
@@ -480,7 +512,6 @@ async def test_run_loop_startup_lifecycle_exception_is_resilient(
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.check_merged_plans = MagicMock(  # type: ignore[method-assign]
         return_value=MergeCheckResult(),
@@ -494,7 +525,6 @@ async def test_run_loop_startup_lifecycle_exception_is_resilient(
     await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
     # Agent should still run normally despite the lifecycle detection failure
-    agent.contemplate.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -503,9 +533,10 @@ async def test_run_loop_startup_lifecycle_exception_is_resilient(
 
 
 def test_memory_load_all_tasks_skips_blank_lines(mem_fs: dict[str, str]) -> None:
-    """Memory._load_all_tasks() skips blank lines in the tasks file.
+    """Memory.get_recent_tasks() skips blank lines in the tasks file.
 
-    Line 164: continue (blank line skip)
+    Blank padding lines between two valid records cost no decode and must not
+    be counted as records.
     """
     from maestro.memory import Memory
 
@@ -526,7 +557,7 @@ def test_memory_load_all_tasks_skips_blank_lines(mem_fs: dict[str, str]) -> None
     # Blank line between two valid records (strip() removes only edges)
     mem_fs[tasks_path] = f"{task_json_1}\n   \n{task_json_2}\n"
 
-    tasks = memory._load_all_tasks()
+    tasks = memory.get_recent_tasks()
     assert len(tasks) == 2
     assert tasks[0].task_id == "t1"
     assert tasks[1].task_id == "t2"
@@ -565,48 +596,3 @@ def test_messaging_load_skips_blank_lines(mem_fs: dict[str, str]) -> None:
     assert len(messages) == 2
     assert messages[0].message_id == "m1"
     assert messages[1].message_id == "m2"
-
-
-# ---------------------------------------------------------------------------
-# Additional: Journal.get_recent_narrative — non-string content skip
-# ---------------------------------------------------------------------------
-
-
-def test_journal_get_recent_narrative_skips_non_string_content(
-    mem_fs: dict[str, str],
-) -> None:
-    """Journal.get_recent_narrative() skips entries where content is not a string.
-
-    journal.py::Journal.get_recent_narrative — if not isinstance(e.content, str): continue
-    """
-    from maestro.journal import Journal, JournalEntry
-
-    journal = Journal(FAKE_DIR)
-
-    # Write a normal entry and one with non-string content
-    entry_good = JournalEntry(
-        entry_id="e1", timestamp="2025-01-01T00:00:00Z",
-        entry_type="reflection", content="Real thought",
-        triggered_by="agent_tool",
-    )
-    entry_bad_data = {
-        "entry_id": "e2", "timestamp": "2025-01-01T00:01:00Z", "stage": "awakening",
-        "entry_type": "reflection", "content": 42,  # non-string
-        "triggered_by": "agent_tool",
-    }
-
-    journal_path = str(FAKE_DIR / "journal.jsonl")
-    import json as json_module
-    from dataclasses import asdict
-    # Blank line between entries exercises the `continue` in _load_all
-    mem_fs[journal_path] = (
-        json_module.dumps(asdict(entry_good))
-        + "\n   \n"
-        + json_module.dumps(entry_bad_data)
-        + "\n"
-    )
-
-    narrative = journal.get_recent_narrative(max_entries=10, max_chars=5000)
-    assert "Real thought" in narrative
-    # Non-string content entry should be skipped
-    assert "42" not in narrative

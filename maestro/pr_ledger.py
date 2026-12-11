@@ -98,7 +98,7 @@ def _entry_from_raw(raw: object) -> PRLedgerEntry | None:
         value = raw.get(fld)
         # Same ``bool``-subclasses-``int`` trap: ``true`` would read as one
         # already-consumed attempt and shorten the per-head budget. The
-        # convention lives by copy (see ``directive_ledger``, ``config``,
+        # convention lives by copy (see ``config``,
         # ``remediation_tracker``); a third loader should mirror it too.
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             setattr(entry, fld, value)
@@ -255,36 +255,6 @@ class PRLedger:
         if entry is None:
             return True
         return not entry.stuck and entry.attempts_on_head < self._max_attempts
-
-    def stuck_entries(self) -> list[PRLedgerEntry]:
-        """All entries currently latched stuck, ordered by PR number."""
-        return [
-            entry
-            for _, entry in sorted(self._backend.read().items())
-            if entry.stuck
-        ]
-
-    def parked_entries(self) -> list[PRLedgerEntry]:
-        """Entries parked by budget exhaustion but not latched stuck.
-
-        A PR whose budget is consumed entirely by *progress* laps — local
-        commits that never landed at origin because Tend declined to push a
-        quality-gate-failing head — is blocked by :meth:`can_attempt` yet
-        never latches ``stuck``: a progress lap's commit may still be
-        awaiting Tend's delivery push, so :meth:`record_attempt` refuses to
-        latch on it (latching would mark a progressing PR stuck). Without
-        this, such a PR is silently dropped from re-routing with no operator
-        signal. The state auto-clears — :meth:`observe_head` resets
-        ``attempts_on_head`` to 0 on real head movement — so a delivered PR
-        leaves this list with no durable false positive. Disjoint from
-        :meth:`stuck_entries` (``not entry.stuck``), so a PR is never
-        surfaced twice.
-        """
-        return [
-            entry
-            for _, entry in sorted(self._backend.read().items())
-            if not entry.stuck and entry.attempts_on_head >= self._max_attempts
-        ]
 
     def known_branches(self) -> set[str]:
         """All non-empty branch names recorded across the ledger's entries.
@@ -501,61 +471,3 @@ class PRLedger:
             return True
 
         return self._backend.mutate(_apply)
-
-
-def format_stuck_summary(
-    data_dir: Path,
-    *,
-    max_attempts_per_head: int = DEFAULT_MAX_ATTEMPTS_PER_HEAD,
-    backend: PRLedgerBackend | None = None,
-) -> str:
-    """``STUCK-PR`` / ``PARKED-PR`` lines for the known-state summary.
-
-    Returns ``""`` when nothing is stuck or parked. Zero SDK cost — reads the
-    flag-selected store only (``pr_ledger.json`` by default, or ``state.db``
-    when *backend* is the loop's :class:`~maestro.state_store.SqlitePRLedger`).
-    Surfaces two budget-exhausted classes so contemplation and task generation
-    see the unattended backlog instead of rediscovering it from stamps:
-
-    * ``STUCK-PR`` — a futile lap exhausted the budget; the latch is sticky
-      until the head moves or the PR closes, so manual action is required.
-    * ``PARKED-PR`` — the budget was consumed by progress laps that
-      committed locally but never landed at origin (see
-      :meth:`PRLedger.parked_entries`); re-routing is parked but the state
-      auto-clears once the head advances.
-
-    *max_attempts_per_head* must match the configured budget
-    (``[loop] pr_remediation_max_attempts_per_head``) so the parked
-    threshold agrees with :meth:`PRLedger.can_attempt`. *backend* is the
-    flag-selected :class:`PRLedgerBackend`; ``None`` reads the default JSON
-    store, matching the read-only CLI callers.
-    """
-    ledger = PRLedger(
-        data_dir,
-        max_attempts_per_head=max_attempts_per_head,
-        backend=backend,
-    )
-    stuck = ledger.stuck_entries()
-    parked = ledger.parked_entries()
-    if not stuck and not parked:
-        return ""
-    lines: list[str] = []
-    if stuck:
-        parts = [
-            f"#{entry.pr_number} ({entry.stuck_reason or 'reason unrecorded'})"
-            for entry in stuck
-        ]
-        lines.append(
-            f"STUCK-PR: {len(stuck)} open PR(s) exhausted their remediation "
-            f"budget without landing — manual action required: "
-            f"{'; '.join(parts)}"
-        )
-    if parked:
-        parts = [f"#{entry.pr_number}" for entry in parked]
-        lines.append(
-            f"PARKED-PR: {len(parked)} open PR(s) committed locally but never "
-            f"landed at origin after exhausting their remediation budget — "
-            f"re-routing is parked until the head advances: "
-            f"{'; '.join(parts)}"
-        )
-    return "\n".join(lines)

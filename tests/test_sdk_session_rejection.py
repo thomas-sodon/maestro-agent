@@ -30,6 +30,7 @@ from maestro.sdk import (
     _is_unproductive_after_rejection,
     query_on_session,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 _QUOTA = "You've hit your limit · resets 3pm"
 
@@ -97,7 +98,7 @@ async def test_session_rejected_unproductive_raises_rate_limit(shape: str) -> No
     )
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep), pytest.raises(SDKError) as exc:
-        await query_on_session(client, "prompt", caller="update_self_model")
+        await query_on_session(tag_session(client), "prompt", caller="replan")
     assert exc.value.category is ErrorCategory.RATE_LIMIT
     sleep.assert_not_awaited()
     assert client.query.await_count == 1
@@ -125,7 +126,7 @@ async def test_session_rejected_then_productive_returns_normally() -> None:
         ),
     )
     with patch("maestro.sdk.asyncio.sleep", AsyncMock()):
-        result = await query_on_session(client, "prompt", caller="test")
+        result = await query_on_session(tag_session(client), "prompt", caller=SEAM_CALLER)
     assert result.response == "real work"
 
 

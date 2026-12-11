@@ -1,15 +1,17 @@
 """Goal decomposition and scope validation — breaks high-level goals into
-concrete steps and validates that multi-file plans include per-file
-verification."""
+concrete steps and validates that multi-code-file (non-test, non-doc,
+non-root-TOML) plans include per-file verification."""
 
 from __future__ import annotations
 
 import json
 import re
 import uuid
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from maestro.memory import PlanStep
+from maestro.planning.plan_edits import EDIT_MODES
 from maestro.sdk import (
     QueryOptions,
     SDKError,
@@ -135,7 +137,8 @@ def _parse_steps(raw: Any) -> list[PlanStep]:
 
 
 # --- Plan-scope gate --------------------------------------------------------
-# Rejects multi-file plans that lack per-file verification steps.
+# Rejects multi-code-file (non-test, non-doc, non-root-TOML) plans that lack
+# per-file verification steps.
 
 # Matches common file-path patterns in step descriptions.
 #
@@ -189,30 +192,25 @@ def _is_doc_only_file(path: str) -> bool:
     return any(rx.match(path) for rx in _DOC_FILE_RES)
 
 
-def _file_referenced_in(description: str, file_path: str) -> bool:
-    """Return ``True`` when ``description`` references ``file_path`` either
-    by full path or by basename, both boundary-anchored.
+def _is_config_file(path: str) -> bool:
+    """Return True for a repo-root TOML file (``maestro.toml``, an overlay,
+    ``pyproject.toml``).  The rule: such a file is exempt from the
+    scope-gate code-file count and gap list, like a prose doc, because no
+    ``test_<stem>.py`` module can be named for it."""
+    return "/" not in path and path.endswith(".toml")
 
-    Checks one file in isolation, so it cannot tell same-basename files
-    apart; canonical ``files_affected`` attribution goes through
-    :func:`_referenced_canonical_files`, which requires shorthand to match a
-    unique canonical entry.  Kept for the single paired-test lookup.
-    """
-    if not file_path:
-        return False
-    _BOUNDARY = r"""(?:^|[\s`"'(/])"""
-    # Full-path match with leading-boundary anchor so that e.g.
-    # ``foo.py`` does not falsely match inside ``myfoo.py``.
-    if re.search(rf"{_BOUNDARY}{re.escape(file_path)}\b", description):
-        return True
-    # Basename match (e.g. ``planner.py`` matches a step that says
-    # ``Verify planner.py end-to-end`` even when the canonical entry is
-    # ``maestro/planner.py``).  Uses the same boundary anchor so a
-    # basename like ``a.py`` doesn't match ``data.py``.
-    base = file_path.rsplit("/", 1)[-1]
-    if not base:
-        return False
-    return re.search(rf"{_BOUNDARY}{re.escape(base)}\b", description) is not None
+
+def _is_test_file(path: str) -> bool:
+    """Return True for test files (a ``tests`` directory, ``test_*.py`` or
+    ``conftest.py``); mirrors ``plan_validity._is_test_path``, pinned by a
+    parity test because importing it here would invert the module layering."""
+    parts = PurePosixPath(path).parts
+    name = parts[-1] if parts else ""
+    return (
+        "tests" in parts[:-1]
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name == "conftest.py"
+    )
 
 
 # A maximal path-like token in step prose: not preceded by a path character,
@@ -229,7 +227,7 @@ def _referenced_canonical_files(description: str, canonical: list[str]) -> set[s
     ``p == token`` or ``p`` ends with ``/token`` *and* exactly one canonical
     entry satisfies that test — ambiguous shorthand credits nothing.  Tokens
     are maximal path runs, so the tail of a longer qualified path (the
-    ``artifact_review.py`` in ``maestro/prompts/artifact_review.py``) is never
+    ``base.py`` in ``maestro/notifications/base.py``) is never
     read as shorthand for a different file.
     """
     found: set[str] = set()
@@ -277,12 +275,12 @@ def _resolve_file_to_steps(
 _MIN_SYMBOL_STEM_LEN = 4
 
 
-def _paired_test_basename(file_path: str) -> str | None:
-    """Return the paired test basename for a non-test ``.py`` source file.
+def _paired_test_stem(file_path: str) -> str | None:
+    """Return the filename stem of a non-test ``.py`` source file.
 
-    ``maestro/foo.py`` → ``test_foo.py``.  Returns ``None`` for a non-``.py``
-    file or a file that is itself a test (stem already starts ``test_``), so a
-    test file is never bridged to a paired test of its own.
+    ``maestro/foo.py`` → ``foo``.  Returns ``None`` for a non-``.py`` file or
+    a file that is itself a test (stem already starts ``test_``), so a test
+    file is never bridged to a paired test of its own.
     """
     base = file_path.rsplit("/", 1)[-1]
     if not base.endswith(".py"):
@@ -290,7 +288,42 @@ def _paired_test_basename(file_path: str) -> str | None:
     stem = base[:-3]
     if not stem or stem.startswith("test_"):
         return None
-    return f"test_{stem}.py"
+    return stem
+
+
+# The stem after ``test_`` of every test-module basename in step prose.  The
+# lookbehind admits ``/``, whitespace, backticks and quotes but not a word or
+# path character, so ``mytest_foo.py`` or ``a.test_foo.py`` yields nothing.
+_TEST_MODULE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])test_([A-Za-z0-9_]+)\.py\b")
+
+
+def _test_stem_in_family(test_stem: str, stem: str) -> bool:
+    """Return ``True`` when test module ``test_<test_stem>.py`` belongs to the
+    ``_``-bounded family of code stem ``stem``: ``test_<stem>.py`` or
+    ``test_<stem>_<topic>.py``.
+
+    The same rule as ``gate_scope._matches_stem_family`` and
+    ``audit_checks._resolve_test_stem_family``, mirrored rather than imported
+    so the planner gains no dependency on the gate-scope oracle.
+    """
+    return test_stem == stem or test_stem.startswith(stem + "_")
+
+
+def _family_keys(file_path: str, stem: str) -> list[str]:
+    """The test-module stems whose ``_``-bounded family credits *file_path*.
+
+    ``stem`` itself, plus ``<package>_<stem>`` for a file inside a ``maestro``
+    subpackage (``maestro/loop/self_health.py`` → ``loop_self_health``), the
+    repo's other test-naming convention (``tests/test_loop_self_health.py``,
+    ``tests/test_dashboard_routes.py``).  Empty for an empty *stem*.
+    """
+    if not stem:
+        return []
+    parts = file_path.split("/")
+    keys = [stem]
+    if len(parts) >= 3 and parts[-2] != "maestro":
+        keys.append(f"{parts[-2]}_{stem}")
+    return keys
 
 
 def _stem_pascalcase_symbol(file_path: str) -> str | None:
@@ -320,42 +353,111 @@ def _symbol_or_test_verified(
 ) -> bool:
     """Return ``True`` when a non-doc, non-test code file is verified by a
     step that carries a verification verb *and* references the file either by
-    its paired test file (``test_<stem>.py``) or by the PascalCase symbol
-    derived from its filename stem.
+    a test module in its family (``test_<stem>.py`` or
+    ``test_<stem>_<topic>.py``, :func:`_test_stem_in_family`, also under the
+    ``<package>_<stem>`` key for a subpackage file, :func:`_family_keys`) or by the
+    PascalCase symbol derived from its filename stem.
 
-    These two bridges only *add* attribution for a file the path/basename
-    match (:func:`_file_referenced_in`) missed — a step must still carry a
+    These two bridges only *add* attribution for a file the canonical
+    path/basename match (:func:`_referenced_canonical_files`) missed — a step must still carry a
     verification verb, so the per-file verification requirement is not
     weakened.  The symbol match is case-sensitive and whole-word (so the
     English word ``config`` cannot match ``Config`` and ``TomlConfig`` does
     not match ``Config``).  Returns ``False`` for a test/doc file, whose
     helpers yield no bridge candidates.
 
-    When ``canonical`` is given, a paired-test basename or symbol that another
-    non-doc canonical file also yields (two same-stem files) is ambiguous and
-    grants no credit, so the bridges cannot restore cross-file attribution.
+    When ``canonical`` is given, a stem or symbol that another non-doc
+    canonical file also yields (two same-stem files) is ambiguous and grants
+    no credit, so the bridges cannot restore cross-file attribution; and a
+    test module also in the family of another canonical file with a *longer*
+    stem (``test_gate_check_x.py`` with ``gate.py`` and ``gate_check.py``)
+    credits only that longer stem.  The longest-stem guard sees only the
+    plan's own files: a module of an *untouched* longer-stem sibling
+    (``test_evolution_tend.py`` for ``evolution.py``) still credits the
+    shorter stem — an accepted residual, since the planner has no tree view
+    and ``implement_plan`` must reach the same verdict as the mint.
     """
-    paired_test = _paired_test_basename(file_path)
+    stem = _paired_test_stem(file_path)
     symbol = _stem_pascalcase_symbol(file_path)
     others = [
         p for p in (canonical or []) if p != file_path and not _is_doc_only_file(p)
     ]
-    if paired_test and any(_paired_test_basename(p) == paired_test for p in others):
-        paired_test = None
+    other_stems = [s for s in (_paired_test_stem(p) for p in others) if s]
+    if stem and stem in other_stems:
+        stem = None
     if symbol and any(_stem_pascalcase_symbol(p) == symbol for p in others):
         symbol = None
-    if paired_test is None and symbol is None:
+    # The symbol is derived from the stem, so a stem collision is always a
+    # symbol collision and a ``None`` stem always pairs with a ``None`` symbol:
+    # once the stem is gone there is no bridge left.
+    if stem is None:
         return False
+    other_keys = [
+        k for p in others for k in _family_keys(p, _paired_test_stem(p) or "")
+    ]
+    # A family key another file also yields (``loop/state.py``'s
+    # ``loop_state`` vs ``loop_state.py``) is ambiguous: it credits neither.
+    own_keys = [k for k in _family_keys(file_path, stem) if k not in other_keys]
+    if not own_keys:
+        return False
+
+    def _credits(test_stem: str) -> bool:
+        hits = [k for k in own_keys if _test_stem_in_family(test_stem, k)]
+        if not hits:
+            return False
+        best = max(hits, key=len)
+        return not any(
+            len(k) > len(best) and _test_stem_in_family(test_stem, k)
+            for k in other_keys
+        )
+
     # Case-sensitive, whole-word symbol match.
     symbol_re = re.compile(rf"\b{re.escape(symbol)}\b") if symbol else None
     for step in steps:
         if not _VERIFICATION_RE.search(step.description):
             continue
-        if paired_test and _file_referenced_in(step.description, paired_test):
+        if any(_credits(t) for t in _TEST_MODULE_TOKEN_RE.findall(step.description)):
             return True
         if symbol_re and symbol_re.search(step.description):
             return True
     return False
+
+
+# ``plan_edits.format_edit`` output: ``<mode> <path>`` or ``<mode> <path>::<symbol>``.
+# The symbol may hold a space (the V4 TOML ``[section] key`` form), so only the
+# path must be one token; a prose step without ``::`` still fails the match.
+_BARE_EDIT_LINE_RE = re.compile(
+    rf"^\s*(?:{'|'.join(EDIT_MODES)})\s+\S+?(?:::.+)?\s*$"
+)
+
+
+def _plan_has_test(file_to_steps: dict[str, list[int]]) -> bool:
+    """Whether the plan edits any test file."""
+    return any(_is_test_file(p) for p in file_to_steps)
+
+
+def _non_py_credited(
+    path: str,
+    step_indices: list[int],
+    steps: list[PlanStep],
+    *,
+    plan_has_test: bool,
+) -> bool:
+    """Whether a non-``.py`` code path is credited by the plan's test edit.
+
+    A non-``.py`` code path (dashboard static JS/CSS/HTML, ``scripts/*.sh``,
+    workflow YAML, a nested TOML) has no ``test_<stem>.py`` family and no
+    PascalCase symbol, so a mint edit line (bare ``<mode> <path>::<symbol>``,
+    no prose) could never credit it.  Only in that shape is it credited when
+    the plan also edits a test file: every step mentioning the path must be a
+    bare edit line.  A prose step can always carry a verification verb, so a
+    prose plan keeps the per-file verification requirement.
+    """
+    if not plan_has_test or path.endswith(".py") or not step_indices:
+        return False
+    return all(
+        _BARE_EDIT_LINE_RE.match(steps[i].description) for i in step_indices
+    )
 
 
 def _find_unverified_code_files(
@@ -365,8 +467,10 @@ def _find_unverified_code_files(
 ) -> list[tuple[str, str]]:
     """Identify code files lacking per-file verification language.
 
-    Returns ``(file_path, best_step_text)`` pairs for every non-doc file
-    whose mentioning steps lack verification keywords.  ``best_step_text``
+    Returns ``(file_path, best_step_text)`` pairs for every code file (not a
+    prose doc, test, or repo-root ``*.toml``, and not a non-``.py`` path
+    credited by :func:`_non_py_credited`) whose mentioning steps lack
+    verification keywords.  ``best_step_text``
     is the description of the first step that references the file (or
     ``"(not mentioned in any step)"`` when no step references it at all).
 
@@ -383,9 +487,16 @@ def _find_unverified_code_files(
     if file_to_steps is None:
         file_to_steps = _resolve_file_to_steps(steps, files_affected)
 
+    plan_has_test = _plan_has_test(file_to_steps)
     gaps: list[tuple[str, str]] = []
     for path, step_indices in sorted(file_to_steps.items()):
-        if _is_doc_only_file(path):
+        if (
+            _is_doc_only_file(path)
+            or _is_test_file(path)
+            or _is_config_file(path)
+        ):
+            continue
+        if _non_py_credited(path, step_indices, steps, plan_has_test=plan_has_test):
             continue
         has_verification = any(
             _VERIFICATION_RE.search(steps[i].description)
@@ -413,18 +524,26 @@ def check_plan_scope_detailed(
     steps: list[PlanStep],
     files_affected: list[str] | None = None,
 ) -> tuple[bool, str, list[tuple[str, str]]]:
-    """Validate that multi-file plans include per-file verification.
+    """Validate that multi-code-file plans include per-file verification.
 
     Returns ``(True, "", [])`` when the plan passes the gate:
-      - Single-file (or zero-file) plans always pass.
-      - Multi-file plans pass only when every touched file appears in at
-        least one step whose description contains verification language
+      - Plans touching at most one code file (a path that is neither a test,
+        a prose doc, nor a repo-root ``*.toml``) always pass: their test
+        edits verify that file.
+      - Multi-code-file plans pass only when every touched code file
+        appears in at least one step whose
+        description contains verification language
         (test/verify/assert/check/validate/confirm).  A step credits a file
         by its exact path, or by shorthand (basename / partial path) only
         when that shorthand matches a unique canonical file.
       - Prose-doc files (CLAUDE.md, README*.md, docs/**/*.md) are exempt
         from the verification requirement — updating the prose is itself
-        the verification.
+        the verification; so are repo-root ``*.toml`` config files, which no
+        test module can be named for.  A non-``.py`` code file mentioned
+        only by bare ``<mode> <path>`` edit lines is credited when the plan
+        also edits a test file (:func:`_non_py_credited`), and is then left
+        out of the code-file count too, so it never strips the single-code-
+        file exemption from its ``.py`` sibling.
 
     Returns ``(False, reason, gaps)`` when the gate rejects the plan,
     where ``gaps`` is the full ``list[tuple[str, str]]`` from
@@ -444,13 +563,20 @@ def check_plan_scope_detailed(
     When ``files_affected`` is ``None`` the function falls back to the
     legacy regex-only path for backward compatibility.
     """
-    # Determine total distinct files (including docs) for the single-file
-    # exemption check — must happen before _find_unverified_code_files
-    # filters out doc files.  The unfiltered map comes from the shared
-    # resolver so the count and the gap list share one resolution.
+    # Count only code files for the single-code-file exemption; the unfiltered
+    # map comes from the shared resolver so the count and the gap list share
+    # one resolution (test paths still feed the paired-test bridge).
     file_to_steps = _resolve_file_to_steps(steps, files_affected)
+    plan_has_test = _plan_has_test(file_to_steps)
+    code_files = [
+        p for p, idx in file_to_steps.items()
+        if not (
+            _is_doc_only_file(p) or _is_test_file(p) or _is_config_file(p)
+            or _non_py_credited(p, idx, steps, plan_has_test=plan_has_test)
+        )
+    ]
 
-    if len(file_to_steps) <= 1:
+    if len(code_files) <= 1:
         return True, "", []
 
     gaps = _find_unverified_code_files(
@@ -463,7 +589,7 @@ def check_plan_scope_detailed(
     uncovered = [path for path, _ in gaps]
     return (
         False,
-        f"Plan-scope gate: multi-file plan lacks per-file verification "
+        f"Plan-scope gate: multi-code-file plan lacks per-file verification "
         f"for: {', '.join(uncovered)}",
         gaps,
     )
@@ -493,7 +619,6 @@ class Planner:
         session: Session | None = None,
         *,
         require_claude_md_update: bool = False,
-        workspace_moment: str = "",
     ) -> list[PlanStep]:
         """Decompose a goal into concrete, executable steps.
 
@@ -506,16 +631,6 @@ class Planner:
         update" caveat is dropped, so a decomposition is not pushed to spend a
         step on a CLAUDE.md edit the loop never reads; when ``True`` the legacy
         caveat is restored, folded into the step-count cap as one instruction.
-
-        Proposal 130: *workspace_moment* is the conscious-access broadcast block
-        for the ``task_execution`` consumer. When non-empty it is prepended once
-        to the front of the assembled prompt (mirroring the front-prepend the
-        other consumers use), so the task-execution planning decision operates on
-        the same selected moment as contemplation, evolution and task generation.
-        Spliced before the session / bare-``query()`` branch so a single splice
-        covers both delivery paths. It is advisory prompt text only — it grants no
-        capability, approves no plan, and consults no gate. Empty (the default,
-        and the flag-off path) leaves the assembled prompt byte-identical.
         """
         if not goal or not str(goal).strip():
             raise ValueError("Goal must be a non-empty string")
@@ -548,13 +663,6 @@ Each step has:
 
 Keep it focused — 2 to 7 steps{doc_step_clause}. Each
 step should be completable in a single execution. Don't over-plan."""
-
-        # Conscious-access broadcast (proposal 130): prepend the active moment
-        # once, before the branch below, so the same block reaches both the
-        # session and bare-``query()`` delivery paths. Empty by default and on
-        # the flag-off path, so the assembled prompt stays byte-identical.
-        if workspace_moment:
-            prompt = f"{workspace_moment}\n\n{prompt}"
 
         if session is not None:
             result = await query_on_session(

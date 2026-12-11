@@ -15,10 +15,11 @@ runs:
       with:
         python-version: "3.14"
 
-    # `uv pip install` is a drop-in for `pip install` that resolves and installs
-    # faster. setup-uv publishes no floating major tag, so the action is pinned
-    # to its exact release; its GitHub Actions cache is keyed on the
-    # dependency manifests.
+    # `uv pip install` resolves and installs faster than pip on the metronome
+    # runners. setup-uv publishes no floating major tag, so the action is
+    # pinned to its exact release. Its GitHub Actions cache stays off:
+    # `cache-local-path` points uv at the runner image's shared gha-uv-cache
+    # volume, which persists across the ephemeral containers.
     - uses: astral-sh/setup-uv@v10.2.0
       with:
         version: "0.12.19"
@@ -26,13 +27,12 @@ runs:
         cache-dependency-glob: |
           pyproject.toml
           constraints.txt
-          maestro_review/pyproject.toml
           maestro_sdk/pyproject.toml
 
     # Install into the setup-python interpreter above (no venv), exactly where
     # `pip install` used to put packages, so every later `ruff` / `mypy` /
     # `pytest` / `playwright` step finds them on PATH unchanged. Copy mode
-    # because the uv cache and the interpreter may live on different
+    # because the cache volume and the interpreter live on different
     # filesystems, where uv's default hardlinks would fall back with a warning.
     - shell: bash
       run: |

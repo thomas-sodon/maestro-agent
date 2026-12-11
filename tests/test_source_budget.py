@@ -10,14 +10,12 @@ from unittest.mock import patch
 
 import pytest
 
-from maestro.audit_checks import _DIRECTIVE_MAX_CHARS, truncate_directive
 from maestro.config import Config
 from maestro.source_budget import (
     ENCODING_EXPANSION,
     HARD_CEILING,
     SPLIT_BUDGET,
     SPLIT_DUE,
-    SPLIT_DUE_NAME_CAP,
     TRANSPORT_FRAME_LIMIT,
     DefinitionSize,
     SourceBand,
@@ -27,14 +25,10 @@ from maestro.source_budget import (
     definition_sizes,
     encoded_tool_result_size,
     estimate_growth_per_day,
-    format_split_due_summary,
     largest_definitions,
     python_files_on_disk,
     read_source_budget,
     scan_target,
-    split_due_directive,
-    split_due_directive_readback,
-    split_due_readback,
     split_due_readings,
 )
 
@@ -140,23 +134,6 @@ def test_bytes_to_budget_sign_flips_at_split_budget() -> None:
     assert bytes_to_budget(SPLIT_BUDGET + 5) == -5
 
 
-def test_format_split_due_summary_empty_is_suppressed() -> None:
-    assert format_split_due_summary([]) == ""
-
-
-def test_format_split_due_summary_names_a_single_file() -> None:
-    line = format_split_due_summary([_reading("maestro/x.py", SPLIT_DUE)])
-    assert line == f"SPLIT-DUE: maestro/x.py (split_due, {SPLIT_DUE // 1024} KiB)"
-
-
-def test_format_split_due_summary_truncates_past_the_cap() -> None:
-    readings = [_reading(f"f{i}.py", SPLIT_DUE) for i in range(SPLIT_DUE_NAME_CAP + 1)]
-    line = format_split_due_summary(readings)
-    assert line.count(".py") == SPLIT_DUE_NAME_CAP
-    assert "f5.py" not in line
-    assert line.endswith("; +1 more")
-
-
 def test_scan_target_honours_work_retarget() -> None:
     config = Config(
         work_repo_workspace="/elsewhere",
@@ -164,27 +141,6 @@ def test_scan_target_honours_work_retarget() -> None:
         work_gate_tests_path="spec/",
     )
     assert scan_target(config) == (Path("/elsewhere"), ("src", "spec"))
-
-
-def test_split_due_readback_off_reads_nothing() -> None:
-    config = Config()
-    assert config.audit_split_due_sensor_enabled is False
-    with patch("maestro.source_budget.read_source_budget") as walk:
-        assert split_due_readback(config) == ""
-    walk.assert_not_called()
-
-
-def test_split_due_readback_on_renders_the_scanned_tree() -> None:
-    config = Config(
-        work_repo_workspace="/repo",
-        audit_split_due_sensor_enabled=True,
-    )
-    with patch.object(Path, "rglob", _fake_rglob), patch.object(Path, "stat", _fake_stat):
-        line = split_due_readback(config)
-    assert line == (
-        f"SPLIT-DUE: tests/test_z.py (over_ceiling, {HARD_CEILING // 1024} KiB); "
-        f"maestro/b.py (split_due, {SPLIT_DUE // 1024} KiB)"
-    )
 
 
 _PROFILE_SRC = (
@@ -226,65 +182,6 @@ def test_largest_definitions_reads_and_bounds(mem_fs: dict[str, str]) -> None:
     mem_fs["/repo/maestro/x.py"] = _PROFILE_SRC
     assert [d.name for d in largest_definitions(_ROOT, "maestro/x.py")] == ["big", "K.m"]
     assert [d.name for d in largest_definitions(_ROOT, "maestro/x.py", 1)] == ["big"]
-
-
-def test_split_due_directive_names_file_and_clusters() -> None:
-    reading = _reading("maestro/x.py", SPLIT_DUE)
-    text = split_due_directive(
-        reading, [DefinitionSize("a", 4096), DefinitionSize("b", 2048)],
-    )
-    assert text == (
-        f"Split maestro/x.py ({SPLIT_DUE // 1024} KiB) into <parent>_<concern> "
-        "siblings; largest definitions: a (4 KiB), b (2 KiB)"
-    )
-
-
-def test_split_due_directive_long_names_keep_both_clusters_within_cap() -> None:
-    reading = _reading("tests/test_agent_failure_counters.py", SPLIT_DUE)
-    first = "test_audit_self_model_record_reconciler_evicts_self_model_rows_" * 2
-    second = "TestPendingRemediationLapBudget.test_escalates_once_past_budget_x" * 2
-    text = split_due_directive(
-        reading, [DefinitionSize(first, 4096), DefinitionSize(second, 3072)],
-    )
-    assert len(text) <= _DIRECTIVE_MAX_CHARS
-    assert truncate_directive(text) == text
-    assert "(4 KiB), " in text
-    assert text.endswith("(3 KiB)")
-    assert text.count("\u2026") == 2
-
-
-def test_split_due_directive_omits_largest_without_clusters() -> None:
-    text = split_due_directive(_reading("maestro/x.py", SPLIT_DUE), [])
-    assert text.endswith("<parent>_<concern> siblings")
-    assert "largest" not in text
-
-
-def test_split_due_directive_readback_off_reads_nothing() -> None:
-    config = Config()
-    assert config.audit_split_due_directive_enabled is False
-    with patch("maestro.source_budget.read_source_budget") as walk:
-        assert split_due_directive_readback(config) is None
-    walk.assert_not_called()
-
-
-def test_split_due_directive_readback_none_when_nothing_due() -> None:
-    config = Config(audit_split_due_directive_enabled=True)
-    with patch("maestro.source_budget.read_source_budget",
-               return_value=[_reading("ok.py", 10)]):
-        assert split_due_directive_readback(config) is None
-
-
-def test_split_due_directive_readback_names_worst_file_and_clusters() -> None:
-    config = Config(work_repo_workspace="/repo", audit_split_due_directive_enabled=True)
-    clusters = [DefinitionSize("a", 4096), DefinitionSize("b", 2048)]
-    due = _reading("maestro/due.py", SPLIT_DUE)
-    with patch("maestro.source_budget.read_source_budget",
-               return_value=[_reading("ok.py", 10), due]), \
-         patch("maestro.source_budget.largest_definitions",
-               return_value=clusters) as profile:
-        text = split_due_directive_readback(config)
-    profile.assert_called_once_with(_ROOT, "maestro/due.py")
-    assert text == split_due_directive(due, clusters)
 
 
 def _run_stub(*results: SimpleNamespace) -> Any:

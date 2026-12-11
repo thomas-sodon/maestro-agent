@@ -23,8 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import PrRemediationController
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import MergeTruth
 from maestro.pr_remediation_state import PrRemediationState
 

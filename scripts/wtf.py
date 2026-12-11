@@ -403,11 +403,18 @@ def main() -> int:
     # --- Self-model -------------------------------------------------------
     section("Self-model right now")
     model = load_json(data / "self_model.json") or {}
-    print(f"  evolutions: {model.get('evolution_count')}")
-    directive = model.get("next_task_directive")
-    print(f"  next_task_directive: {str(directive)[:200] if directive else '(empty)'}")
-    for field in ("pending_user_requests", "pending_pr_requests", "open_questions"):
-        items = model.get(field) or []
+    # The queues and counters live in loop_state.json (proposal 170); a
+    # pre-split data dir still carries them on the self-model.
+    loop_state = load_json(data / "loop_state.json")
+    if loop_state is None:
+        loop_state = model
+    print(f"  evolutions: {loop_state.get('evolution_count')}")
+    for field, source in (
+        ("pending_user_requests", loop_state),
+        ("pending_pr_requests", loop_state),
+        ("open_questions", model),
+    ):
+        items = source.get(field) or []
         print(f"  {field}: {len(items)}")
         for item in items[:3]:
             print(f"    - {' '.join(str(item).split())[:120]}")

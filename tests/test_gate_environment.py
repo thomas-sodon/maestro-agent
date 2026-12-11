@@ -41,8 +41,8 @@ def _finder(resolved: dict[str, str | None]) -> Any:
 _ALL_RESOLVED = {
     "maestro_sdk": "/site/maestro_sdk/__init__.py",
     "maestro_sdk.mcp_config": "/site/maestro_sdk/mcp_config.py",
-    "maestro_review": "/site/maestro_review/__init__.py",
-    "maestro_review.review": "/site/maestro_review/review.py",
+    "answerable": "/site/answerable/__init__.py",
+    "answerable.review": "/site/answerable/review.py",
 }
 
 
@@ -68,7 +68,7 @@ def _clean_collector() -> tuple[int, str, str]:
 
 
 def test_provisioning_sound_when_every_sibling_resolves() -> None:
-    """Both packages and both declared submodules resolving is ``SOUND``."""
+    """Every sibling package and its declared submodule resolving is ``SOUND``."""
     verdict = ge.probe_provisioning(finder=_finder(dict(_ALL_RESOLVED)))
 
     assert verdict.kind == "SOUND"
@@ -91,14 +91,33 @@ def test_provisioning_flags_a_namespace_shadow() -> None:
 def test_provisioning_flags_an_absent_package() -> None:
     """A sibling package that does not resolve at all is named directly."""
     resolved = {
-        k: v for k, v in _ALL_RESOLVED.items() if not k.startswith("maestro_review")
+        k: v for k, v in _ALL_RESOLVED.items() if not k.startswith("maestro_sdk")
     }
     verdict = ge.probe_provisioning(finder=_finder(resolved))
 
     assert verdict.kind == "UNPROVISIONED"
     assert verdict.detail == (
-        'maestro_review does not resolve — install the sibling: '
-        'pip install -e "maestro_review/"'
+        'maestro_sdk does not resolve — install the sibling: '
+        'pip install -e "maestro_sdk/"'
+    )
+
+
+def test_provisioning_flags_an_absent_pinned_dev_dependency() -> None:
+    """A missing pinned dev dependency is UNPROVISIONED, repaired by the dev extra.
+
+    The wire-contract tests import ``answerable`` inside their bodies, so an
+    environment without it still collects; without this arm it would read as
+    ``SOUND`` and the resulting red would be charged to the diff.
+    """
+    resolved = {
+        k: v for k, v in _ALL_RESOLVED.items() if not k.startswith("answerable")
+    }
+    verdict = ge.probe_provisioning(finder=_finder(resolved))
+
+    assert verdict.kind == "UNPROVISIONED"
+    assert verdict.detail == (
+        "answerable does not resolve — install the dev extra, which pins it: "
+        'pip install -e ".[dev]"'
     )
 
 

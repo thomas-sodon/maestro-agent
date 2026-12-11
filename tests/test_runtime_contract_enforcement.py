@@ -40,7 +40,6 @@ def _config(**overrides: Any) -> Config:
         "memory_dir": _FAKE_DIR,
         "workspace": _FAKE_DIR,
         "enable_session_reuse": False,
-        "publication_enabled": False,
     }
     defaults.update(overrides)
     return Config(**defaults)

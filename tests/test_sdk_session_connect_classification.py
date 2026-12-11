@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from claude_agent_sdk import ProcessError
 
-from maestro.sdk import ErrorCategory, SDKError, create_session, is_environment_fault
+from maestro.sdk import ErrorCategory, QueryOptions, SDKError, create_session, is_environment_fault
+from tests.support.seam_tags import SEAM_CALLER
 
 
 def _client_factory(*errors: BaseException) -> Any:
@@ -32,7 +33,7 @@ async def test_connect_process_error_137_without_resume_is_environment_fault() -
     raw = ProcessError("killed", exit_code=137)
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=_client_factory(raw)), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     exc = excinfo.value
     assert exc.exit_code == 137
     assert is_environment_fault(exc) is True
@@ -46,7 +47,7 @@ async def test_connect_process_error_1_without_resume_is_cli_crash() -> None:
     factory = _client_factory(ProcessError("crashed", exit_code=1))
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=factory), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     assert excinfo.value.category == ErrorCategory.CLI_CRASH
 
 
@@ -55,7 +56,7 @@ async def test_connect_initialize_timeout_is_timeout() -> None:
     factory = _client_factory(Exception("Control request timeout: initialize"))
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=factory), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     assert excinfo.value.category == ErrorCategory.TIMEOUT
 
 
@@ -66,7 +67,7 @@ async def test_resume_fallback_fresh_connect_failure_is_classified(exit_code: in
     factory = _client_factory(RuntimeError("stale resume"), fresh)
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=factory), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id="ses_x")
+        await create_session(resume_session_id="ses_x", options=QueryOptions(caller=SEAM_CALLER))
     exc = excinfo.value
     assert exc.exit_code == exit_code
     assert exc.original is fresh
@@ -80,7 +81,7 @@ async def test_resume_fallback_fresh_oom_is_environment_fault() -> None:
     )
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=factory), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id="ses_x")
+        await create_session(resume_session_id="ses_x", options=QueryOptions(caller=SEAM_CALLER))
     assert is_environment_fault(excinfo.value) is True
 
 
@@ -91,7 +92,7 @@ async def test_resume_fallback_fresh_crash_is_cli_crash() -> None:
     )
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=factory), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id="ses_x")
+        await create_session(resume_session_id="ses_x", options=QueryOptions(caller=SEAM_CALLER))
     assert excinfo.value.category == ErrorCategory.CLI_CRASH
 
 
@@ -109,7 +110,7 @@ async def test_connect_failure_attaches_captured_stderr() -> None:
 
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=make_client), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     stderr = excinfo.value.stderr
     assert stderr is not None
     assert "fatal: heap exhausted" in stderr
@@ -121,7 +122,7 @@ async def test_connect_bytes_stderr_is_decoded() -> None:
     raw.stderr = b"bytes err"  # type: ignore[attr-defined]
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=_client_factory(raw)), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     assert excinfo.value.stderr == "bytes err"
 
 
@@ -130,5 +131,5 @@ async def test_connect_sdkerror_passes_through_unwrapped() -> None:
     pre = SDKError("stalled", category=ErrorCategory.STREAM_STALL)
     with patch("maestro.sdk.ClaudeSDKClient", side_effect=_client_factory(pre)), \
             pytest.raises(SDKError) as excinfo:
-        await create_session(resume_session_id=None)
+        await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
     assert excinfo.value is pre

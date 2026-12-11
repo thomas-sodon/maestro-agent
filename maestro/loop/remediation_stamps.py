@@ -84,9 +84,8 @@ async def apply_host_state_stamp_gate(
     # (still CONFLICTING/behind/failing, or the commits are not yet on
     # ``origin/<branch>``), force ``partial`` and record the
     # deterministic merge-block reason so the stamp is honest and the
-    # repetition gate can see a host no-op (#2457). External-request
-    # remediations carry no acceptance_criteria, so 4b never fires for
-    # them — this is the only terminal-state check on that path.
+    # repetition gate can see a host no-op (#2457). This is the only
+    # terminal-state check on the remediation path.
     remediation_note: str | None = None
     # PR number parsed once for the remediation gates below (4c/4d):
     # ``None`` when the goal is not a well-formed ``Remediate PR #N:``
@@ -128,7 +127,7 @@ async def apply_host_state_stamp_gate(
             # landed, at write time: any ``#N`` whose ``is_pr_settled``
             # reports unmerged is downgraded to ``partial``, regardless
             # of the host probe's mergeability read. This moves the catch
-            # that audit rule 14 makes post-hoc to pre-stamp,
+            # a post-hoc landing check used to make to pre-stamp,
             # so the false success never
             # becomes load-bearing. The refusal is stamped with the
             # observation's provenance (``source`` / ``observed_at``),

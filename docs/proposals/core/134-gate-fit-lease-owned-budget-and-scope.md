@@ -119,7 +119,7 @@ fact it holds on has stopped being true.
 
 ## Production Evidence
 
-Live data read from `$DATA_DIR = /opt/maestro/data` (the loop
+Live data read from `$DATA_DIR = /home/maestro/maestro/data` (the loop
 container's `/workspace/data` bind-mount, resolved via `docker inspect`), all
 reads strictly read-only. The shared funnel, cost and mint-storm figures are in
 proposal 133; this section carries the fit class.

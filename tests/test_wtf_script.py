@@ -513,7 +513,7 @@ def test_legacy_thought_sources_mirror_journal(wtf: Any) -> None:
     assert wtf.LEGACY_THOUGHT_SOURCES == _LEGACY_THOUGHT_SOURCES
 
 
-def test_self_model_section_reports_directive_and_queues(
+def test_self_model_section_reports_queues_without_directive(
     mem_fs: dict[str, str], run_main: Any, capsys: pytest.CaptureFixture[str],
 ) -> None:
     mem_fs[f"{_DATA}/self_model.json"] = json.dumps({
@@ -525,17 +525,9 @@ def test_self_model_section_reports_directive_and_queues(
     out = capsys.readouterr().out
     assert "  evolutions: 5" in out
     assert "stage" not in out
-    assert "next_task_directive: Finish PR #3903" in out
+    assert "next_task_directive" not in out
     assert "- [audit] why do plans die?" in out
     assert "pending_user_requests: 0" in out
-
-
-def test_empty_directive_renders_as_empty(
-    mem_fs: dict[str, str], run_main: Any, capsys: pytest.CaptureFixture[str],
-) -> None:
-    mem_fs[f"{_DATA}/self_model.json"] = json.dumps({"evolution_count": 0})
-    assert run_main("all") == 0
-    assert "next_task_directive: (empty)" in capsys.readouterr().out
 
 
 def test_bar_spans_empty_to_full(wtf: Any) -> None:

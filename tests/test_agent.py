@@ -15,9 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro import agent as agent_module
-from maestro import conscious_workspace as cw
 from maestro.agent import (
     MaestroAgent,
+    _extract_file_paths,
     write_heartbeat,
 )
 from maestro.audit_checks import (
@@ -25,17 +25,14 @@ from maestro.audit_checks import (
 )
 from maestro.audit_checks_phantom import (
     JsonOrphanedCureStore,
-    JsonUnconfirmedOwnLandingStore,
 )
 from maestro.audit_checks_settlement import (
     JsonlSettledVerdictsLedger,
 )
 from maestro.config import Config
-from maestro.conscious_workspace import JsonlConsciousEpisodeLedger
-from maestro.consciousness import Consciousness, PendingPRRequest
+from maestro.consciousness import Consciousness
 from maestro.cost_tracking import JsonlCostSampleStore
 from maestro.deed_ledger import JsonlDeedLedger
-from maestro.directive_ledger import JsonlDroppedDirectiveLedger
 from maestro.escalation_bridge import JsonEscalationLedger
 from maestro.evolution import EvolutionEngine, QualityGateResult
 from maestro.executor import Executor
@@ -45,7 +42,7 @@ from maestro.loop import assembly as assembly_module
 from maestro.loop.pr_remediation import (
     STALLED_REMEDIATION_LAP_CAP,
 )
-from maestro.loop.task_generation import _extract_file_paths
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import Memory
 from maestro.notifications.base import NullNotifier
 from maestro.outcome_grounding import JsonMergeRequestServicedStore
@@ -67,10 +64,8 @@ from maestro.settlement_record_reconciler import (
     JsonlSettlementReconciliationLedger,
 )
 from maestro.state_store import (
-    SqliteConsciousEpisodeLedger,
     SqliteCostSampleStore,
     SqliteDeedLedger,
-    SqliteDroppedDirectiveLedger,
     SqliteEscalationLedger,
     SqliteFetchTruthLedger,
     SqliteImpactReviewSurfacedStore,
@@ -78,7 +73,6 @@ from maestro.state_store import (
     SqliteMergeRequestServicedStore,
     SqliteObligationForkLedger,
     SqliteOrphanedCureStore,
-    SqliteOwnedBacklogLedger,
     SqlitePreflightPassStore,
     SqlitePRLedger,
     SqlitePrProvenanceLedger,
@@ -87,12 +81,12 @@ from maestro.state_store import (
     SqliteSettlementReconciliationLedger,
     SqliteStandDownVerdictLedger,
     SqliteTaskQueue,
-    SqliteUnconfirmedOwnLandingStore,
 )
-from maestro.stats import JsonlOwnedBacklogLedger
 from maestro.task_queue import TaskQueue
 from tests.conftest import MockQueryResult
 from tests.support.gap_fuel import make_fuel, stub_evolve_phase
+from tests.support.single_use import patch_evolution_calls
+from tests.test_loop_state_helpers import save_loop_state
 
 FAKE_DIR = Path("/fake/agent_test")
 
@@ -210,8 +204,6 @@ def test_agent_seam_shares_one_state_store_when_flag_on(
     assert isinstance(agent.task_queue, SqliteTaskQueue)
     assert isinstance(agent.cost_samples, SqliteCostSampleStore)
     assert isinstance(agent.deed_ledger, SqliteDeedLedger)
-    assert isinstance(agent.conscious_episodes, SqliteConsciousEpisodeLedger)
-    assert isinstance(agent.owned_backlog, SqliteOwnedBacklogLedger)
     assert isinstance(agent.pr_provenance, SqlitePrProvenanceLedger)
     assert isinstance(
         agent.settlement_reconciliations, SqliteSettlementReconciliationLedger,
@@ -219,14 +211,10 @@ def test_agent_seam_shares_one_state_store_when_flag_on(
     assert isinstance(agent.obligation_fork, SqliteObligationForkLedger)
     assert isinstance(agent.fetch_truth, SqliteFetchTruthLedger)
     assert isinstance(agent.preflight_passes, SqlitePreflightPassStore)
-    assert isinstance(agent.dropped_directives, SqliteDroppedDirectiveLedger)
     assert isinstance(agent.settled_verdicts, SqliteSettledVerdictsLedger)
     assert isinstance(agent.stand_down_verdicts, SqliteStandDownVerdictLedger)
     assert isinstance(agent.pr_ledger_backend, SqlitePRLedger)
     assert isinstance(agent.escalation_standdowns, SqliteEscalationLedger)
-    assert isinstance(
-        agent.unconfirmed_own_landing, SqliteUnconfirmedOwnLandingStore,
-    )
     assert isinstance(agent.orphaned_cure, SqliteOrphanedCureStore)
     assert isinstance(
         agent.impact_review_surfaced, SqliteImpactReviewSurfacedStore,
@@ -238,19 +226,15 @@ def test_agent_seam_shares_one_state_store_when_flag_on(
     assert agent.task_queue._store is mock_store.return_value
     assert agent.cost_samples._store is mock_store.return_value
     assert agent.deed_ledger._store is mock_store.return_value
-    assert agent.conscious_episodes._store is mock_store.return_value
-    assert agent.owned_backlog._store is mock_store.return_value
     assert agent.pr_provenance._store is mock_store.return_value
     assert agent.settlement_reconciliations._store is mock_store.return_value
     assert agent.obligation_fork._store is mock_store.return_value
     assert agent.fetch_truth._store is mock_store.return_value
     assert agent.preflight_passes._store is mock_store.return_value
-    assert agent.dropped_directives._store is mock_store.return_value
     assert agent.settled_verdicts._store is mock_store.return_value
     assert agent.stand_down_verdicts._store is mock_store.return_value
     assert agent.pr_ledger_backend._store is mock_store.return_value
     assert agent.escalation_standdowns._store is mock_store.return_value
-    assert agent.unconfirmed_own_landing._store is mock_store.return_value
     assert agent.orphaned_cure._store is mock_store.return_value
     assert agent.impact_review_surfaced._store is mock_store.return_value
     assert agent.merge_request_serviced._store is mock_store.return_value
@@ -304,30 +288,6 @@ def test_agent_seam_uses_sqlite_deed_ledger_when_flag_on(
     assert isinstance(agent.deed_ledger, SqliteDeedLedger)
 
 
-def test_agent_seam_uses_json_conscious_episodes_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """Default (``sqlite_state_enabled`` off) constructs the JSONL conscious-episode
-    ledger (proposal 130), the observe-only ``attend`` phase's append seam."""
-    agent = _build_agent(mem_fs)
-    assert agent.config.sqlite_state_enabled is False
-    assert isinstance(agent.conscious_episodes, JsonlConsciousEpisodeLedger)
-
-
-@patch("maestro.loop.assembly.StateStore")
-def test_agent_seam_uses_sqlite_conscious_episodes_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With the flag on the seam constructs the SQLite conscious-episode backend
-    (proposal 130) — the wiring ``test_attend_records_over_sqlite_backend`` swaps
-    in by hand, asserted here at the ``__init__`` seam itself."""
-    config = Config(
-        memory_dir=FAKE_DIR, workspace=FAKE_DIR, sqlite_state_enabled=True,
-    )
-    agent = _build_agent(mem_fs, config)
-    assert isinstance(agent.conscious_episodes, SqliteConsciousEpisodeLedger)
-
-
 def test_agent_seam_uses_json_lever_attempts_when_flag_off(
     mem_fs: dict[str, str],
 ) -> None:
@@ -347,27 +307,6 @@ def test_agent_seam_uses_sqlite_lever_attempts_when_flag_on(
     )
     agent = _build_agent(mem_fs, config)
     assert isinstance(agent.lever_attempts, SqliteLeverAttemptsLedger)
-
-
-def test_agent_seam_uses_json_owned_backlog_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """Default (``sqlite_state_enabled`` off) constructs the JSONL backlog ledger."""
-    agent = _build_agent(mem_fs)
-    assert agent.config.sqlite_state_enabled is False
-    assert isinstance(agent.owned_backlog, JsonlOwnedBacklogLedger)
-
-
-@patch("maestro.loop.assembly.StateStore")
-def test_agent_seam_uses_sqlite_owned_backlog_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With the flag on the seam constructs the SQLite owned-backlog backend."""
-    config = Config(
-        memory_dir=FAKE_DIR, workspace=FAKE_DIR, sqlite_state_enabled=True,
-    )
-    agent = _build_agent(mem_fs, config)
-    assert isinstance(agent.owned_backlog, SqliteOwnedBacklogLedger)
 
 
 def test_agent_seam_uses_json_pr_provenance_when_flag_off(
@@ -477,27 +416,6 @@ def test_agent_seam_uses_sqlite_preflight_passes_when_flag_on(
     )
     agent = _build_agent(mem_fs, config)
     assert isinstance(agent.preflight_passes, SqlitePreflightPassStore)
-
-
-def test_agent_seam_uses_json_dropped_directives_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """Default (``sqlite_state_enabled`` off) constructs the JSONL ledger."""
-    agent = _build_agent(mem_fs)
-    assert agent.config.sqlite_state_enabled is False
-    assert isinstance(agent.dropped_directives, JsonlDroppedDirectiveLedger)
-
-
-@patch("maestro.loop.assembly.StateStore")
-def test_agent_seam_uses_sqlite_dropped_directives_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With the flag on the seam constructs the SQLite dropped-directive backend."""
-    config = Config(
-        memory_dir=FAKE_DIR, workspace=FAKE_DIR, sqlite_state_enabled=True,
-    )
-    agent = _build_agent(mem_fs, config)
-    assert isinstance(agent.dropped_directives, SqliteDroppedDirectiveLedger)
 
 
 def test_agent_seam_uses_json_settled_verdicts_when_flag_off(
@@ -636,31 +554,6 @@ def test_agent_seam_uses_sqlite_remediation_tracker_when_flag_on(
     )
 
 
-def test_agent_seam_uses_json_unconfirmed_landing_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """Default (``sqlite_state_enabled`` off) constructs the JSON sidecar store."""
-    agent = _build_agent(mem_fs)
-    assert agent.config.sqlite_state_enabled is False
-    assert isinstance(
-        agent.unconfirmed_own_landing, JsonUnconfirmedOwnLandingStore,
-    )
-
-
-@patch("maestro.loop.assembly.StateStore")
-def test_agent_seam_uses_sqlite_unconfirmed_landing_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With the flag on the seam constructs the SQLite unconfirmed-landing store."""
-    config = Config(
-        memory_dir=FAKE_DIR, workspace=FAKE_DIR, sqlite_state_enabled=True,
-    )
-    agent = _build_agent(mem_fs, config)
-    assert isinstance(
-        agent.unconfirmed_own_landing, SqliteUnconfirmedOwnLandingStore,
-    )
-
-
 def test_agent_seam_uses_json_orphaned_cure_when_flag_off(
     mem_fs: dict[str, str],
 ) -> None:
@@ -742,94 +635,6 @@ def test_build_identity_context(mem_fs: dict[str, str]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_loop_calls_generate_task_on_task_every(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() calls generate_task() every task_every iterations."""
-    agent = make_agent()
-
-    from maestro.task_queue import QueuedTask
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-
-    async def _fake_generate(session=None):  # type: ignore[no-untyped-def]
-        # Mirror generate_task: append to the queue.
-        agent.task_queue.save([
-            QueuedTask(
-                task_id="qg",
-                goal="Evaluate which open question is most testable.",
-                linked_question="Q1",
-            ),
-        ])
-
-    agent.generate_task = AsyncMock(side_effect=_fake_generate)  # type: ignore[method-assign]
-    agent.run = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    # 3 iterations, task_every=3 -> generate_task() fires once (on iteration 3).
-    # run_task pops the queued goal in the same iteration.
-    await agent.run_loop(interval=0, max_iters=3, task_every=3, evolve_every=999)
-
-    agent.generate_task.assert_called_once()
-    agent.run.assert_called_once_with(
-        "Evaluate which open question is most testable.",
-        context="self_directed",
-        source="self_directed",
-        linked_question="Q1",
-        pr_branch=None,
-        acceptance_criteria=None,
-        workspace_moment_id=None,
-        workspace_item_ids=None,
-        defer_persist=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_loop_skips_run_when_generate_task_leaves_queue_empty(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() does not call run() when generate_task() enqueues nothing."""
-    agent = make_agent()
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    agent.run = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.run_loop(interval=0, max_iters=3, task_every=3, evolve_every=999)
-
-    agent.generate_task.assert_called_once()
-    agent.run.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_run_loop_task_every_zero_disables_generation(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() does not call generate_task() when task_every=0 (disabled)."""
-    agent = make_agent()
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    agent.run = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.run_loop(interval=0, max_iters=6, task_every=0, evolve_every=999)
-
-    agent.generate_task.assert_not_called()
-    # run_task only fires when there's pending work — queue is empty here.
-    agent.run.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_run_loop_evolve_every_zero_disables_evolution(make_agent) -> None:  # type: ignore[no-untyped-def]
     """run_loop() does not call evolve() when evolve_every=0 (disabled)."""
     agent = make_agent()
@@ -837,10 +642,8 @@ async def test_run_loop_evolve_every_zero_disables_evolution(make_agent) -> None
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     await agent.run_loop(interval=0, max_iters=3, task_every=999, evolve_every=0)
@@ -856,7 +659,6 @@ async def test_run_loop_writes_heartbeat(make_agent, mem_fs) -> None:  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -877,7 +679,7 @@ async def test_run_loop_writes_heartbeat_at_startup(make_agent, mem_fs) -> None:
     only remaining write site is the explicit one at the top of ``run_loop``,
     so the file's presence after the loop exits proves it was written before
     any phase ran. This guarantees the Docker healthcheck can pass even when
-    the first iteration's contemplate phase makes a slow LLM call or crash
+    the first iteration's _process_messages phase makes a slow LLM call or crash
     recovery delays the loop body.
     """
     agent = make_agent()
@@ -886,7 +688,6 @@ async def test_run_loop_writes_heartbeat_at_startup(make_agent, mem_fs) -> None:
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent._persist_progress = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1037,7 +838,6 @@ async def test_run_loop_calls_ensure_main_branch(make_agent) -> None:  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1056,7 +856,6 @@ async def test_run_loop_crashes_on_ensure_main_branch_failure(make_agent) -> Non
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1066,8 +865,7 @@ async def test_run_loop_crashes_on_ensure_main_branch_failure(make_agent) -> Non
     ), pytest.raises(RuntimeError, match="boom"):
         await agent.run_loop(interval=0, max_iters=2, task_every=0, evolve_every=999)
 
-    # Loop crashed on the first iteration — contemplate never ran.
-    assert agent.contemplate.call_count == 0  # type: ignore[attr-defined]
+    # Loop crashed on the first iteration, before any phase ran.
     # shutdown() was invoked with crashed=True so lifecycle.json has no last_shutdown.
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
@@ -1091,8 +889,7 @@ async def test_run_loop_logs_originating_exception_on_crash(  # type: ignore[no-
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent._process_messages = AsyncMock(return_value="")  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=asyncio.CancelledError(
             "Cancelled via cancel scope 7832227b2fc0",
         ),
@@ -1130,8 +927,8 @@ async def test_run_loop_tracks_current_phase_during_execution(make_agent) -> Non
 
     snapshots: dict[str, str | None] = {}
 
-    async def snap_contemplate(*_args: Any, **_kwargs: Any) -> str:
-        snapshots["contemplate"] = agent.current_phase
+    async def snap_process_messages(*_args: Any, **_kwargs: Any) -> str:
+        snapshots["process_messages"] = agent.current_phase
         return "reflection"
 
     async def snap_evolve(*_args: Any, **_kwargs: Any) -> None:
@@ -1143,7 +940,7 @@ async def test_run_loop_tracks_current_phase_during_execution(make_agent) -> Non
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(side_effect=snap_contemplate)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=snap_process_messages)  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     stub_evolve_phase(agent, AsyncMock(side_effect=snap_evolve))
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1154,7 +951,7 @@ async def test_run_loop_tracks_current_phase_during_execution(make_agent) -> Non
         await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=1)
 
     assert snapshots["ensure_main_branch"] == "ensure_main_branch"
-    assert snapshots["contemplate"] == "contemplate"
+    assert snapshots["process_messages"] == "process_messages"
     assert snapshots["evolve"] == "evolve"
 
 
@@ -1166,7 +963,6 @@ async def test_run_loop_clears_current_phase_between_iterations(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1181,10 +977,8 @@ async def test_run_loop_phases_report_own_current_phase_when_not_throttled(make_
     """Phases whose body runs report their own ``current_phase``.
 
     ``_maybe_notify_throttle_transition`` is mocked here so the test
-    exercises only the phase-reporting path — the actual throttle-active
-    gating contract lives in
-    ``test_run_loop_gates_heavy_llm_phases_when_throttle_active`` and
-    ``test_run_loop_gates_contemplate_when_throttle_active``.
+    exercises only the phase-reporting path, not the throttle-active
+    gating contract.
     """
     agent = make_agent()
 
@@ -1199,7 +993,6 @@ async def test_run_loop_phases_report_own_current_phase_when_not_throttled(make_
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     stub_evolve_phase(agent, AsyncMock(side_effect=snap_evolve))
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1226,15 +1019,14 @@ async def test_run_loop_phases_report_own_current_phase_when_not_throttled(make_
 async def test_run_loop_smoke_bypasses_throttle(make_agent) -> None:  # type: ignore[no-untyped-def]
     """``--smoke`` bypasses the throttle entirely — multiplier is always 1.0."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-    agent._send_status_update = AsyncMock()  # type: ignore[method-assign]
 
     # A conservative limit that would normally trip the throttle.
     agent.config.max_loop_budget_usd_per_hour = 1.0
@@ -1332,12 +1124,12 @@ async def test_run_rejects_empty_goal_does_not_set_running(make_agent) -> None: 
     assert agent.current_task is None
 
 
-# --- Bug 26: run_loop() should tolerate contemplate() failures ---
+# --- Bug 26: run_loop() should tolerate _process_messages() failures ---
 
 
 @pytest.mark.asyncio
-async def test_run_loop_crashes_on_contemplate_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() propagates contemplate() errors so the crash-triage path fires."""
+async def test_run_loop_crashes_on_process_messages_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """run_loop() propagates _process_messages() errors so the crash-triage path fires."""
     agent = make_agent()
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
@@ -1347,15 +1139,14 @@ async def test_run_loop_crashes_on_contemplate_failure(make_agent) -> None:  # t
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("introspection exploded"),
     )
 
     with pytest.raises(RuntimeError, match="introspection exploded"):
         await agent.run_loop(interval=0, max_iters=3, task_every=0, evolve_every=999)
 
-    # Crashed on iteration 1; contemplate was only called once.
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
+    # Crashed on iteration 1; _process_messages was only called once.
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -1372,14 +1163,10 @@ async def test_run_loop_crashes_on_self_directed_run_failure(make_agent) -> None
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
 
-    async def _fake_generate(session=None):  # type: ignore[no-untyped-def]
-        agent.task_queue.save([QueuedTask(task_id="q", goal="Do something")])
-
-    agent.generate_task = AsyncMock(side_effect=_fake_generate)  # type: ignore[method-assign]
+    agent.task_queue.save([QueuedTask(task_id="q", goal="Do something")])
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     run_call_count = 0
@@ -1396,7 +1183,6 @@ async def test_run_loop_crashes_on_self_directed_run_failure(make_agent) -> None
         await agent.run_loop(interval=0, max_iters=3, task_every=1, evolve_every=999)
 
     assert run_call_count == 1
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -1415,31 +1201,30 @@ async def test_run_loop_is_running_true_during_iterations(make_agent) -> None:  
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    running_states_after_contemplate: list[bool] = []
+    running_states_after_process_messages: list[bool] = []
 
-    async def recording_contemplate(**kwargs: object) -> str:
-        # After contemplate() itself finishes, check if run_loop has restored _running
+    async def recording_process_messages(**kwargs: object) -> str:
+        # After _process_messages() itself finishes, check if run_loop has restored _running
         result = "reflection"
-        # Use a callback to capture state immediately after contemplate returns
+        # Use a callback to capture state immediately after _process_messages returns
         return result
 
-    agent.contemplate = AsyncMock(return_value="reflection", side_effect=None)  # type: ignore[method-assign]
 
-    # Capture is_running between contemplate and implement_approved_plans
+    # Capture is_running between _process_messages and implement_approved_plans
     implement_call_count = 0
 
     async def rec_impl(**_kwargs: object) -> None:
         nonlocal implement_call_count
         implement_call_count += 1
-        running_states_after_contemplate.append(agent.is_running)
+        running_states_after_process_messages.append(agent.is_running)
 
     agent._implement_approved_plans = rec_impl  # type: ignore[method-assign]
 
     await agent.run_loop(interval=0, max_iters=2, task_every=0, evolve_every=999)
 
-    assert all(running_states_after_contemplate), (
-        f"is_running was False between contemplate() and _implement_approved_plans() "
-        f"in iterations: {[i for i, v in enumerate(running_states_after_contemplate) if not v]}. "
+    assert all(running_states_after_process_messages), (
+        f"is_running was False between _process_messages() and _implement_approved_plans() "
+        f"in iterations: {[i for i, v in enumerate(running_states_after_process_messages) if not v]}. "
         "run_loop() must keep _running=True throughout all iterations."
     )
 
@@ -1514,9 +1299,6 @@ async def test_run_threads_loop_detected_into_replan_and_warns(  # type: ignore[
             loop_detected=True,
         ),
     )
-    agent._distill_findings = AsyncMock(  # type: ignore[method-assign]
-        return_value="findings",
-    )
 
     with caplog.at_level(logging.WARNING, logger="maestro"):
         record = await agent.run("do the loop task")
@@ -1559,9 +1341,6 @@ async def test_run_concurrent_group_threads_loop_detected_into_replan(  # type: 
         ],
     )
     agent.planner.replan = AsyncMock(return_value=[])  # type: ignore[method-assign]
-    agent._distill_findings = AsyncMock(  # type: ignore[method-assign]
-        return_value="findings",
-    )
 
     async def fake_exec(step: PlanStep, *a: object, **k: object) -> StepResult:
         if step.step_id == "s2":
@@ -1587,9 +1366,6 @@ async def test_run_concurrent_group_threads_loop_detected_into_replan(  # type: 
     assert len(loop_warnings) == 1
 
 
-# --- Coverage: evolve() journal write exception (lines 327-328) ---
-
-
 # --- Proposal 118: multi-PR chain-emission wiring in evolve() ---
 
 
@@ -1606,7 +1382,6 @@ async def test_evolve_multi_pr_flag_on_routes_through_submit_proposal_chain(  # 
 
     with (
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
-        patch.object(agent.consciousness, "introspect", AsyncMock(return_value="deep")),
         patch.object(agent.evolution, "propose_plan_chain", AsyncMock(
             return_value=(proposal, slices),
         )) as mock_chain,
@@ -1619,7 +1394,7 @@ async def test_evolve_multi_pr_flag_on_routes_through_submit_proposal_chain(  # 
 
     mock_chain.assert_called_once()
     mock_submit_chain.assert_called_once_with(
-        proposal, slices, exempt_saturation=False,
+        proposal, slices,
     )
     mock_propose.assert_not_called()
     mock_submit.assert_not_called()
@@ -1637,7 +1412,6 @@ async def test_evolve_multi_pr_flag_off_routes_through_propose_plan(  # type: ig
 
     with (
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
-        patch.object(agent.consciousness, "introspect", AsyncMock(return_value="deep")),
         patch.object(agent.evolution, "propose_plan", AsyncMock(return_value=plan)) as mock_propose,
         patch.object(agent.evolution, "submit_for_review", AsyncMock()) as mock_submit,
         patch.object(agent.evolution, "propose_plan_chain", AsyncMock()) as mock_chain,
@@ -1649,7 +1423,6 @@ async def test_evolve_multi_pr_flag_off_routes_through_propose_plan(  # type: ig
     mock_propose.assert_called_once()
     mock_submit.assert_called_once_with(
         plan, self_initiated=True,
-        exempt_saturation=False,
     )
     mock_chain.assert_not_called()
     mock_submit_chain.assert_not_called()
@@ -1668,14 +1441,12 @@ async def test_run_loop_crashes_on_contribution_check_failure(make_agent) -> Non
     agent.contributions.check_for_contributions = MagicMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("git broke"),
     )
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="git broke"):
         await agent.run_loop(interval=0, max_iters=2, task_every=0, evolve_every=999)
-    assert agent.contemplate.call_count == 0  # type: ignore[attr-defined]
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -1690,7 +1461,6 @@ async def test_run_loop_checks_merged_plans(make_agent) -> None:  # type: ignore
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1715,7 +1485,7 @@ async def test_run_loop_checks_merged_plans(make_agent) -> None:  # type: ignore
         return_value=MergeCheckResult(merged=["merged01"]),
     )
 
-    count_before = agent.consciousness.load_self_model().evolution_count
+    count_before = agent.loop_state.load().evolution_count
 
     await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
@@ -1723,7 +1493,7 @@ async def test_run_loop_checks_merged_plans(make_agent) -> None:  # type: ignore
     entries = agent.journal.read_recent_events(10)
     assert any("Evolution merged" in e.content for e in entries)
     # evolution_count tracks integrations: a merged plan bumps it exactly once.
-    count_after = agent.consciousness.load_self_model().evolution_count
+    count_after = agent.loop_state.load().evolution_count
     assert count_after == count_before + 1
 
 
@@ -1735,7 +1505,6 @@ async def test_run_loop_rejected_plan_does_not_increment_evolution(make_agent) -
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1764,12 +1533,12 @@ async def test_run_loop_rejected_plan_does_not_increment_evolution(make_agent) -
     )
     agent.evolution.learn_from_rejection = AsyncMock()  # type: ignore[method-assign]
 
-    count_before = agent.consciousness.load_self_model().evolution_count
+    count_before = agent.loop_state.load().evolution_count
 
     await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
     agent.evolution.learn_from_rejection.assert_called_once()
-    count_after = agent.consciousness.load_self_model().evolution_count
+    count_after = agent.loop_state.load().evolution_count
     assert count_after == count_before
 
 
@@ -1781,7 +1550,6 @@ async def test_run_loop_crashes_on_merge_journal_failure(make_agent) -> None:  #
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1804,7 +1572,6 @@ async def test_run_loop_crashes_on_merged_check_failure(make_agent) -> None:  # 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1832,7 +1599,6 @@ async def test_run_loop_offloads_check_merged_plans_to_thread(make_agent) -> Non
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1858,7 +1624,6 @@ async def test_run_loop_learns_from_closed_pr(make_agent) -> None:  # type: igno
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1903,7 +1668,6 @@ async def test_run_loop_crashes_on_learn_from_rejection_failure(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1945,7 +1709,6 @@ async def test_run_loop_crashes_on_mark_learned_failure_in_merged_check(make_age
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -2072,7 +1835,7 @@ async def test_implement_plan_journal_write_exception_tolerated(make_agent) -> N
         patch.object(agent.evolution, "create_pr", AsyncMock(return_value="https://github.com/repo/pull/100")),
         patch.object(agent.journal, "record_event", side_effect=OSError("disk full")),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         # Should not raise despite journal write failure
         await agent.implement_plan("p-journal-fail")
@@ -2121,7 +1884,7 @@ async def test_implement_plan_records_all_intermediate_commits(make_agent) -> No
             AsyncMock(return_value="https://github.com/repo/pull/1"),
         ),
         patch.object(agent.contributions, "record_own_commit", record_mock),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-multi-commit")
 
@@ -2165,7 +1928,7 @@ async def test_implement_plan_records_head_when_range_unknown(make_agent) -> Non
             AsyncMock(return_value="https://github.com/repo/pull/1"),
         ),
         patch.object(agent.contributions, "record_own_commit", record_mock),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-empty-base")
 
@@ -2410,7 +2173,7 @@ async def test_implement_plan_non_transient_exception_sets_failed_status(make_ag
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Core agent async tests (run, contemplate, evolve)
+# Core agent async tests (run, evolve)
 # ──────────────────────────────────────────────────────────────────────
 
 
@@ -2423,10 +2186,9 @@ async def test_run_success(make_agent):  # type: ignore[no-untyped-def]
 
     with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
          patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
+         patch("maestro.agent.query", new_callable=AsyncMock):
         mock_plan.return_value = MockQueryResult(response=plan_response)
         mock_exec.return_value = MockQueryResult(response=step_response)
-        mock_distill.return_value = MockQueryResult(response="Key findings here")
 
         record = await agent.run("Test goal")
 
@@ -2434,7 +2196,10 @@ async def test_run_success(make_agent):  # type: ignore[no-untyped-def]
     assert record.goal == "Test goal"
     assert len(record.plan) == 2
     assert record.duration_secs >= 0
-    assert record.key_findings == "Key findings here"
+    assert record.key_findings == (
+        "- [completed] Step 1: Step completed successfully.\n"
+        "- [completed] Step 2: Step completed successfully."
+    )
     # Verify planner was called with the goal
     mock_plan.assert_called_once()
     prompt = mock_plan.call_args.kwargs.get("prompt", mock_plan.call_args[1].get("prompt", ""))
@@ -2450,74 +2215,6 @@ async def test_run_success(make_agent):  # type: ignore[no-untyped-def]
     # Check memory was recorded
     tasks = agent.memory.get_recent_tasks()
     assert len(tasks) == 1
-
-
-def _broadcast_moment() -> cw.ConsciousMoment:
-    """Assemble a real moment carrying one admitted, above-floor item."""
-    item = cw.build_workspace_item(
-        item_id="i1", source_kind="audit_finding", source_ref="ref",
-        observed_at="2026-01-01T00:00:00+00:00", trust="mechanical_observation",
-        confidence=0.5, expires_at=None, summary="a bounded summary",
-    )
-    return cw.assemble_moment(
-        [item], assembled_at="2026-01-01T00:00:00+00:00",
-        permission_summary="all", blind_spots=["gap"],
-        predecessor_id=None, continuity="genesis",
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_broadcasts_conscious_moment_to_task_execution(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """Proposal 130: the task-execution planning decision (``Planner.decompose``
-    reached in ``run()``) receives the shared conscious moment. Flag-on: the
-    decompose prompt carries the ``## Conscious moment (broadcast to
-    task_execution)`` block and exactly one receipt is recorded — consumer
-    ``task_execution`` stamped with the moment's ``selection_hash``. Flag-off: no
-    block is delivered and no receipt is recorded. ``_broadcast_moment_prefix`` is
-    the only broadcast site ``run()`` reaches, so exactly one receipt lands.
-    """
-    agent = make_agent()
-    moment = _broadcast_moment()
-    plan_response = json.dumps([{"description": "Step 1"}])
-    step_response = "Step completed successfully."
-
-    # --- Flag off: no block prepended, no receipt recorded ---
-    agent.config.conscious_workspace_broadcast_enabled = False
-    agent._active_conscious_moment = moment
-    agent._active_broadcast_receipts = []
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
-         patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response=step_response)
-        mock_distill.return_value = MockQueryResult(response="findings")
-        await agent.run("Do a task")
-    prompt_off = mock_plan.call_args.kwargs["prompt"]
-    assert "## Conscious moment" not in prompt_off
-    assert agent._active_broadcast_receipts == []
-
-    # --- Flag on: block prepended at the front, one task_execution receipt ---
-    agent.config.conscious_workspace_broadcast_enabled = True
-    agent._active_conscious_moment = moment
-    agent._active_broadcast_receipts = []
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
-         patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response=step_response)
-        mock_distill.return_value = MockQueryResult(response="findings")
-        await agent.run("Do a task")
-    prompt_on = mock_plan.call_args.kwargs["prompt"]
-
-    block, _ = cw.render_active_moment(moment, "task_execution")
-    assert "## Conscious moment (broadcast to task_execution)" in block
-    assert prompt_on.startswith(block + "\n\n")
-    assert len(agent._active_broadcast_receipts) == 1
-    receipt = agent._active_broadcast_receipts[0]
-    assert receipt.consumer == "task_execution"
-    assert receipt.moment_hash == moment.selection_hash
 
 
 @pytest.mark.asyncio
@@ -2575,35 +2272,6 @@ async def test_run_partial_failure(make_agent):  # type: ignore[no-untyped-def]
 
 
 @pytest.mark.asyncio
-async def test_contemplate(make_agent):  # type: ignore[no-untyped-def]
-    agent = make_agent()
-
-    reflection = "I notice I am curious about my own processes."
-
-    with patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_q:
-        # introspect call, then update_self_model call
-        mock_q.side_effect = [
-            MockQueryResult(response=reflection),
-            MockQueryResult(response=json.dumps({
-                "identity_statements": ["I am curious"],
-                "values": ["growth"],
-            })),
-        ]
-
-        result = await agent.contemplate()
-
-    assert result == reflection
-    assert mock_q.call_count == 2  # introspect + update_self_model
-
-    entries = agent.journal.read_recent()
-    assert len(entries) >= 1
-    assert reflection in entries[0].content
-
-    model = agent.consciousness.load_self_model()
-    assert "I am curious" in model.identity_statements
-
-
-@pytest.mark.asyncio
 async def test_run_sets_running_flag(make_agent):  # type: ignore[no-untyped-def]
     agent = make_agent()
     assert agent.is_running is False
@@ -2641,8 +2309,7 @@ async def test_evolve(make_agent, monkeypatch):  # type: ignore[no-untyped-def]
         "expected_impact": "Move toward self_reflection",
     })
 
-    with patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_c, \
-         patch("maestro.evolution.query", new_callable=AsyncMock) as mock_e, \
+    with patch_evolution_calls() as mock_e, \
          patch("maestro.evolution.subprocess.run") as mock_sub:
         # evolution.propose_plan() only: reflect is deleted (proposal 155).
         mock_e.side_effect = [MockQueryResult(response=plan_json)]
@@ -2653,8 +2320,6 @@ async def test_evolve(make_agent, monkeypatch):  # type: ignore[no-untyped-def]
 
         await agent.evolve()
 
-    # Proposal 149 deleted the stage assessment: consciousness is not queried.
-    assert mock_c.call_count == 0
     # One priced call (propose_plan) and no quality-gate subprocess.
     assert mock_e.call_count == 1
     assert mock_sub.call_count == 0
@@ -2693,11 +2358,13 @@ async def test_run_returns_record_even_if_journal_fails(make_agent):  # type: ig
 async def test_evolve_does_not_skip_when_resilience_plan_pending(make_agent, monkeypatch):  # type: ignore[no-untyped-def]
     """The bug-first deferral gate has been removed: with a ``resilience``
     plan already pending, ``evolve()`` still runs reflect + propose_plan +
-    submit_for_review on the new proposal."""
+    submit_for_review on the new proposal. The live-mint cap is raised so the
+    pending plan's slot does not refuse the mint (proposal 165)."""
     from maestro.memory import EvolutionPlan
 
     agent = make_agent()
     _fuel_evolve(monkeypatch)
+    agent.config.evolution_fuel_max_live_mints = 10
 
     # Create a pending resilience plan (the legacy "bug_fix" bucket).
     agent.memory.save_evolution_plan(EvolutionPlan(
@@ -2718,8 +2385,7 @@ async def test_evolve_does_not_skip_when_resilience_plan_pending(make_agent, mon
         "expected_impact": "More capable",
     })
 
-    with patch("maestro.consciousness.query", new_callable=AsyncMock), \
-         patch("maestro.evolution.query", new_callable=AsyncMock) as mock_e, \
+    with patch_evolution_calls() as mock_e, \
          patch("maestro.evolution.subprocess.run") as mock_sub:
         mock_e.side_effect = [MockQueryResult(response=capability_plan)]
         mock_sub.return_value = subprocess.CompletedProcess(
@@ -2742,10 +2408,8 @@ async def test_evolve_stands_down_under_owned_wip(make_agent, monkeypatch) -> No
     evolution-plan minter (alongside ``_implement_approved_plans``). With ``wip_primacy_enabled`` on and
     ``_current_task_focus`` reporting a ``TendOwnedPR`` (an open own PR with a
     self-clearable blocker), it stands down: reflect/propose_plan/submit_for_review
-    never run and no ``next_task_directive`` is authored. The quality-gate
-    and stage-assessment phases still run above the gate, but introspect
-    is now relocated *below* the WIP gate (the #1 net-burn caller is spared on a
-    refused tick) so it is never awaited here."""
+    never run. The quality-gate
+    and stage-assessment phases still run above the gate."""
     from maestro.wip_primacy import TendOwnedPR
 
     agent = make_agent()
@@ -2757,21 +2421,14 @@ async def test_evolve_stands_down_under_owned_wip(make_agent, monkeypatch) -> No
     agent.evolution.run_quality_gates = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(raw_output="health"),
     )
-    agent.consciousness.introspect = AsyncMock(  # type: ignore[method-assign]
-        return_value="reflection",
-    )
     agent.evolution.propose_plan = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
 
     await agent.evolve()
 
-    # The quality-gate phase ran above the gate; the minting tail
-    # (and the relocated introspect) stood down.
-    agent.consciousness.introspect.assert_not_awaited()
+    # The quality-gate phase ran above the gate; the minting tail stood down.
     agent.evolution.propose_plan.assert_not_awaited()
     agent.evolution.submit_for_review.assert_not_awaited()
-    # No finish-this-PR directive authored — the wip_primacy gate stays sole writer.
-    assert agent.consciousness.load_self_model().next_task_directive is None
 
 
 @pytest.mark.asyncio
@@ -2790,9 +2447,6 @@ async def test_evolve_proposes_under_discretionary_focus(make_agent, monkeypatch
     agent.evolution.run_quality_gates = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(raw_output="health"),
     )
-    agent.consciousness.introspect = AsyncMock(  # type: ignore[method-assign]
-        return_value="reflection",
-    )
     plan = MagicMock()
     agent.evolution.propose_plan = AsyncMock(  # type: ignore[method-assign]
         return_value=plan,
@@ -2804,7 +2458,6 @@ async def test_evolve_proposes_under_discretionary_focus(make_agent, monkeypatch
     agent.evolution.propose_plan.assert_awaited_once()
     agent.evolution.submit_for_review.assert_awaited_once_with(
         plan, self_initiated=True,
-        exempt_saturation=False,
     )
 
 
@@ -2821,9 +2474,6 @@ async def test_evolve_flag_off_short_circuits_focus_probe(make_agent, monkeypatc
     agent.evolution.run_quality_gates = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(raw_output="health"),
     )
-    agent.consciousness.introspect = AsyncMock(  # type: ignore[method-assign]
-        return_value="reflection",
-    )
     agent.evolution.propose_plan = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(),
     )
@@ -2837,8 +2487,8 @@ async def test_evolve_flag_off_short_circuits_focus_probe(make_agent, monkeypatc
 
 
 def _fuel_evolve(monkeypatch, fuel=None) -> None:  # type: ignore[no-untyped-def]
-    """Feed evolve one source_budget gap (proposal 155 step 4); WIP and the
-    pre-mint gate still judge it."""
+    """Feed evolve one source_budget gap (proposal 155 step 4); ``admit_mint``
+    still judges it."""
     from maestro.evolution_fuel import FuelSelection
     from maestro.loop import self_health
 
@@ -2849,186 +2499,9 @@ def _fuel_evolve(monkeypatch, fuel=None) -> None:  # type: ignore[no-untyped-def
     )
 
 
-def _pending_review_plan(plan_id: str):  # type: ignore[no-untyped-def]
-    """A minimal ``pending_review`` evolution plan for saturating the backlog."""
-    from maestro.memory import EvolutionPlan
-
-    return EvolutionPlan(
-        plan_id=plan_id,
-        title="Measure the measurement machinery",
-        category="capability",
-        rationale="test",
-        proposed_changes=["change"],
-        files_affected=["file.py"],
-        expected_impact="better",
-        status="pending_review",
-        created_at="2025-01-01T00:00:00Z",
-    )
-
-
-def _stub_evolve_phases(agent) -> None:  # type: ignore[no-untyped-def]
-    """Mock the non-minting evolve() phases (gates, introspect, stage) so the
-    test drives only the pre-mint gate + reflect/propose/submit tail."""
-    agent.evolution.run_quality_gates = MagicMock(  # type: ignore[method-assign]
-        return_value=MagicMock(raw_output="health"),
-    )
-    agent.consciousness.introspect = AsyncMock(  # type: ignore[method-assign]
-        return_value="reflection",
-    )
-
-
-@pytest.mark.asyncio
-async def test_evolve_pre_mint_gate_refuses_saturated_backlog(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """120: with ``pre_mint_generation_gate_enabled`` on and a saturated
-    live-work backlog, evolve() declines to mint before spending the priced
-    reflect + propose_plan calls — both stay un-awaited and the bounded
-    prune/land directive is written into the empty ``next_task_directive`` slot.
-    """
-    from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
-
-    agent = make_agent()
-    _fuel_evolve(monkeypatch)
-    agent.config.pre_mint_generation_gate_enabled = True
-    # _wip_owns_slot short-circuits False so the new gate is what stands down.
-    agent.config.wip_primacy_enabled = False
-    _stub_evolve_phases(agent)
-    # Saturate the live-work corpus at the submit-block threshold (default 5).
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_pending_review_plan(f"p{i}") for i in range(5)],
-    )
-    agent.evolution.propose_plan = AsyncMock()  # type: ignore[method-assign]
-    agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.evolve()
-
-    agent.evolution.propose_plan.assert_not_awaited()
-    agent.evolution.submit_for_review.assert_not_awaited()
-    assert (
-        agent.consciousness.load_self_model().next_task_directive
-        == GENERATION_STANDDOWN_DIRECTIVE
-    )
-
-
-@pytest.mark.asyncio
-async def test_evolve_pre_mint_gate_admits_unsaturated_backlog(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """120: with the flag on but a non-saturated backlog and no theme
-    concentration, the gate admits — reflect/propose/submit all fire and no
-    directive is authored."""
-    agent = make_agent()
-    _fuel_evolve(monkeypatch)
-    agent.config.pre_mint_generation_gate_enabled = True
-    agent.config.wip_primacy_enabled = False
-    _stub_evolve_phases(agent)
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[],
-    )
-    plan = MagicMock()
-    agent.evolution.propose_plan = AsyncMock(  # type: ignore[method-assign]
-        return_value=plan,
-    )
-    agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.evolve()
-
-    agent.evolution.propose_plan.assert_awaited_once()
-    agent.evolution.submit_for_review.assert_awaited_once_with(
-        plan, self_initiated=True,
-        exempt_saturation=False,
-    )
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_evolve_pre_mint_gate_flag_off_is_byte_identical(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """120: with the flag off, a saturated backlog is ignored entirely — the
-    minting tail runs and no directive is written, byte-identical to today."""
-    agent = make_agent()
-    _fuel_evolve(monkeypatch)
-    agent.config.pre_mint_generation_gate_enabled = False
-    agent.config.wip_primacy_enabled = False
-    _stub_evolve_phases(agent)
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_pending_review_plan(f"p{i}") for i in range(5)],
-    )
-    plan = MagicMock()
-    agent.evolution.propose_plan = AsyncMock(  # type: ignore[method-assign]
-        return_value=plan,
-    )
-    agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.evolve()
-
-    agent.evolution.propose_plan.assert_awaited_once()
-    agent.evolution.submit_for_review.assert_awaited_once_with(
-        plan, self_initiated=True,
-        exempt_saturation=False,
-    )
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_evolve_wip_primacy_preempts_pre_mint_gate(make_agent, monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """120: the ``_wip_owns_slot`` short-circuit precedes the pre-mint gate — an
-    owned WIP focus stands down the tail before the new gate runs, so no
-    directive is written even though the (unreached) gate would refuse the
-    saturated backlog and write one. This pins the ordering."""
-    from maestro.wip_primacy import TendOwnedPR
-
-    agent = make_agent()
-    _fuel_evolve(monkeypatch)
-    agent.config.pre_mint_generation_gate_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=TendOwnedPR(pr_number=99, owned_blocker="CONFLICTING"),
-    )
-    _stub_evolve_phases(agent)
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_pending_review_plan(f"p{i}") for i in range(5)],
-    )
-    agent.evolution.propose_plan = AsyncMock()  # type: ignore[method-assign]
-    agent.evolution.submit_for_review = AsyncMock()  # type: ignore[method-assign]
-
-    await agent.evolve()
-
-    agent.evolution.propose_plan.assert_not_awaited()
-    agent.evolution.submit_for_review.assert_not_awaited()
-    # The wip path writes no directive; the pre-mint gate (which would) never ran.
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
 # ──────────────────────────────────────────────────────────────────────
 # Bug hunt agent tests
 # ──────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_generate_task_curly_braces_in_goal(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """Bug 73: generate_task() must not crash when recent task goals contain curly braces."""
-    from maestro.memory import TaskRecord
-    from maestro.sdk import QueryResult
-
-    agent = make_agent()
-
-    # Record a task whose goal contains curly braces
-    record = TaskRecord(
-        task_id="t1",
-        goal="Fix the {config} loading issue",
-        plan=[],
-        outcome="success",
-        result_summary="done",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2024-01-01T00:00:00",
-    )
-    agent.memory.record_task(record)
-
-    mock_result = QueryResult(response=json.dumps(
-        {"prune": [], "edit": [], "enqueue": []},
-    ))
-    with patch("maestro.loop.task_generation.query", new=AsyncMock(return_value=mock_result)):
-        await agent.generate_task()
-
-    assert agent.task_queue.load() == []
 
 
 @pytest.mark.asyncio
@@ -3160,482 +2633,6 @@ async def test_run_completes_task_despite_shutdown_event_set(make_agent):  # typ
     agent.memory.record_task.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_generate_task_none_goal_no_crash(make_agent, mem_fs):  # type: ignore[no-untyped-def]
-    """Bug: generate_task must handle tasks with None goal field without crashing."""
-    agent = make_agent()
-
-    # Write a corrupted task record with goal=None
-    task_data = {
-        "task_id": "abc",
-        "goal": None,
-        "plan": [],
-        "outcome": "failure",
-        "result_summary": "test",
-        "errors": [],
-        "duration_secs": 1.0,
-        "timestamp": "2025-01-01T00:00:00",
-        "source": "external",
-    }
-    tasks_path = str(agent.memory._tasks_path)
-    mem_fs[tasks_path] = json.dumps(task_data) + "\n"
-
-    from maestro.sdk import QueryResult
-
-    mock_result = QueryResult(
-        response=json.dumps({
-            "prune": [], "edit": [],
-            "enqueue": [{"goal": "Do something useful"}],
-        }),
-    )
-
-    with patch("maestro.loop.task_generation.query", new_callable=AsyncMock, return_value=mock_result):
-        # This should NOT crash with TypeError
-        await agent.generate_task()
-        queue = agent.task_queue.load()
-        assert len(queue) == 1
-        assert queue[0].goal == "Do something useful"
-        assert queue[0].linked_question is None
-
-
-# --- Audit-stall actuator (proposal 044) ---
-
-
-def _enable_stall_actuator(agent: MaestroAgent, threshold: int) -> None:
-    agent.config.audit_stall_block_enabled = True
-    agent.config.audit_stall_threshold = threshold
-
-
-def _seed_consecutive_audit_history(
-    agent: MaestroAgent, statement: str, cycles: int,
-) -> str:
-    """Append *cycles* consecutive AuditResult rows that all surface *statement*.
-
-    Returns the ``[audit] …`` open-question text that the gate will match.
-    """
-    from maestro.audit_checks import AuditFinding
-    from maestro.memory import AuditResult
-
-    finding = AuditFinding(
-        kind="contradicted_claim",
-        statement=statement,
-        cites=[],
-        rule="success_claim_vs_rate",
-    )
-    for i in range(1, cycles + 1):
-        agent.memory.append_audit_result(AuditResult(
-            iteration=i, timestamp=f"t{i}",
-            findings=[finding],
-            rules_fired=["success_claim_vs_rate"],
-        ))
-    return f"[audit] {finding.kind}: {finding.statement[:160]}"
-
-
-@pytest.mark.asyncio
-async def test_generate_task_blocks_when_stall_threshold_crossed(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """At threshold consecutive cycles + flag on → no SDK call, queue untouched."""
-    agent = make_agent()
-    _enable_stall_actuator(agent, threshold=3)
-
-    audit_q = _seed_consecutive_audit_history(
-        agent, "stalled finding statement", cycles=3,
-    )
-    model = agent.consciousness.load_self_model()
-    model.open_questions = [audit_q]
-    agent.consciousness.save_self_model(model)
-
-    mock_query = AsyncMock()
-    with patch("maestro.loop.task_generation.query", mock_query):
-        await agent.generate_task()
-
-    assert mock_query.call_count == 0
-    assert agent.task_queue.load() == []
-
-
-@pytest.mark.asyncio
-async def test_generate_task_proceeds_when_under_threshold(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """count < threshold → SDK call still runs and the task is enqueued."""
-    agent = make_agent()
-    _enable_stall_actuator(agent, threshold=5)
-
-    audit_q = _seed_consecutive_audit_history(
-        agent, "still warming up", cycles=2,
-    )
-    model = agent.consciousness.load_self_model()
-    model.open_questions = [audit_q]
-    agent.consciousness.save_self_model(model)
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Fix the warm-up finding in maestro/agent.py"}],
-    }))
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)) as mq:
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Fix the warm-up finding in maestro/agent.py"
-    assert mq.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_generate_task_proceeds_when_actuator_disabled(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag false: even ten consecutive matching cycles do not block the SDK call."""
-    agent = make_agent()
-    agent.config.audit_stall_block_enabled = False
-    agent.config.audit_stall_threshold = 3
-
-    audit_q = _seed_consecutive_audit_history(
-        agent, "would-have-blocked", cycles=10,
-    )
-    model = agent.consciousness.load_self_model()
-    model.open_questions = [audit_q]
-    agent.consciousness.save_self_model(model)
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Proceed despite many cycles"}],
-    }))
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)) as mq:
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Proceed despite many cycles"
-    assert mq.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_generate_task_clears_when_finding_absent_from_latest_cycle(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Latest cycle missing the finding (post-INTEGRATE) → counter resets, gate yields."""
-    from maestro.audit_checks import AuditFinding
-    from maestro.memory import AuditResult
-
-    agent = make_agent()
-    _enable_stall_actuator(agent, threshold=3)
-
-    f_old = AuditFinding(
-        kind="contradicted_claim",
-        statement="finding that survived three cycles",
-        cites=[],
-        rule="success_claim_vs_rate",
-    )
-    audit_q = f"[audit] {f_old.kind}: {f_old.statement[:160]}"
-
-    # Three consecutive matches followed by a most-recent cycle that
-    # *no longer* surfaces the finding: the question is still in
-    # open_questions (Claude has not yet pruned the entry) but the
-    # underlying condition has been integrated, so the gate must yield.
-    for i in range(1, 4):
-        agent.memory.append_audit_result(AuditResult(
-            iteration=i, timestamp=f"t{i}", findings=[f_old],
-            rules_fired=["success_claim_vs_rate"],
-        ))
-    agent.memory.append_audit_result(AuditResult(
-        iteration=4, timestamp="t4", findings=[],
-        rules_fired=[],
-    ))
-
-    model = agent.consciousness.load_self_model()
-    model.open_questions = [audit_q]
-    agent.consciousness.save_self_model(model)
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Probe the now-cleared finding"}],
-    }))
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)) as mq:
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Probe the now-cleared finding"
-    assert mq.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_generate_task_block_logs_worst_key_and_count(  # type: ignore[no-untyped-def]
-    make_agent, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The block path emits an INFO line that names the worst key and its count."""
-    agent = make_agent()
-    _enable_stall_actuator(agent, threshold=2)
-
-    audit_q = _seed_consecutive_audit_history(
-        agent, "log-asserted statement", cycles=2,
-    )
-    model = agent.consciousness.load_self_model()
-    model.open_questions = [audit_q]
-    agent.consciousness.save_self_model(model)
-
-    with caplog.at_level(logging.INFO, logger="maestro"), \
-         patch("maestro.loop.task_generation.query", AsyncMock()) as mq:
-        await agent.generate_task()
-
-    assert mq.call_count == 0
-    assert any(
-        "audit-stall gate engaged" in rec.getMessage()
-        and "log-asserted statement" in rec.getMessage()
-        and "threshold=2" in rec.getMessage()
-        for rec in caplog.records
-    )
-
-
-# --- task cost-risk gate wiring tests ---
-
-
-@pytest.mark.asyncio
-async def test_generate_task_cost_gate_blocks(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """cost gate fires → (None, None), no SDK call, event recorded."""
-    from maestro.memory import TaskRecord
-
-    agent = make_agent()
-    # Seed 4 self-directed tasks (the cost gate reads only the discretionary
-    # channel, #4573): all failures, all above the expensive-duration floor
-    # (triggers rule 1: consecutive expensive failures). Timestamps are fresh
-    # (now) so the cost gate's recency horizon (#2566) keeps them in-window —
-    # an aged window would release the gate instead, which the horizon tests in
-    # test_task_cost_gate.py cover directly.
-    fresh_ts = datetime.now(UTC).isoformat()
-    for i in range(4):
-        agent.memory.record_task(TaskRecord(
-            task_id=f"t-exp-{i}", goal=f"Expensive task {i}",
-            plan=[], outcome="failure", result_summary="failed",
-            errors=["err"], duration_secs=300.0,
-            timestamp=fresh_ts, source="self_directed",
-        ))
-
-    mock_query = AsyncMock()
-    with patch("maestro.loop.task_generation.query", mock_query):
-        await agent.generate_task()
-
-    assert mock_query.call_count == 0
-    assert agent.task_queue.load() == []
-    entries = agent.journal.read_recent_events()
-    cost_entries = [e for e in entries if e.triggered_by == "cost_gate"]
-    assert len(cost_entries) == 1
-    assert "Cost gate blocked" in cost_entries[0].content
-
-
-@pytest.mark.asyncio
-async def test_generate_task_cost_gate_passes(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """cost gate clear → normal SDK flow proceeds."""
-    from maestro.memory import TaskRecord
-
-    agent = make_agent()
-    # Seed one success so the cost gate has no reason to fire.
-    agent.memory.record_task(TaskRecord(
-        task_id="t-ok", goal="Easy win",
-        plan=[], outcome="success", result_summary="done",
-        errors=[], duration_secs=10.0,
-        timestamp="2026-01-01T00:00:00",
-    ))
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [], "enqueue": [{"goal": "Do something new"}],
-    }))
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)):
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Do something new"
-
-
-@pytest.mark.asyncio
-async def test_generate_task_cost_gate_blocks_mocked(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Mocked cost gate verdict → no SDK call, queue untouched, event recorded."""
-    agent = make_agent()
-
-    mock_query = AsyncMock()
-    with (
-        patch("maestro.task_gates.task_cost_gate.check_task_cost_risk",
-              return_value="3 consecutive expensive failures"),
-        patch("maestro.loop.task_generation.query", mock_query),
-    ):
-        await agent.generate_task()
-
-    mock_query.assert_not_called()
-    assert agent.task_queue.load() == []
-    entries = agent.journal.read_recent_events()
-    cost_entries = [e for e in entries if e.triggered_by == "cost_gate"]
-    assert len(cost_entries) == 1
-    assert "Cost gate blocked" in cost_entries[0].content
-    assert "3 consecutive expensive failures" in cost_entries[0].content
-
-
-@pytest.mark.asyncio
-async def test_generate_task_cost_gate_passes_mocked(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Mocked cost gate returns None → SDK call proceeds normally."""
-    agent = make_agent()
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [], "enqueue": [{"goal": "A fresh new task"}],
-    }))
-    with (
-        patch("maestro.task_gates.task_cost_gate.check_task_cost_risk",
-              return_value=None),
-        patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)),
-    ):
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "A fresh new task"
-
-
-# --- _distill_findings tests ---
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_returns_findings(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings() returns distilled text from the LLM."""
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [
-        PlanStep(step_id="s1", description="Analyze code", status="done", result="Found 3 bugs in parser.py"),
-        PlanStep(step_id="s2", description="Fix bugs", status="done", result="Fixed all 3 bugs"),
-    ]
-
-    with patch("maestro.agent.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response="Fixed 3 parser bugs in parser.py.")
-        findings = await agent._distill_findings("Fix parser bugs", steps, "success")
-
-    assert findings == "Fixed 3 parser bugs in parser.py."
-    mock_q.assert_called_once()
-    prompt = mock_q.call_args.kwargs.get("prompt", mock_q.call_args[0][0] if mock_q.call_args[0] else "")
-    assert "Fix parser bugs" in prompt
-    assert "Analyze code" in prompt
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_passes_chars_complete(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings wires chars_complete(200) through both paths."""
-    from maestro.memory import PlanStep
-    from maestro.sdk import chars_complete
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="step", status="done", result="ok")]
-    mock_result = MockQueryResult(response="findings text")
-
-    with patch("maestro.agent.query", AsyncMock(return_value=mock_result)) as mock_q:
-        await agent._distill_findings("goal", steps, "success")
-    assert mock_q.call_args.kwargs.get("complete_on") is chars_complete(200)
-
-    with patch(
-        "maestro.agent.query_on_session", AsyncMock(return_value=mock_result),
-    ) as mock_qos:
-        await agent._distill_findings(
-            "goal", steps, "success", session=MagicMock(),
-        )
-    assert mock_qos.call_args.kwargs.get("complete_on") is chars_complete(200)
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_returns_none_on_failure(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings() returns None when query() raises."""
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="step", status="done", result="ok")]
-
-    with patch("maestro.agent.query", new_callable=AsyncMock) as mock_q:
-        mock_q.side_effect = RuntimeError("API down")
-        findings = await agent._distill_findings("goal", steps, "success")
-
-    assert findings is None
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_reraises_sdk_error(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings() re-raises SDKError instead of swallowing it."""
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="step", status="done", result="ok")]
-
-    with patch("maestro.agent.query", new_callable=AsyncMock) as mock_q:
-        mock_q.side_effect = SDKError("rate limited")
-        with pytest.raises(SDKError, match="rate limited"):
-            await agent._distill_findings("goal", steps, "success")
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_truncates_to_1000_chars(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings() truncates LLM response to 1000 chars."""
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="step", status="done", result="ok")]
-
-    with patch("maestro.agent.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response="x" * 2000)
-        findings = await agent._distill_findings("goal", steps, "success")
-
-    assert findings is not None
-    assert len(findings) == 1000
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_returns_none_on_whitespace_response(make_agent):  # type: ignore[no-untyped-def]
-    """_distill_findings() coerces a whitespace-only response to None.
-
-    Locks the trailing ``or None`` branch so the redundant-``str()`` cleanup
-    cannot silently drop the empty-response coercion.
-    """
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="step", status="done", result="ok")]
-
-    with patch("maestro.agent.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response="   ")
-        findings = await agent._distill_findings("goal", steps, "success")
-
-    assert findings is None
-
-
-@pytest.mark.asyncio
-async def test_run_stores_key_findings_in_record(make_agent):  # type: ignore[no-untyped-def]
-    """run() stores key_findings from _distill_findings in the TaskRecord."""
-    agent = make_agent()
-    plan_response = json.dumps([{"description": "Step 1"}])
-
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
-         patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response="step output")
-        mock_distill.return_value = MockQueryResult(response="Produced a summary of step output.")
-
-        record = await agent.run("Test findings")
-
-    assert record.key_findings == "Produced a summary of step output."
-    # key_findings should also be persisted in memory
-    tasks = agent.memory.get_recent_tasks()
-    assert tasks[0].key_findings == "Produced a summary of step output."
-
-
-@pytest.mark.asyncio
-async def test_run_key_findings_none_when_distill_fails(make_agent):  # type: ignore[no-untyped-def]
-    """run() sets key_findings=None when _distill_findings fails."""
-    agent = make_agent()
-    plan_response = json.dumps([{"description": "Step 1"}])
-
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
-         patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
-        mock_plan.return_value = MockQueryResult(response=plan_response)
-        mock_exec.return_value = MockQueryResult(response="output")
-        mock_distill.side_effect = RuntimeError("LLM down")
-
-        record = await agent.run("Test goal")
-
-    assert record.outcome == "success"
-    assert record.key_findings is None
-
-
 # --- run_loop() should tolerate _implement_approved_plans() failures ---
 
 
@@ -3647,7 +2644,6 @@ async def test_run_loop_crashes_on_implement_approved_plans_failure(make_agent) 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock(side_effect=RuntimeError("plans blew up"))  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -3655,28 +2651,6 @@ async def test_run_loop_crashes_on_implement_approved_plans_failure(make_agent) 
     with pytest.raises(RuntimeError, match="plans blew up"):
         await agent.run_loop(interval=0, max_iters=3, task_every=0, evolve_every=999)
 
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
-    agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_crashes_on_generate_task_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run_loop() propagates generate_task() errors."""
-    agent = make_agent()
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(side_effect=RuntimeError("model load failed"))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    with pytest.raises(RuntimeError, match="model load failed"):
-        await agent.run_loop(interval=0, max_iters=3, task_every=1, evolve_every=999)
-
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -3859,7 +2833,6 @@ async def test_evolve_propose_plan_parse_error_journal_write_failure(make_agent,
     _fuel_evolve(monkeypatch)
     with (
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
-        patch.object(agent.consciousness, "introspect", AsyncMock(return_value="deep")),
         patch.object(agent.evolution, "propose_plan", AsyncMock(
             side_effect=ProposalParseError("invalid json"),
         )),
@@ -3877,7 +2850,6 @@ async def test_evolve_propose_plan_sdk_error_propagates(make_agent, monkeypatch)
     _fuel_evolve(monkeypatch)
     with (
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
-        patch.object(agent.consciousness, "introspect", AsyncMock(return_value="deep")),
         patch.object(agent.evolution, "propose_plan", AsyncMock(
             side_effect=SDKError("rate limit"),
         )),
@@ -3912,34 +2884,6 @@ async def test_process_rejected_plans_default_reason(make_agent) -> None:  # typ
 
     call_args = agent.evolution.learn_from_rejection.call_args
     assert call_args[0][1] == "No reason provided"
-
-
-# --- _build_self_directed_pairs / contemplate wiring ---
-
-
-def _make_task_record(
-    *,
-    task_id: str,
-    source: str = "self_directed",
-    linked_question: str | None = None,
-    key_findings: str | None = None,
-    outcome: str = "success",
-    timestamp: str = "2026-01-01T00:00:00+00:00",
-):  # type: ignore[no-untyped-def]
-    from maestro.memory import TaskRecord
-    return TaskRecord(
-        task_id=task_id,
-        goal="g",
-        plan=[],
-        outcome=outcome,  # type: ignore[arg-type]
-        result_summary="",
-        errors=[],
-        duration_secs=1.0,
-        timestamp=timestamp,
-        source=source,  # type: ignore[arg-type]
-        key_findings=key_findings,
-        linked_question=linked_question,
-    )
 
 
 # --- _extract_file_paths() tests ---
@@ -3983,93 +2927,6 @@ def test_extract_file_paths_handles_dots_and_hyphens() -> None:
 def test_extract_file_paths_empty_text() -> None:
     """Empty text yields no paths."""
     assert _extract_file_paths("") == []
-
-
-# --- _check_issue_preconditions() tests ---
-
-
-def test_check_issue_preconditions_no_paths_passes(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """When the task text has no file paths, preconditions pass trivially."""
-    agent = make_agent()
-    assert agent._check_issue_preconditions("Fix issue #1234 somehow") is True
-
-
-def test_check_issue_preconditions_valid_file_passes(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """When all referenced files exist and parse, preconditions pass."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/agent.py"] = "x = 1\n"
-    assert agent._check_issue_preconditions(
-        "Fix bug in maestro/agent.py for #1234",
-    ) is True
-
-
-def test_check_issue_preconditions_missing_file_fails(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """When a referenced file does not exist, preconditions fail."""
-    agent = make_agent()
-    # Don't add the file to mem_fs — it won't exist
-    assert agent._check_issue_preconditions(
-        "Fix bug in maestro/nonexistent.py for #1234",
-    ) is False
-
-
-def test_check_issue_preconditions_syntax_error_fails(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """When a referenced file has a syntax error, preconditions fail."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/broken.py"] = "def f(\n"  # invalid Python
-    assert agent._check_issue_preconditions(
-        "Fix maestro/broken.py for #999",
-    ) is False
-
-
-def test_check_issue_preconditions_multiple_files_one_missing(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """If any referenced file is missing, the whole check fails."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/good.py"] = "x = 1\n"
-    # maestro/bad.py is not in mem_fs
-    assert agent._check_issue_preconditions(
-        "Update maestro/good.py and maestro/bad.py for #500",
-    ) is False
-
-
-def test_check_issue_preconditions_traversal_rejected(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """A path that resolves outside the workspace is rejected by the guard.
-
-    The out-of-workspace target is seeded in ``mem_fs`` at the *literal*
-    joined path so that, under the pre-guard code, ``exists()`` +
-    ``read_text()`` + ``ast.parse`` would all succeed and the gate would
-    return ``True``. The containment guard must reject it first, proving the
-    guard — not the missing-file path — is what rejects it (#1882).
-    """
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/../../etc/passwd.py"] = "x = 1\n"
-    assert agent._check_issue_preconditions(
-        "See ../../etc/passwd.py for #1882",
-    ) is False
-
-
-def test_check_issue_preconditions_nested_in_workspace_passes(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """A nested in-workspace path still passes — the guard does not regress it."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/sub/deep/module.py"] = "y = 2\n"
-    assert agent._check_issue_preconditions(
-        "Fix maestro/sub/deep/module.py for #1882",
-    ) is True
-
-
-def test_check_issue_preconditions_resolve_failure_fails(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """A ``resolve()`` failure is treated as a failed precondition, not a crash."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/agent.py"] = "x = 1\n"
-    with patch.object(Path, "resolve", side_effect=OSError("boom")):
-        assert agent._check_issue_preconditions(
-            "Fix maestro/agent.py for #1882",
-        ) is False
 
 
 # --- _file_reference_exists() tests (existence-only predicate, #2304) ---
@@ -4209,89 +3066,6 @@ def test_premise_build_report_caps_listed_paths(make_agent, mem_fs) -> None:  # 
     listed = [line for line in report.splitlines() if line.startswith("- maestro/")]
     assert len(listed) == cap
     assert f"- … and {overflow} more not shown" in report
-
-
-# --- Terrain-exhaustion gate tests (per-new-entry, no retry loop) ---
-
-
-@pytest.mark.asyncio
-async def test_terrain_gate_drops_new_entry_when_file_missing(  # type: ignore[no-untyped-def]
-    make_agent, mem_fs,
-) -> None:
-    """A new enqueue entry referencing a missing file + issue is dropped."""
-    agent = make_agent()
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Fix maestro/ghost.py for #42"}],
-    }))
-
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)) as mq:
-        await agent.generate_task()
-
-    # Stale terrain → entry dropped; queue stays empty. No retry: a single
-    # SDK call is enough.
-    assert agent.task_queue.load() == []
-    assert mq.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_terrain_gate_passes_when_files_exist(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Entries whose referenced files exist + parse are enqueued normally."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/real.py"] = "x = 1\n"
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Fix maestro/real.py for #55"}],
-    }))
-
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)):
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Fix maestro/real.py for #55"
-
-
-@pytest.mark.asyncio
-async def test_terrain_gate_skipped_when_no_issues(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Precondition check only fires when the entry references issue numbers."""
-    agent = make_agent()
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [{"goal": "Refactor maestro/ghost.py"}],
-    }))
-
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)):
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Refactor maestro/ghost.py"
-
-
-@pytest.mark.asyncio
-async def test_terrain_gate_drops_only_stale_entry(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """When two enqueues are proposed, only the stale one is dropped."""
-    agent = make_agent()
-    workspace = str(agent.config.workspace)
-    mem_fs[f"{workspace}/maestro/real.py"] = "y = 2\n"
-
-    mock_result = MockQueryResult(response=json.dumps({
-        "prune": [], "edit": [],
-        "enqueue": [
-            {"goal": "Fix maestro/gone.py for #10"},
-            {"goal": "Fix maestro/real.py for #20"},
-        ],
-    }))
-
-    with patch("maestro.loop.task_generation.query", AsyncMock(return_value=mock_result)):
-        await agent.generate_task()
-
-    queue = agent.task_queue.load()
-    assert [q.goal for q in queue] == ["Fix maestro/real.py for #20"]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -4545,14 +3319,14 @@ async def test_run_task_phase_caps_consecutive_remediation_forces_diversity(
 
     agent = make_agent()
     agent.config.max_consecutive_remediation = 2
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(5)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
 
     goals: list[tuple[str, str]] = []
@@ -4573,7 +3347,7 @@ async def test_run_task_phase_caps_consecutive_remediation_forces_diversity(
         ("queue goal", "self_directed"),
     ]
     # Only two PR entries were consumed; the cap did not drain the rest.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == [
         "pr goal 2", "pr goal 3", "pr goal 4",
     ]
@@ -4589,14 +3363,14 @@ async def test_run_task_phase_remediation_streak_resets_after_diversion(
 
     agent = make_agent()
     agent.config.max_consecutive_remediation = 2
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(4)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Two queue heads so the forced-diversion slot has somewhere to go twice.
     agent.task_queue.save([
         QueuedTask(task_id="q1", goal="queue goal one"),
@@ -4631,14 +3405,14 @@ async def test_run_task_phase_cap_zero_preserves_unconditional_precedence(
 
     agent = make_agent()
     agent.config.max_consecutive_remediation = 0
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(5)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
 
     goals: list[str] = []
@@ -4667,12 +3441,12 @@ async def test_run_task_phase_user_request_never_throttled_by_cap(
     agent.config.max_consecutive_remediation = 2
     # Pre-load the streak to the cap so remediation is currently throttled.
     agent._consecutive_remediation = 2
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["user goal"]
     model.pending_pr_requests = [
         PendingPRRequest(directive="pr goal", pr_branch="maestro/evolve/p1"),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(task_id=None),
     )
@@ -4686,7 +3460,7 @@ async def test_run_task_phase_user_request_never_throttled_by_cap(
     # The non-remediation user-request selection reset the streak.
     assert agent._consecutive_remediation == 0
     # The PR request was left untouched.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == ["pr goal"]
 
 
@@ -4709,14 +3483,14 @@ async def test_run_task_phase_wip_owned_exempts_remediation_cap(
     agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
         return_value=TendOwnedPR(pr_number=99, owned_blocker="CONFLICTING"),
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(5)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
 
     goals: list[tuple[str, str]] = []
@@ -4740,7 +3514,7 @@ async def test_run_task_phase_wip_owned_exempts_remediation_cap(
     ]
     # The self-directed queue head was never touched.
     assert [q.task_id for q in agent.task_queue.load()] == ["q1"]
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == [
         "pr goal 3", "pr goal 4",
     ]
@@ -4763,14 +3537,14 @@ async def test_run_task_phase_discretionary_focus_keeps_remediation_cap(
     agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
         return_value=Discretionary(),
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=f"pr goal {i}", pr_branch=f"maestro/evolve/p{i}",
         )
         for i in range(5)
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.task_queue.save([QueuedTask(task_id="q1", goal="queue goal")])
 
     goals: list[tuple[str, str]] = []
@@ -4790,7 +3564,7 @@ async def test_run_task_phase_discretionary_focus_keeps_remediation_cap(
         ("pr goal 1", "external"),
         ("queue goal", "self_directed"),
     ]
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert [e.directive for e in after.pending_pr_requests] == [
         "pr goal 2", "pr goal 3", "pr goal 4",
     ]
@@ -4862,9 +3636,9 @@ async def test_wip_owned_pr_not_evicted_by_mechanical_standdown(
         directive="Remediate PR #2820: resolve conflict",
         pr_branch="maestro/evolve/ep2820",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -4892,8 +3666,8 @@ async def test_chosen_standdown_refused_when_branch_ahead_of_origin(
     git shows ahead of origin now first runs the mechanical push actuator; when
     that push *fails* (or the owned-branches oracle refuses it) the guard falls
     back to the pre-existing behavior — NO stand-down verdict, a ``partial`` with
-    the ``[owned-push-available]`` marker and a fire-or-close directive naming the
-    branch. An ahead branch is an owned, pushable act."""
+    the ``[owned-push-available]`` marker naming the branch, and no self-model
+    write. An ahead branch is an owned, pushable act."""
     from maestro.loop.pr_remediation import _OwnedPushResult
     from maestro.memory import TaskRecord
 
@@ -4939,11 +3713,8 @@ async def test_chosen_standdown_refused_when_branch_ahead_of_origin(
     assert record.outcome == "partial"
     assert Marker.OWNED_PUSH_AVAILABLE in record.result_summary
     assert Marker.OWNED_PUSH_AVAILABLE in (record.key_findings or "")
-    # A fire-or-close directive naming the branch was written.
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert "maestro/evolve/ep77" in model.next_task_directive
-    assert "#77" in model.next_task_directive
+    assert "maestro/evolve/ep77" in record.result_summary
+    assert str(agent.config.memory_dir / "self_model.json") not in mem_fs
 
 
 @pytest.mark.asyncio
@@ -4952,8 +3723,7 @@ async def test_chosen_standdown_written_when_branch_not_ahead(
 ) -> None:
     """AC3 regression: with the branch NOT ahead of origin (count 0), the
     existing chosen-stand-down write path is unchanged — a StandDownVerdict row
-    is still written (stamped ``branch_ahead_of_origin=False``) and no
-    fire-or-close directive is minted."""
+    is still written (stamped ``branch_ahead_of_origin=False``)."""
     from maestro.memory import TaskRecord
     from maestro.remediation_tracker import find_stand_down
 
@@ -4989,9 +3759,6 @@ async def test_chosen_standdown_written_when_branch_not_ahead(
     assert verdict.branch_ahead_of_origin is False
     # The record was not re-stamped with the owned-push marker.
     assert Marker.OWNED_PUSH_AVAILABLE not in record.result_summary
-    # No fire-or-close directive on the ordinary chosen-stand-down path.
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
 
 
 def test_branch_ahead_of_origin_count_memoized(
@@ -5008,20 +3775,18 @@ def test_branch_ahead_of_origin_count_memoized(
     agent._vcs.commits_not_on_remote.assert_not_called()
 
 
-def test_refuse_owned_push_standdown_record_none_and_directive_occupied(
+def test_refuse_owned_push_standdown_record_none_writes_no_self_model(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A ``None`` record is tolerated, and an already-set directive is never
-    overwritten — the guard writes only into an empty slot."""
+    """A ``None`` record is tolerated, and the guard never writes the self-model."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "Pre-existing higher-precedence directive"
-    agent.consciousness.save_self_model(model)
+    agent.consciousness.load_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
 
     agent._refuse_owned_push_standdown(80, "maestro/evolve/ep80", None, 2)
 
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive == "Pre-existing higher-precedence directive"
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 def test_refuse_owned_push_standdown_appends_to_existing_findings(
@@ -5095,4 +3860,32 @@ def test_message_import_is_module_level() -> None:
     assert len(module_level) == 1, (
         "expected exactly one module-scope `from maestro.messaging import "
         f"Message`, found {len(module_level)}"
+    )
+
+
+# --- shared TaskRecord fixture (imported by tests/test_pr_remediation_lap.py) ---
+
+
+def _make_task_record(
+    *,
+    task_id: str,
+    source: str = "self_directed",
+    linked_question: str | None = None,
+    key_findings: str | None = None,
+    outcome: str = "success",
+    timestamp: str = "2026-01-01T00:00:00+00:00",
+):  # type: ignore[no-untyped-def]
+    from maestro.memory import TaskRecord
+    return TaskRecord(
+        task_id=task_id,
+        goal="g",
+        plan=[],
+        outcome=outcome,  # type: ignore[arg-type]
+        result_summary="",
+        errors=[],
+        duration_secs=1.0,
+        timestamp=timestamp,
+        source=source,  # type: ignore[arg-type]
+        key_findings=key_findings,
+        linked_question=linked_question,
     )

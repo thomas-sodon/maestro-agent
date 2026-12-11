@@ -153,7 +153,7 @@ All tests use `mem_fs`, mock the SDK/provider seam, and patch `asyncio.sleep`; n
 - **Falsifiability.** The deterministic signal is `_RETIRED_CONCEPT_BASELINE` falling monotonically to zero, with no new module ever adding a hit (the 144/146 shape). In production, over the first 14 days with `evolve_every > 0` after step 3 is deployed (149 Step 0 sets it to 0) and once ≥ 20 plans are minted in them, against the plans minted in the 14 days before step 3 deployed (read retrospectively from `evolution_plans.jsonl` timestamps):
   - the share of newly minted plans whose `rationale` / impact text uses stage or telos vocabulary should fall toward zero;
   - `maestro measure-plan-mill`'s `themed_fraction` should not rise;
-  - the "not needed" class in `maestro measure-rejection-classes` should not rise.
+  - the "not needed" class in `maestro plan-validity` should not rise.
 
   The design has **failed** if any of these holds:
   - 113's no-regression readings (merged-plan rate, `_assess_criteria_outcome` met-rate) regress over that window;

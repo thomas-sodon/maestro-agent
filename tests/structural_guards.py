@@ -14,12 +14,13 @@ bespoke guard's verdict through the shared harness so the two run in parallel
 (belt-and-suspenders) during migration: the bespoke guard files stay untouched
 and every invariant is guarded twice until an entry is proven at parity. Six
 invariants have since graduated past that parallel phase: the CI-truth,
-session-attachment, live-work, merge-truth, WIP-primacy, and
+session-attachment, live-work, merge-truth, WIP-definition, and
 vendor-SDK-confinement entries are now the *sole* enforcement for their
 invariants — their bespoke twins (``tests/test_ci_truth_chokepoint.py``,
 ``tests/test_session_attachment.py``, ``tests/test_live_work_chokepoint.py``,
 ``tests/test_merge_truth_chokepoint.py``, ``tests/test_wip_primacy_chokepoint.py``
-— the last jointly replaced by the two WIP entries — and
+— the last jointly replaced by the two WIP entries, of which only the
+WIP-definition entry survives — and
 ``tests/test_provider_session_handle.py``, jointly replaced by the two vendor
 entries, its per-module ``Session``-presence check now reproduced by the
 vendor-SDK-import entry's ``required_presence`` requirement) were retired at proven
@@ -33,11 +34,10 @@ as the sole merge door, reproducing ``tests/test_merge_truth_chokepoint.py``),
 the CI-truth chokepoint (``ci_diagnosis`` as the sole CI-classification owner,
 reproducing ``tests/test_ci_truth_chokepoint.py``), the push-permission
 chokepoint (``_gate_allowed_branches`` as the sole owned-writable-branch door,
-reproducing ``tests/test_owned_branch_oracle.py``), the WIP-primacy chokepoint
-(the head-of-chain gate as the sole WIP-focus directive author) and its
-single-definition companion the WIP-definition chokepoint (``select_task_focus``
-/ ``TendOwnedPR`` defined only in ``wip_primacy.py``) — the two together
-reproducing ``tests/test_wip_primacy_chokepoint.py``, the live-work chokepoint
+reproducing ``tests/test_owned_branch_oracle.py``), the WIP-definition
+chokepoint (``select_task_focus`` / ``TendOwnedPR`` defined only in
+``wip_primacy.py``; its WIP-primacy rival-writer twin was retired with the
+directive slot, proposal 169 r3b), the live-work chokepoint
 (``LIVE_STATUSES`` / ``select_live_plans`` as the sole owner of "which plans are
 live?", reproducing ``tests/test_live_work_chokepoint.py`` — the one entry that
 resolves violations to their innermost enclosing function), the
@@ -120,6 +120,7 @@ import ast
 import dataclasses
 import re
 from collections import Counter
+from collections.abc import Callable, Sequence
 
 from maestro import ci_diagnosis, remediation_tracker
 from maestro.pr_facts import LIVE_STATUSES
@@ -160,9 +161,7 @@ from tests.support.structural_guard import (
 # ``evolution_tend.py`` (the orphan scan's merge recognition, split out of
 # ``evolution.py`` by proposal 147), both routed through the injected
 # ``is_pr_settled`` oracle as of #2958 — so the "sole door" invariant holds
-# tree-wide with no ``evolution.py`` carve-out. ``task_gates.py`` is scanned too (#4311): its
-# directive bridges read merge state through ``ctx.agent.is_pr_settled``, so a
-# gate that reached for ``_git_pr_merged_default`` directly is flagged.
+# tree-wide with no ``evolution.py`` carve-out.
 _MERGE_PRIMITIVES: frozenset[str] = frozenset(
     {
         "_host_or_git_pr_merged",
@@ -212,7 +211,6 @@ _MERGE_TRUTH_GUARD = ChokepointGuard(
         "loop/remediation_stamps.py",
         "evolution.py",
         "evolution_tend.py",
-        "task_gates.py",
     ),
     detector=_merge_truth_detector,
     allowlist=frozenset(
@@ -438,92 +436,9 @@ _PUSH_PERMISSION_GUARD = ChokepointGuard(
 )
 
 
-# ── WIP-primacy chokepoint (proposal 092) ──────────────────────────────────────
-#
-# Reproduces the rival-writer half of the now-retired
-# ``tests/test_wip_primacy_chokepoint.py`` (the single-definition half is
-# ``_WIP_DEFINITION_GUARD`` below; the two entries jointly replaced that file at
-# proven parity, so the registry is now the sole enforcement): the "Finish PR #N"
-# / "Hand off PR #N" WIP-focus directive is authored only by the head-of-chain
-# ``wip_primacy`` gate (in ``task_gates.py``, deliberately not scanned). A
-# ``next_task_directive`` assignment carrying either marker in the task-generation
-# control flow (``agent.py`` / ``loop/task_generation.py``) is a rival author that
-# forks the single owner. The RHS is read statically, so an f-string
-# ``f"Finish PR #{n} yourself"`` still exposes its marker while a ``{expr}`` hole
-# contributes nothing.
-_WIP_DIRECTIVE_MARKERS: tuple[str, ...] = ("Finish PR #", "Hand off PR #")
-
-
-def _static_text(node: ast.AST) -> str:
-    """Return the concatenated *static* string text of an assignment RHS.
-
-    A plain :class:`ast.Constant` string yields itself; an f-string
-    (:class:`ast.JoinedStr`) yields its literal ``Constant`` parts joined (the
-    ``{expr}`` holes contribute nothing); any other node — a call, a name — has no
-    static text and yields ``""``. Reproduces the bespoke ``_static_text``.
-    """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        return "".join(
-            value.value
-            for value in node.values
-            if isinstance(value, ast.Constant) and isinstance(value.value, str)
-        )
-    return ""
-
-
-def _wip_directive_detector(node: ast.AST) -> str | None:
-    """Return ``"WIP-focus directive"`` when *node* writes a WIP-shaped directive.
-
-    A write is an :class:`ast.Assign` targeting an attribute named
-    ``next_task_directive`` whose RHS static text contains any marker in
-    :data:`_WIP_DIRECTIVE_MARKERS` (either the Finish or the Hand-off variant),
-    else ``None``. Reproduces the bespoke ``_wip_directive_writes`` as a per-node
-    detector.
-    """
-    if not isinstance(node, ast.Assign):
-        return None
-    targets_directive = any(
-        isinstance(target, ast.Attribute) and target.attr == "next_task_directive"
-        for target in node.targets
-    )
-    if not targets_directive:
-        return None
-    text = _static_text(node.value)
-    if any(marker in text for marker in _WIP_DIRECTIVE_MARKERS):
-        return "WIP-focus directive"
-    return None
-
-
-_WIP_PRIMACY_GUARD = ChokepointGuard(
-    name="wip_primacy",
-    provenance="proposal 092 — the head-of-chain wip_primacy gate is the sole WIP-focus author",
-    subjects=("select_task_focus", "TendOwnedPR"),
-    scanned=scan_paths("agent.py", "loop/task_generation.py"),
-    detector=_wip_directive_detector,
-    # Empty — the sole WIP-focus write lives in ``task_gates._wip_primacy_run``,
-    # which is not among the scanned modules.
-    allowlist=frozenset(),
-    # A face minting the Finish variant via an f-string, outside the gate.
-    synthetic_bypass=(
-        "def some_new_face(self, pr):\n"
-        "    self.model.next_task_directive = (\n"
-        '        f"Finish PR #{pr} yourself — clear it."\n'
-        "    )\n"
-    ),
-    # A ``next_task_directive`` write carrying no WIP marker — a legitimate,
-    # non-WIP directive the gate has no claim over.
-    synthetic_ok=(
-        "def divert(self, pr):\n"
-        '    self.model.next_task_directive = "Reconcile-or-close this PR yourself."\n'
-    ),
-)
-
-
 # ── WIP-definition chokepoint (proposal 092) ───────────────────────────────────
 #
-# The single-definition companion to the WIP-directive guard above: the pure WIP
+# The single-definition half of the retired WIP-primacy pair: the pure WIP
 # owner ``select_task_focus`` and its ``TendOwnedPR`` verdict class are defined
 # exactly once, in ``maestro/wip_primacy.py`` (excluded by ``scanned``). A second
 # ``def select_task_focus`` or ``class TendOwnedPR`` anywhere else forks the sole
@@ -690,7 +605,7 @@ _LIVE_WORK_GUARD = ChokepointGuard(
     detector=_live_work_detector,
     # Nested closures must resolve to themselves, not their whole encloser.
     line_resolver=line_to_innermost_function,
-    # 21 ``(module_basename, function)`` pairs from the bespoke
+    # 29 ``(module_basename, function)`` pairs, grown from the 21 of the bespoke
     # ``_FUNCTION_ALLOWLIST`` (less ``submit_for_review``, whose ``pending_review``
     # off-path proposal 111 collapsed, and with the two Telegram ``run_loop``
     # closures folded into the single ``plan_decision`` helper they now share):
@@ -700,8 +615,10 @@ _LIVE_WORK_GUARD = ChokepointGuard(
         {
             # memory.py — the retained ``pending_review`` accessor for display
             # callers and the two post-hoc pending-plan sweeps, plus single-plan
-            # lifecycle guards.
+            # lifecycle guards, plus the trigger-only refresh bookkeeping doors.
             ("memory.py", "get_pending_plans"),
+            ("memory.py", "stamp_plan_refreshed"),
+            ("memory.py", "stamp_refresh_owed"),
             ("memory.py", "sweep_orphaned_cures"),
             ("memory.py", "refine_plan"),
             ("memory.py", "touch_plan_curated"),
@@ -743,11 +660,9 @@ _LIVE_WORK_GUARD = ChokepointGuard(
             ("routes.py", "reject_plan_action"),
             ("routes.py", "reject_plan"),
             ("routes.py", "plan_feedback"),
-            # Proposal 155 step 4: evolution fuel admits only a red gate while
-            # a gap-citing plan awaits review, and check_merged_plans runs on
-            # any tick an implemented plan exists — each a single-status read
-            # over the live corpus, not a live filter of its own.
-            ("evolution_fuel.py", "select_evolution_fuel"),
+            # check_merged_plans runs on any tick an implemented plan exists —
+            # a single-status read over the live corpus, not a live filter of
+            # its own.
             ("lifecycle.py", "phase_will_run"),
         },
     ),
@@ -1244,20 +1159,18 @@ _SALVAGE_ORACLE_GUARD = ChokepointGuard(
 # path and the ``providers/`` subtree by prefix, which a basename exclusion cannot
 # express (``base.py`` also lives under ``notifications/``) — so the empty allowlist
 # suffices. The companion per-module *presence* check
-# (``test_session_typed_via_providers_base``: each of the nine consumers must import
+# (``test_session_typed_via_providers_base``: each listed consumer must import
 # ``Session``) is reproduced by the ``required_presence`` requirement attached below,
 # the presence-assertion capability the harness gained in this increment.
 _VENDOR_SESSION_PRESENCE = PresenceRequirement(
     name="session_typed_via_providers_base",
-    # The eight loop consumers migrated off ``ClaudeSDKClient`` onto the opaque
+    # The loop consumers migrated off ``ClaudeSDKClient`` onto the opaque
     # ``Session`` handle; paths are relative to the guarded ``maestro/`` root.
     targets=(
         "agent.py",
         "executor.py",
-        "consciousness.py",
         "evolution.py",
         "planner.py",
-        "artifact_review.py",
     ),
     import_module="maestro.providers.base",
     import_name="Session",
@@ -1301,7 +1214,7 @@ _VENDOR_SDK_IMPORT_GUARD = ChokepointGuard(
     # The sanctioned pattern: hold the opaque ``Session`` handle from providers.base,
     # naming no vendor module.
     synthetic_ok="from maestro.providers.base import Session\n",
-    # The presence half of the retired bespoke file: each of the nine consumers must
+    # The presence half of the retired bespoke file: each listed consumer must
     # actually import the opaque ``Session`` handle to type its session slot.
     required_presence=(_VENDOR_SESSION_PRESENCE,),
 )
@@ -1860,12 +1773,13 @@ _RETIRED_LANDING_BINDS_GUARD = ChokepointGuard(
 # discharge-reading owner symbols, ``assess_frame_discharge`` and
 # ``classify_discharge``, are defined exactly once, in that module (excluded by
 # ``scanned``). A second ``def`` of either anywhere else re-derives the discharge
-# relation and forks the owner, so the growing pile of one-sided readers
-# (``classify_task_shape``, the streak/rate gates, ``check_construction_dominance``)
-# cannot start reading the discharge side too. Scoped to re-*definition*, not
-# consumption: ``investigation_observable_gate`` reads a completed record's
-# discharge only *through* the owner (``measure_frame_discharge_costumes``), never
-# re-deriving it, so it is a consumer, not a rival owner. Mirrors the single-definition
+# relation and forks the owner, so the one-sided frame reader
+# (``classify_task_shape``) cannot start reading
+# the discharge side too. Scoped to re-*definition*, not consumption:
+# ``maestro/loop/record_binds.py`` calls ``assess_frame_discharge`` and hands its
+# ``COSTUME`` verdict to ``bind_costume_discharge_to_partial``, reading a completed
+# record's discharge only *through* the owner, never re-deriving it, so it is a
+# consumer, not a rival owner. Mirrors the single-definition
 # archetype :func:`_wip_definition_detector` / :func:`_salvage_detector`; imports and
 # calls of the symbols (neither a ``FunctionDef`` nor a ``ClassDef``) are consumers,
 # never forks, and so are never flagged.
@@ -1897,7 +1811,8 @@ _FRAME_DISCHARGE_GUARD = ChokepointGuard(
         "proposal 112 — assess_frame_discharge / classify_discharge are defined "
         "only in frame_discharge.py, so no rival definition can fork the "
         "frame↔discharge owner; scoped to re-definition not consumption, so "
-        "investigation_observable_gate consuming the owner is not a rival owner"
+        "record_binds.py calling assess_frame_discharge for "
+        "bind_costume_discharge_to_partial is not a rival owner"
     ),
     subjects=("assess_frame_discharge", "classify_discharge"),
     scanned=scan_all_except("frame_discharge.py"),
@@ -1982,210 +1897,6 @@ _NEXT_ELIGIBLE_SLICE_GUARD = ChokepointGuard(
     synthetic_ok=(
         "def consult(proposal, slices, is_settled):\n"
         "    return next_eligible_slice(proposal, slices, is_settled=is_settled)\n"
-    ),
-)
-
-
-# ── Generation-authority sole-owner chokepoint (proposal 120) ──────────────────
-#
-# ``maestro/generation_gate.py`` is the single owner of the pre-mint admission
-# predicate: ``may_mint_plan`` is the pure, zero-SDK verdict every self-initiated
-# plan-mint channel must clear before spending a priced SDK call, and
-# ``MaestroAgent._pre_mint_generation_verdict`` in ``agent.py`` is the one wrapper
-# that assembles its inputs and calls it. Two drifts this guard forbids: a rival
-# ``def may_mint_plan`` anywhere but the owner module (a second module re-deriving
-# the saturation predicate), caught by the sole-owner ``detector`` below; and a
-# mint channel reaching the predicate outside the shared wrapper — or a new channel
-# silently dropping its consult — caught by the ``co_occurrences`` over
-# ``agent.py``. Mirrors the single-definition archetype
-# :func:`_next_eligible_slice_detector`; imports and calls of the symbol (neither a
-# ``FunctionDef`` nor a ``ClassDef``) are consumers, never forks, and so are never
-# flagged.
-def _generation_gate_predicate_detector(node: ast.AST) -> str | None:
-    """Return ``"may_mint_plan re-definition"`` when *node* re-defines it.
-
-    A re-definition is an :class:`ast.FunctionDef`/:class:`ast.AsyncFunctionDef`
-    named ``may_mint_plan`` — the sole pre-mint admission predicate (backlog
-    saturation / theme concentration) every self-initiated channel clears. Every
-    other node returns ``None``: a mere import, call, or reference of the symbol is
-    a consumer, not a fork. Mirrors :func:`_next_eligible_slice_detector`.
-    """
-    if (
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "may_mint_plan"
-    ):
-        return "may_mint_plan re-definition"
-    return None
-
-
-_GENERATION_AUTHORITY_GUARD = ChokepointGuard(
-    name="generation_authority",
-    provenance=(
-        "proposal 120 — may_mint_plan (generation_gate.py) is the sole pre-mint "
-        "admission predicate, and every self-initiated plan-mint channel clears it "
-        "through the one wrapper _pre_mint_generation_verdict (agent.py); the "
-        "indirect channel (implement_plan -> create_pr) "
-        "does its priced mint one function below its gate, so the guard "
-        "anchors it through the locked consultation-site set rather than by tracing "
-        "dominance across the function boundary"
-    ),
-    subjects=("may_mint_plan", "_pre_mint_generation_verdict"),
-    scanned=scan_all_except("generation_gate.py"),
-    detector=_generation_gate_predicate_detector,
-    # Empty — the sole definition site ``generation_gate.py`` is excluded by
-    # ``scanned``, and a definition anywhere else is a fork, so nothing is exempt.
-    allowlist=frozenset(),
-    # A face that re-defines the predicate outside its owner module: the
-    # ``FunctionDef`` is flagged, so the detector branch runs under the control.
-    synthetic_bypass=(
-        "def may_mint_plan(backlog, theme_fraction, *, threshold):\n"
-        "    return None\n"
-    ),
-    # The sanctioned pattern: consult the shared wrapper without redefining the
-    # predicate — a call, not a ``FunctionDef``, so nothing flags.
-    synthetic_ok=(
-        "def some_new_channel(self):\n"
-        "    verdict = self._pre_mint_generation_verdict()\n"
-        "    return verdict is None\n"
-    ),
-    # The routing checks the guard adds over the sole-definition scan: the predicate
-    # is reached only through the shared wrapper, the set of channels that consult
-    # the wrapper is locked, and the direct priced propose calls live in exactly the
-    # gated scopes. Reuses the ``call_in_set_detector`` factory the salvage entry uses.
-    co_occurrences=(
-        # (a) ``may_mint_plan`` is called from exactly one agent.py scope, the shared
-        # wrapper — a lock-only requirement whose work is the ``expected_scopes``
-        # clamp (trigger == companion, so the companion check is trivially met and
-        # the clamp does the enforcement). No mint site may reach the predicate
-        # except through the wrapper.
-        CoOccurrenceRequirement(
-            name="may_mint_consulted_only_by_verdict_owner",
-            module="agent.py",
-            trigger=call_in_set_detector(frozenset({"may_mint_plan"})),
-            companion=call_in_set_detector(frozenset({"may_mint_plan"})),
-            expected_scopes=frozenset({"_pre_mint_generation_verdict"}),
-            allowlist=frozenset(),
-            message=(
-                "may_mint_plan is the pre-mint admission predicate; it must be called "
-                "from exactly one agent.py scope, the shared wrapper "
-                "_pre_mint_generation_verdict, so no mint site reaches the predicate "
-                "except through that owner (proposal 120). A new call site here forks "
-                "the wrapper — route the mint through _pre_mint_generation_verdict."
-            ),
-        ),
-        # (b) The exact set of channels that consult the authority is curated (again a
-        # lock-only clamp): a new mint channel that consults it, or a channel that
-        # silently drops the consult, forces a reviewed update here.
-        CoOccurrenceRequirement(
-            name="authority_consult_sites_locked",
-            module="loop/self_health.py",
-            trigger=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            companion=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            # Proposal 155 step 4: evolve's consult moved into its zero-SDK
-            # fuel admission, ahead of any session or priced call.
-            expected_scopes=frozenset({"admitted_evolution_fuel"}),
-            allowlist=frozenset(),
-            message=(
-                "The curated set of channels that consult the pre-mint authority "
-                "_pre_mint_generation_verdict is locked to the three self-initiated "
-                "mint channels (evolve's admitted_evolution_fuel, "
-                "_implement_approved_plans, and the "
-                "scope-rejection chain-slicer _slice_scope_rejected_plan); a new mint channel that "
-                "consults it — or a channel that silently drops the consult — forces "
-                "a reviewed update here (proposal 120)."
-            ),
-        ),
-        # (b') The same lock over the mint channels carved into loop/implementation.py.
-        CoOccurrenceRequirement(
-            name="authority_consult_sites_locked_implementation",
-            module="loop/implementation.py",
-            trigger=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            companion=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            expected_scopes=frozenset(
-                {"_implement_approved_plans", "_slice_scope_rejected_plan"},
-            ),
-            allowlist=frozenset(),
-            message=(
-                "The same curated consult-site lock over the two mint channels carved "
-                "out of agent.py into loop/implementation.py (proposal 147): "
-                "_implement_approved_plans and _slice_scope_rejected_plan must each "
-                "consult _pre_mint_generation_verdict, and no other scope there may."
-            ),
-        ),
-        # (c) The direct priced propose calls live in exactly two scopes — ``evolve``
-        # and the scope-rejection chain-slicer ``_slice_scope_rejected_plan``
-        # (proposal 118, Step 6) — each of which also consults the authority in its
-        # own scope: a new un-gated priced-propose site fails the ``expected_scopes``
-        # clamp, and either scope dropping its consult fails the companion check. The
-        # indirect channel does its priced mint one function below its
-        # gate, so it is anchored through the locked consultation-site set above,
-        # not by dominance tracing across the boundary.
-        # (c') evolve_with_fuel's authority sits one function above it, so lock
-        # that edge: every agent.py scope reaching the fuelled planning body must
-        # first take its selection from _admitted_evolution_fuel (proposal 155),
-        # where the WIP and pre-mint gates live. The wrapper _evolve_with_fuel is
-        # the one exempt scope; the clamp keeps a new caller from passing its own
-        # selection past both gates.
-        CoOccurrenceRequirement(
-            name="fuelled_evolve_dominated_by_admission",
-            module="agent.py",
-            trigger=call_in_set_detector(
-                frozenset({"_evolve_with_fuel", "evolve_with_fuel"})
-            ),
-            companion=call_in_set_detector(frozenset({"_admitted_evolution_fuel"})),
-            expected_scopes=frozenset({"evolve", "_phase_evolve", "_evolve_with_fuel"}),
-            allowlist=frozenset({"_evolve_with_fuel"}),
-            message=(
-                "Every agent.py scope that runs the fuelled evolve body "
-                "(_evolve_with_fuel / self_health.evolve_with_fuel) must take its "
-                "selection from _admitted_evolution_fuel in the same scope, which "
-                "runs the WIP-primacy and pre-mint gates (proposal 155); only the "
-                "_evolve_with_fuel wrapper itself is exempt."
-            ),
-        ),
-        CoOccurrenceRequirement(
-            name="priced_propose_dominated_by_authority",
-            module="loop/self_health.py",
-            trigger=call_in_set_detector(
-                frozenset({"propose_plan", "propose_plan_chain"})
-            ),
-            companion=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            # Proposal 155 step 4: evolve_with_fuel is reached only with a
-            # selection admitted_evolution_fuel returned — which consulted the
-            # authority unless the fuel is a red gate, which bypasses it by
-            # design — so its gate sits one function above, like the indirect
-            # channel's.
-            expected_scopes=frozenset({"evolve_with_fuel"}),
-            allowlist=frozenset({"evolve_with_fuel"}),
-            message=(
-                "The priced propose_plan / propose_plan_chain calls live in exactly "
-                "two scopes — evolve and the scope-rejection chain-slicer "
-                "_slice_scope_rejected_plan — each of which also consults the pre-mint "
-                "authority _pre_mint_generation_verdict in its own scope; a new "
-                "un-gated priced-propose site fails the expected_scopes clamp, and "
-                "either scope dropping its consult fails the companion check "
-                "(proposal 120). The indirect channel (implement_plan -> "
-                "create_pr) does its priced mint one "
-                "function below its gate, so it is anchored through "
-                "authority_consult_sites_locked instead."
-            ),
-        ),
-        CoOccurrenceRequirement(
-            name="priced_propose_dominated_by_authority_implementation",
-            module="loop/implementation.py",
-            trigger=call_in_set_detector(
-                frozenset({"propose_plan", "propose_plan_chain"})
-            ),
-            companion=call_in_set_detector(frozenset({"_pre_mint_generation_verdict"})),
-            expected_scopes=frozenset({"_slice_scope_rejected_plan"}),
-            allowlist=frozenset(),
-            message=(
-                "The scope-rejection chain-slicer _slice_scope_rejected_plan, carved "
-                "into loop/implementation.py (proposal 147), is the only priced "
-                "propose site there and must consult _pre_mint_generation_verdict in "
-                "its own scope (proposal 120)."
-            ),
-        ),
     ),
 )
 
@@ -2448,26 +2159,12 @@ _ACTION_GATE_INSTALLATION_GUARD = ChokepointGuard(
     # construction site under ``maestro/`` already installs the gate.
     scanned=scan_all_except(),
     detector=_action_gate_installed_detector,
-    # One exemption (proposal 132): ``_build_contemplation_session_options``
-    # passes ``allowed_tools=<materialize(build_bounded_reflection_tool_set(...))>``,
-    # a runtime-computed list the fail-closed detector cannot read and therefore
-    # assumes may grant ``Bash``. It provably does not: the names come from
-    # ``build_bounded_reflection_tool_set`` → ``build_reflection_tool_set``, which
-    # filters to the ``READ_ONLY_REFLECTION_TOOLS`` inclusion-allowlist — a closed
-    # frozenset that cannot contain ``Bash`` (owned + AST-guarded by the
-    # ``reflection_retrieval`` chokepoint, and pinned read-only by
-    # ``tests/test_reflection_retrieval.py``'s classification tripwire). So this
-    # session grants no shell despite being unreadable here; it needs no #2280
-    # action gate. Every *other* Bash-granting construction site under
-    # ``maestro/`` still installs the gate.
-    #
-    # A second exemption of the same shape (proposal 143):
+    # One exemption (proposal 143):
     # ``EvolutionEngine._build_tree_read_options`` materialises
     # ``tree_retrieval.build_bounded_tree_tool_set``, whose tools are filtered to
     # the closed ``READ_ONLY_TREE_TOOLS`` allowlist (no ``Bash``), and sets
     # ``tools=[]`` so no built-in is reachable.
     allowlist=frozenset({
-        ("agent.py", "_build_contemplation_session_options"),
         ("evolution.py", "_build_tree_read_options"),
     }),
     # The un-gated shape the issue found: Bash granted, no hooks.
@@ -2512,19 +2209,10 @@ _ACTION_GATE_INSTALLATION_GUARD = ChokepointGuard(
 # (``mod.QueryOptions``, ``QO = QueryOptions``) and a ``**`` operand that does
 # not resolve that way are not read.
 UNDECLARED_TOOLSET_BASELINE: dict[tuple[str, str | None], int] = {
-    ("agent.py", "distill_findings"): 1,
     ("agent.py", "rate_limit_idle_probe"): 1,
     ("agent.py", "startup_probe"): 1,
     ("agent.py", "warning_hold_probe"): 1,
-    ("loop/implementation.py", "assess_criteria_outcome"): 1,
-    ("artifact_review.py", "artifact_review"): 1,
-    ("consciousness.py", None): 1,
-    ("consciousness.py", "update_self_model"): 1,
-    ("evolution.py", "curate_pending_plans"): 1,
-    ("evolution.py", "propose_plan"): 1,
-    ("evolution.py", "propose_plan_chain"): 1,
     ("evolution.py", "rejection_classifier"): 1,
-    ("loop/task_generation.py", "generate_task"): 1,
     ("planner.py", "planner"): 1,
     ("planner.py", "replan"): 1,
 }
@@ -2613,98 +2301,6 @@ def undeclared_toolset_sites(
         )
         sites[(module, caller)] += 1
     return sites
-
-
-# ── Calibration-verdict-authority sole-owner chokepoint (proposal 129) ─────────
-#
-# ``maestro/self_calibration.py`` is the single owner of *what verdict the
-# reflection ledger records*: ``author_reflection_verdict`` (the decider) and its
-# frozen return ``AuthoredVerdict`` are defined there and nowhere else, so no rival
-# module can fork the measured-vs-narrated authorship. Scoped to re-*definition*,
-# not consumption — ``agent.contemplate`` calls the author to score its bets, which
-# is a consumer, not a fork. The co-occurrence clamp then pins the ledger writer:
-# every ``agent.py`` scope calling ``record_reflection_verdict`` must also call
-# ``author_reflection_verdict``, locked to ``contemplate``, so a new verdict-writing
-# site cannot silently persist a self-graded verdict that bypassed the oracle.
-# Mirrors the single-definition archetype :func:`_frame_discharge_detector`;
-# imports and calls of either symbol are consumers, never forks, and never flagged.
-def _calibration_verdict_authority_detector(node: ast.AST) -> str | None:
-    """Return a fork label when *node* re-defines the calibration-authority owner.
-
-    A fork is an :class:`ast.FunctionDef`/:class:`ast.AsyncFunctionDef` named
-    ``author_reflection_verdict`` or an :class:`ast.ClassDef` named
-    ``AuthoredVerdict`` — the two symbols that decide what verdict the reflection
-    ledger records. Every other node returns ``None``: a mere import, call, or
-    reference of either symbol is a consumer, not a fork. Mirrors
-    :func:`_frame_discharge_detector`.
-    """
-    if (
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "author_reflection_verdict"
-    ):
-        return "author_reflection_verdict re-definition"
-    if isinstance(node, ast.ClassDef) and node.name == "AuthoredVerdict":
-        return "AuthoredVerdict re-definition"
-    return None
-
-
-_CALIBRATION_VERDICT_AUTHORITY_GUARD = ChokepointGuard(
-    name="calibration_verdict_authority",
-    provenance=(
-        "proposal 129 — author_reflection_verdict / AuthoredVerdict are defined "
-        "only in self_calibration.py, so no rival definition can fork the decider "
-        "of what verdict the reflection ledger records; scoped to re-definition not "
-        "consumption, so agent.contemplate consuming the owner is a consumer, not a "
-        "rival. The co-occurrence clamp pins record_reflection_verdict to the one "
-        "scope (contemplate) that also authors through the oracle, so a new "
-        "verdict-writing site cannot bypass the author"
-    ),
-    subjects=("author_reflection_verdict", "AuthoredVerdict"),
-    scanned=scan_all_except("self_calibration.py"),
-    detector=_calibration_verdict_authority_detector,
-    # Empty — the sole definition site ``self_calibration.py`` is excluded by
-    # ``scanned``, and a definition anywhere else is a fork, so nothing is exempt.
-    allowlist=frozenset(),
-    # A face that re-defines both owner symbols outside the owner module: the
-    # ``ClassDef`` and the ``FunctionDef`` each flag, so both detector branches run.
-    synthetic_bypass=(
-        "class AuthoredVerdict:\n"
-        "    pass\n"
-        "\n"
-        "def author_reflection_verdict(score, self_grade):\n"
-        "    return None\n"
-    ),
-    # The sanctioned pattern: consult the owner without redefining it — a call, not
-    # a ``FunctionDef`` / ``ClassDef``, so nothing flags.
-    synthetic_ok=(
-        "def consult(score, grade):\n"
-        "    return author_reflection_verdict(score, grade)\n"
-    ),
-    co_occurrences=(
-        # Every loop/contemplation.py scope that writes a reflection verdict must also author it
-        # through the oracle — the trigger (record_reflection_verdict) must co-occur
-        # with the companion (author_reflection_verdict), and the scope set is
-        # clamped to ``contemplate`` so a new verdict-writing site forces a reviewed
-        # update here rather than silently persisting a self-graded verdict.
-        CoOccurrenceRequirement(
-            name="reflection_verdict_authored_by_oracle",
-            module="loop/contemplation.py",
-            trigger=call_in_set_detector(frozenset({"record_reflection_verdict"})),
-            companion=call_in_set_detector(
-                frozenset({"author_reflection_verdict"})
-            ),
-            expected_scopes=frozenset({"contemplate"}),
-            allowlist=frozenset(),
-            message=(
-                "record_reflection_verdict must be called only from contemplate, "
-                "which also authors the verdict through author_reflection_verdict "
-                "(proposal 129). A new verdict-writing scope bypasses the oracle — "
-                "route it through author_reflection_verdict, or update the clamp "
-                "here with a justifying comment."
-            ),
-        ),
-    ),
-)
 
 
 # ── Gate-observation sole-owner chokepoint (proposal 124) ─────────────────────
@@ -2844,113 +2440,6 @@ _GATE_TERMINAL_GUARD = ChokepointGuard(
 )
 
 
-# ── Reflection-retrieval surface chokepoint (proposal 132) ────────────────────
-#
-# ``reflection_retrieval.py`` is the sole owner of the bounded read-only
-# retrieval surface's policy: the ``READ_ONLY_REFLECTION_TOOLS`` allowlist, the
-# ``MUTATING_INTROSPECTION_TOOLS`` exclusions, and the single
-# ``build_reflection_tool_set`` constructor that filters the introspection
-# registry to its read-only members. A rival frozenset re-assignment or a second
-# constructor anywhere else would fork the allowlist — exactly the "read-only by
-# construction" property a single owner protects. The ``module_purity`` entry
-# pins the owner as a leaf that reaches no SDK seam (no ``maestro.sdk`` import,
-# no ``query`` / ``query_on_session`` / ``create_session`` / ``QueryOptions``
-# reference) — the structural form of "cannot push, merge, or write".
-_REFLECTION_RETRIEVAL_VOCAB_ASSIGNS: frozenset[str] = frozenset(
-    {"READ_ONLY_REFLECTION_TOOLS", "MUTATING_INTROSPECTION_TOOLS"},
-)
-
-
-def _reflection_retrieval_definition_detector(node: ast.AST) -> str | None:
-    """Return a message when *node* re-defines the reflection-retrieval vocabulary.
-
-    Two node shapes carry a fork: an
-    :class:`ast.FunctionDef`/:class:`ast.AsyncFunctionDef` named
-    ``build_reflection_tool_set`` (the sole constructor), or an
-    :class:`ast.Assign`/:class:`ast.AnnAssign` whose target is a bare
-    :class:`ast.Name` in :data:`_REFLECTION_RETRIEVAL_VOCAB_ASSIGNS` (the
-    ``READ_ONLY_REFLECTION_TOOLS`` / ``MUTATING_INTROSPECTION_TOOLS`` frozensets).
-    Every other node (an import, a call, a read of the symbols) is a consumer, not
-    a fork. Mirrors :func:`_plan_grounding_definition_detector`, extended to the
-    module-level constant assignment the owner's allowlist vocabulary lives in.
-    """
-    if (
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "build_reflection_tool_set"
-    ):
-        return "reflection-retrieval vocabulary re-definition (build_reflection_tool_set)"
-    if isinstance(node, ast.Assign):
-        for target in node.targets:
-            if (
-                isinstance(target, ast.Name)
-                and target.id in _REFLECTION_RETRIEVAL_VOCAB_ASSIGNS
-            ):
-                return f"reflection-retrieval vocabulary re-definition ({target.id})"
-    if (
-        isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and node.target.id in _REFLECTION_RETRIEVAL_VOCAB_ASSIGNS
-    ):
-        return f"reflection-retrieval vocabulary re-definition ({node.target.id})"
-    return None
-
-
-_REFLECTION_RETRIEVAL_GUARD = ChokepointGuard(
-    name="reflection_retrieval",
-    provenance=(
-        "proposal 132 — reflection_retrieval.py is the sole owner of the bounded "
-        "read-only reflection retrieval surface's policy (READ_ONLY_REFLECTION_TOOLS, "
-        "MUTATING_INTROSPECTION_TOOLS, build_reflection_tool_set); no rival definition "
-        "may fork the allowlist, and the owner reaches no SDK seam"
-    ),
-    subjects=(
-        "READ_ONLY_REFLECTION_TOOLS",
-        "MUTATING_INTROSPECTION_TOOLS",
-        "build_reflection_tool_set",
-    ),
-    scanned=scan_all_except("reflection_retrieval.py"),
-    detector=_reflection_retrieval_definition_detector,
-    # Empty — the sole definition site ``reflection_retrieval.py`` is excluded by
-    # ``scanned``, and a definition anywhere else is a fork, so nothing is exempt.
-    allowlist=frozenset(),
-    # A face that re-assigns one allowlist frozenset and re-defines the
-    # constructor outside the owner module: the ``Assign`` and the ``FunctionDef``
-    # are each flagged, so both detector branches execute under the negative
-    # control.
-    synthetic_bypass=(
-        "READ_ONLY_REFLECTION_TOOLS = frozenset({'read_journal'})\n"
-        "\n"
-        "def build_reflection_tool_set(registry):\n"
-        "    return registry\n"
-    ),
-    # The sanctioned pattern: consult the owner's constructor without redefining
-    # it — a call, not a ``FunctionDef`` or an allowlist assignment, so nothing
-    # flags.
-    synthetic_ok=(
-        "def wire(self, registry):\n"
-        "    return reflection_retrieval.build_reflection_tool_set(registry)\n"
-    ),
-    # The owner is a pure leaf: it must never import from the SDK home nor name a
-    # session/query primitive — "read-only by construction, cannot push, merge, or
-    # write" expressed structurally.
-    module_purity=(
-        ModulePurity(
-            name="reflection_retrieval_is_a_leaf_off_the_sdk",
-            module="reflection_retrieval.py",
-            forbidden_import_prefix="maestro.sdk",
-            forbidden_names=frozenset(
-                {"query", "query_on_session", "create_session", "QueryOptions"}
-            ),
-            message=(
-                "maestro/reflection_retrieval.py must not import from maestro.sdk "
-                "nor name a session/query primitive — it owns a read-only retrieval "
-                "policy and reaches no SDK seam (proposal 132)."
-            ),
-        ),
-    ),
-)
-
-
 # ── Tree-retrieval chokepoint (proposal 143) ─────────────────────────────────
 #
 # ``tree_retrieval.py`` is the sole owner of confined, read-only source-tree
@@ -2984,7 +2473,7 @@ def _tree_retrieval_definition_detector(node: ast.AST) -> str | None:
 
     Flags a function or ``TreeView`` class named after one of the owner's public
     readers, or an assignment to one of its allowlist/deny-set constants. Mirrors
-    :func:`_reflection_retrieval_definition_detector`.
+    the other sole-owner definition detectors.
     """
     if (
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -3073,29 +2562,21 @@ _TREE_RETRIEVAL_GUARD = ChokepointGuard(
 # ── Reality-inventory chokepoint (proposal 136) ─────────────────────────────────
 #
 # ``maestro/reality_inventory.py`` is the sole owner of the generator's ground
-# truth — the shipped-capability / measured-problem derivation — and of the
-# deterministic ``clear_mint`` verdict. A rival module re-deriving "what ships"
-# with its own registry walk would give the question two answers, the failure
-# mode the inventory exists to end. The guard nests inside ``tree_retrieval``
-# (the inventory derives the sets; ``tree_retrieval`` performs the reads) and
-# duplicates none of it. ``submit_for_review`` must consult ``clear_mint`` in
-# every scope that notifies the human; ``promote_slice`` is exempt because it
-# re-opens an already-vetted slice, reusing only the notify tail. (The pre-mint
-# reflect-intent arm was deleted with reflect, proposal 155 step 4.) The
-# ``Problem`` row class is
+# truth — the shipped-capability / measured-problem derivation. A rival module
+# re-deriving "what ships" with its own registry walk would give the question
+# two answers, the failure mode the inventory exists to end. The guard nests
+# inside ``tree_retrieval`` (the inventory derives the sets; ``tree_retrieval``
+# performs the reads) and duplicates none of it. The ``Problem`` row class is
 # deliberately not a subject: it is a data row, not a derivation, and so generic
 # a name would false-positive on any unrelated ``class Problem`` in the package.
 _REALITY_INVENTORY_DEFS: frozenset[str] = frozenset(
     {
         "RealityInventory",
-        "MintClearance",
         "InventorySources",
         "build_reality_inventory",
         "collect_inventory_sources",
         "load_reality_inventory",
-        "clear_mint",
         "read_shipped_cli_surface",
-        "declares_cli_capability",
     },
 )
 
@@ -3137,29 +2618,26 @@ _REALITY_INVENTORY_GUARD = ChokepointGuard(
     name="reality_inventory",
     provenance=(
         "proposal 136 — reality_inventory.py is the sole owner of the "
-        "shipped-capability / measured-problem derivation and the mint clearance "
-        "(clear_mint), and submit_for_review notifies the human for review only "
-        "after clearing the plan against it"
+        "shipped-capability / measured-problem derivation"
     ),
     subjects=tuple(sorted(_REALITY_INVENTORY_DEFS)),
     scanned=scan_all_except("reality_inventory.py"),
     detector=_reality_inventory_definition_detector,
     # Empty — the sole definition site is excluded by ``scanned``.
     allowlist=frozenset(),
-    # A rival inventory class and a rival clearance function: both detector
+    # A rival inventory class and a rival builder function: both detector
     # branches execute under the negative control.
     synthetic_bypass=(
         "class RealityInventory:\n"
         "    shipped: frozenset[str]\n"
         "\n"
-        "def clear_mint(inventory, plan):\n"
+        "def build_reality_inventory(sources):\n"
         "    return None\n"
     ),
-    # The sanctioned pattern: consult the owner's clearance without redefining it.
+    # The sanctioned pattern: consult the owner without redefining it.
     synthetic_ok=(
-        "def guard(self, plan):\n"
-        "    clearance = reality_inventory.clear_mint(inventory, plan)\n"
-        "    return clearance.cleared\n"
+        "def guard(config, memory):\n"
+        "    return reality_inventory.load_reality_inventory(config, memory)\n"
     ),
     module_purity=(
         _reality_inventory_purity(
@@ -3176,14 +2654,14 @@ _REALITY_INVENTORY_GUARD = ChokepointGuard(
         ),
         _reality_inventory_purity(
             "evolution.py",
-            "maestro.task_gates",
-            frozenset({"GATE_CHAIN", "RULE_AUTHORITY"}),
+            "maestro.loop.pr_remediation",
+            frozenset({"_DEQUEUE_GATE_TABLE", "gate_order"}),
             "the generation site may not re-walk a registry the inventory composes",
         ),
         _reality_inventory_purity(
             "evolution_submission.py",
-            "maestro.task_gates",
-            frozenset({"GATE_CHAIN", "RULE_AUTHORITY"}),
+            "maestro.loop.pr_remediation",
+            frozenset({"_DEQUEUE_GATE_TABLE", "gate_order"}),
             "the generation site may not re-walk a registry the inventory composes",
         ),
         _reality_inventory_purity(
@@ -3211,38 +2689,7 @@ _REALITY_INVENTORY_GUARD = ChokepointGuard(
             "the generation site may not re-walk a registry the inventory composes",
         ),
     ),
-    co_occurrences=(
-        CoOccurrenceRequirement(
-            name="notify_dominated_by_reality_clearance",
-            module="evolution.py",
-            trigger=call_in_set_detector(frozenset({"notify_plan_for_review"})),
-            companion=call_in_set_detector(frozenset({"clear_mint"})),
-            expected_scopes=frozenset({"promote_slice"}),
-            allowlist=frozenset({"promote_slice"}),
-            message=(
-                "submit_for_review notifies the human for review only after "
-                "clearing the plan against the reality inventory (proposal 136): "
-                "every evolution.py scope that calls notify_plan_for_review must "
-                "also call reality_inventory.clear_mint in that scope. "
-                "promote_slice is exempt — it re-opens an already-vetted chain "
-                "slice, reusing only the notify tail. A new notify site that skips "
-                "the clearance forks the notify-after-clear contract."
-            ),
-        ),
-        CoOccurrenceRequirement(
-            name="notify_dominated_by_reality_clearance_door",
-            module="evolution_submission.py",
-            trigger=call_in_set_detector(frozenset({"notify_plan_for_review"})),
-            companion=call_in_set_detector(frozenset({"clear_mint"})),
-            expected_scopes=frozenset({"submit_for_review"}),
-            allowlist=frozenset(),
-            message=(
-                "submit_for_review (split into evolution_submission.py, proposal "
-                "147) notifies the human for review only after clearing the plan against the reality inventory (clear_mint); a new "
-                "notify site in the submission door that skips it forks the contract."
-            ),
-        ),
-    ),
+    co_occurrences=(),
 )
 
 
@@ -3490,7 +2937,7 @@ _STANDDOWN_VALIDITY_GUARD = ChokepointGuard(
     # assignment binding a protected name, so nothing flags.
     synthetic_ok=(
         "def sanctioned(claims, owed_acts):\n"
-        "    refuted = measure_contradicted_standdowns(claims, owed_acts)\n"
+        "    refuted = dict(claims)\n"
         "    if assess_standdown_validity(None, None) is StanddownValidity.REFUTED:\n"
         "        return refuted\n"
         "    return {}\n"
@@ -3530,7 +2977,6 @@ _STANDDOWN_VALIDITY_GUARD = ChokepointGuard(
         ),
     ),
 )
-
 
 
 def _standdown_release_detector(node: ast.AST) -> str | None:
@@ -3878,7 +3324,7 @@ _OWED_ACT_GUARD = ChokepointGuard(
 # ``MaestroAgent._process_messages`` enqueues instructions and routes blocked-plan
 # replies before marking them read. A display tool that marks what it shows
 # silently drops the message from that ingestion, so no other scope may call
-# ``mark_read`` / ``mark_read_many``. ``messaging.py`` defines the methods and is
+# ``mark_read_many``. ``messaging.py`` defines the method and is
 # excluded wholesale.
 _MESSAGE_INGESTION_GUARD = ChokepointGuard(
     name="message_ingestion",
@@ -3886,9 +3332,9 @@ _MESSAGE_INGESTION_GUARD = ChokepointGuard(
         "issue #4020 — MaestroAgent._process_messages is the sole writer of "
         "Message.read; display tools read without consuming"
     ),
-    subjects=("mark_read", "mark_read_many", "_process_messages"),
+    subjects=("mark_read_many", "_process_messages"),
     scanned=scan_all_except("messaging.py"),
-    detector=call_in_set_detector(frozenset({"mark_read", "mark_read_many"})),
+    detector=call_in_set_detector(frozenset({"mark_read_many"})),
     allowlist=frozenset({("agent.py", "_process_messages")}),
     # A display tool that consumes what it shows.
     synthetic_bypass=(
@@ -4182,7 +3628,6 @@ CHOKEPOINT_GUARDS: list[ChokepointGuard] = [
     _MERGE_TRUTH_GUARD,
     _CI_TRUTH_GUARD,
     _PUSH_PERMISSION_GUARD,
-    _WIP_PRIMACY_GUARD,
     _WIP_DEFINITION_GUARD,
     _LIVE_WORK_GUARD,
     _SETTLEMENT_RECORD_GUARD,
@@ -4197,13 +3642,10 @@ CHOKEPOINT_GUARDS: list[ChokepointGuard] = [
     _RETIRED_LANDING_BINDS_GUARD,
     _FRAME_DISCHARGE_GUARD,
     _NEXT_ELIGIBLE_SLICE_GUARD,
-    _GENERATION_AUTHORITY_GUARD,
     _PLAN_GROUNDING_GUARD,
     _ACTION_GATE_INSTALLATION_GUARD,
-    _CALIBRATION_VERDICT_AUTHORITY_GUARD,
     _GATE_OBSERVATION_GUARD,
     _GATE_TERMINAL_GUARD,
-    _REFLECTION_RETRIEVAL_GUARD,
     _TREE_RETRIEVAL_GUARD,
     _REALITY_INVENTORY_GUARD,
     _ATTEMPT_DISPOSITION_GUARD,
@@ -4421,12 +3863,931 @@ _REVENUE_CHARTER = RetiredConcept(
     exempt_literal_sites=(),
 )
 
+_SDK_SEAM_CANARIES = RetiredConcept(
+    name="sdk_seam_canaries",
+    provenance=(
+        "proposal 161 step 4 — single-use evolution calls (139), call-policy "
+        "resolution (140) and enforced tool surfaces (142) collapsed to "
+        "unconditional"
+    ),
+    identifiers=frozenset({
+        "sdk_single_use_evolution_calls_enabled",
+        "sdk_call_policy_resolution_enabled",
+        "sdk_enforced_tool_surface_enabled",
+        "configure_call_policy_resolution",
+        "configure_enforced_tool_surface",
+        "_call_policy_resolution_enabled",
+        "_enforced_tool_surface_config",
+    }),
+    keyword_args=frozenset({
+        "single_use_evolution_calls_enabled",
+        "call_policy_resolution_enabled",
+        "enforced_tool_surface_enabled",
+    }),
+    literals=frozenset(),
+    prose=(
+        "single_use_evolution_calls_enabled",
+        "call_policy_resolution_enabled",
+        "enforced_tool_surface_enabled",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_IDENTITY_PROSE_SLABS = RetiredConcept(
+    name="identity_prose_slabs",
+    provenance=(
+        "proposal 170 step 1 — the stable/volatile identity slabs built from "
+        "the self-model were replaced by the static IDENTITY_SLAB"
+    ),
+    identifiers=frozenset({
+        "_stable_identity_block",
+        "_volatile_identity_block",
+        "_IDENTITY_CLOSING",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset(),
+    prose=("self-sustaining agent", "alive_since"),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_CONSCIOUS_WORKSPACE = RetiredConcept(
+    name="conscious_workspace",
+    provenance=(
+        "proposal 169 step 3 — the conscious-access workspace, its CLIs and the "
+        "undefined-coinage sensor were retired"
+    ),
+    identifiers=frozenset({
+        "AttentionSchema",
+        "BroadcastReceipt",
+        "CONSCIOUSNESS_CRITERIA",
+        "ConsciousEpisode",
+        "ConsciousEpisodeBackend",
+        "ConsciousMoment",
+        "ConsciousnessCriterion",
+        "JsonlConsciousEpisodeLedger",
+        "SqliteConsciousEpisodeLedger",
+        "WorkspaceItem",
+        "_CONSCIOUS_PERMISSION_SUMMARY",
+        "_UNDEFINED_COINAGE_JOURNAL_WINDOW",
+        "_UNDEFINED_COINAGE_MIN_FREQUENCY",
+        "_WORKSPACE_CITATION_PROMPT",
+        "_WORKSPACE_ITEM_IDS_SCHEMA_PROPERTY",
+        "_active_broadcast_receipts",
+        "_active_cited_plan_ids",
+        "_active_cited_task_ids",
+        "_active_conscious_moment",
+        "_active_conscious_moment_id",
+        "_broadcast_moment_prefix",
+        "_build_conscious_episode_backend",
+        "_build_loop_conscious_episode_backend",
+        "_clean_workspace_item_ids",
+        "_consciousness_reading",
+        "_deliver_moment_to_consumer",
+        "_finalize_conscious_episode",
+        "_format_consciousness_reading",
+        "_lexicon_print_undefined",
+        "_measure_claim_grounding",
+        "_pending_crash_gap",
+        "_phase_attend",
+        "_resolve_active_moment",
+        "assemble_moment",
+        "audit_undefined_coinage_directive_enabled",
+        "audit_undefined_coinage_display_enabled",
+        "build_access_profile",
+        "check_undefined_coinage_directive",
+        "cmd_consciousness_report",
+        "cmd_workspace_counterfactual",
+        "conscious_workspace",
+        "conscious_workspace_broadcast_enabled",
+        "conscious_workspace_observe_enabled",
+        "consciousness_eval",
+        "counterfactual_probe",
+        "declare_blind_spots",
+        "format_undefined_coinage_summary",
+        "gather_candidates",
+        "measure_undefined_coinages",
+        "read_active_conscious_moment_id",
+        "read_conscious_access_profile",
+        "read_conscious_moment",
+        "render_active_moment",
+        "undefined_coinage_context",
+        "validate_citation",
+        "workspace_candidates",
+    }),
+    keyword_args=frozenset({
+        "admitted_item_ids",
+        "conscious_episodes",
+        "workspace_item_ids",
+        "workspace_moment",
+        "workspace_moment_id",
+    }),
+    literals=frozenset({
+        "active_conscious_moment_id",
+        "attend",
+        "consciousness-report",
+        "undefined_coinage_directive_enabled",
+        "undefined_coinage_display_enabled",
+        "workspace-counterfactual",
+        "workspace_counterfactual",
+    }),
+    prose=(
+        "conscious-access", "undefined-coinage", "global-workspace", "conscious moment",
+        "conscious-moment", "attention-schema", "causal-reach", "interventional-sensitivity",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_REFLECTION = RetiredConcept(
+    name="reflection",
+    provenance="proposal 169 step 2 — the priced reflection loop was deleted with every sensor, ledger and self-claim rule only it reached",
+    identifiers=frozenset({
+        "FINDINGS_DISTILLATION_PROMPT",
+        "REFLECTION_READ_ONLY",
+        "_SESSION_SLOT_PHASES",
+        "_append_archive_entries",
+        "_build_contemplation_session_options",
+        "_get_or_create_session",
+        "_grounded_reflection_active",
+        "_is_compound_item",
+        "_iter_message_context",
+        "_iter_reflection",
+        "_iter_session_a_id",
+        "_phase_contemplate",
+        "_session_a",
+        "audit_calibration_verdict_authority_enabled",
+        "audit_closed_reference_enabled",
+        "audit_costume_display_enabled",
+        "audit_evidence_bound_claims_enabled",
+        "audit_flag_horizon_display_enabled",
+        "audit_reality_refutation_display_enabled",
+        "audit_reality_refutation_enabled",
+        "audit_reality_refutation_threshold",
+        "audit_refutation_accountability_enabled",
+        "audit_refutation_rejection_cycles",
+        "audit_self_calibration_enabled",
+        "audit_split_due_sensor_enabled",
+        "audit_ungrounded_closure_enabled",
+        "build_bounded_reflection_tool_set",
+        "claim_evidence",
+        "claim_key",
+        "cmd_contemplate",
+        "cmd_list_limitations",
+        "cmd_measure_fork_authorship",
+        "concept_key",
+        "contemplate",
+        "contemplation_session",
+        "distill_findings",
+        "events_by_date_range",
+        "fork_authorship",
+        "generative_debt_threshold",
+        "get_issue_state",
+        "get_iteration_starts",
+        "get_recent_narrative",
+        "grounded_reflection_enabled",
+        "introspect",
+        "json_complete_tool_loop_safe",
+        "kept_task_branches_limitation_key",
+        "known_state",
+        "limitation_question_candidate",
+        "load_archived_items",
+        "loop_contemplate_every",
+        "loop_restatement_concept_key_enabled",
+        "question_eviction",
+        "reflection_retrieval",
+        "rejection_self_model_session",
+        "retire_unlanded_limitations_enabled",
+        "self_model_external_anchor_enabled",
+        "split_cap_eviction",
+        "stale_repeat_bet_guard_enabled",
+        "surface_limitations_as_questions",
+        "surprise_count",
+        "update_self_model",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({
+        "list-limitations",
+        "measure-fork-authorship",
+        "reflection_read_only",
+        "session_a_id",
+    }),
+    prose=(),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(
+        ("cost_tracking.py", "introspect", "historic CALLER_GROUPS / RETIRED_CALLERS row"),
+        ("cost_tracking.py", "update_self_model", "historic CALLER_GROUPS / RETIRED_CALLERS row"),
+        ("cost_tracking.py", "contemplation_session", "historic CALLER_GROUPS / RETIRED_CALLERS row"),
+        ("cost_tracking.py", "distill_findings", "historic CALLER_GROUPS / RETIRED_CALLERS row"),
+        ("cost_tracking.py", "rejection_self_model_session", "historic CALLER_GROUPS / RETIRED_CALLERS row"),
+        ("cost_tracking.py", "contemplate", "LEAK_FENCE test-caller marker"),
+        ("loop/iteration.py", "contemplate", "legacy lifecycle resume-cursor successor map"),
+        ("dashboard/public_schemas.py", "surprise_count", "retired-field drift set"),
+    ),
+)
+
+_SELF_CALIBRATION = RetiredConcept(
+    name="self_calibration",
+    provenance="proposal 169 step 2 — the priced reflection loop was deleted with every sensor, ledger and self-claim rule only it reached",
+    identifiers=frozenset({
+        "CALIBRATION_VERDICT_AUTHORITY_GATE",
+        "CalibrationEvidence",
+        "LossProbe",
+        "author_reflection_verdict",
+        "build_calibration_evidence",
+        "format_narration_conversion_summary",
+        "format_self_calibration_summary",
+        "load_open_reflection_bets",
+        "load_scored_reflection_bets",
+        "measure_narration_conversion",
+        "measure_self_calibration",
+        "parse_loss_condition",
+        "record_reflection_prediction",
+        "record_reflection_verdict",
+        "score_loss_condition",
+        "self_calibration",
+        "stale_repeat_introspect_kwargs",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset(),
+    prose=(),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+_SELF_CLAIM_RULES = RetiredConcept(
+    name="self_claim_rules",
+    provenance="proposal 169 step 2 — the priced reflection loop was deleted with every sensor, ledger and self-claim rule only it reached",
+    identifiers=frozenset({
+        "REALITY_REFUTED",
+        "RefutationRejection",
+        "check_closed_reference_claim",
+        "check_kept_task_not_promoted",
+        "check_repeated_error_without_limitation",
+        "check_repeated_target_attempt",
+        "check_stability_claim_vs_failure_streak",
+        "check_stale_self_model_entry",
+        "check_stalled_question",
+        "check_success_claim_vs_rate",
+        "check_unbound_capability_claim",
+        "check_ungrounded_question_closure",
+        "deliver_reality_refutation",
+        "format_reality_refutation_summary",
+        "is_grounded_closure",
+        "measure_contradicted_standdowns",
+        "measure_reality_refutation",
+        "measure_refutation_rejections",
+        "measure_refuted_standdowns",
+        "mechanical_fact_rules",
+        "resolve_closed_refs",
+        "run_all_checks",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({"reality-refuted"}),
+    prose=(),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+_REFLECTION_SENSORS = RetiredConcept(
+    name="reflection_sensors",
+    provenance="proposal 169 step 2 — the priced reflection loop was deleted with every sensor, ledger and self-claim rule only it reached",
+    identifiers=frozenset({
+        "SensorReading",
+        "build_sensor_readings",
+        "find_horizons_within",
+        "format_base_advance_races",
+        "format_dead_on_arrival_mints_summary",
+        "format_flag_horizon_summary",
+        "format_lap_delivery_split",
+        "format_measurement_costume_summary",
+        "format_multi_pr_rollout_summary",
+        "format_owned_net_delta_summary",
+        "format_split_due_summary",
+        "format_terminal_deeds_summary",
+        "format_ungrounded_rate_summary",
+        "handoff_relapse_block",
+        "record_owned_backlog_once",
+        "split_due_readback",
+        "throttle_residency",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset(),
+    prose=(),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_SELF_DIRECTED_GENERATION = RetiredConcept(
+    name="self_directed_generation",
+    provenance=(
+        "proposal 169 step 4 (r3): the generate_task phase, its curator, the "
+        "task-gate registry, the cost gate, the criteria-anchored outcome "
+        "override and the task-premise ledger were deleted; self-directed "
+        "generation off in production since 2026-08-18"
+    ),
+    identifiers=frozenset({
+        "TaskGenerator",
+        "generate_task",
+        "_phase_generate_task",
+        "_task_generator",
+        "GATE_CHAIN",
+        "run_gate_chain",
+        "TaskGate",
+        "GateContext",
+        "GateOutcome",
+        "GateKind",
+        "CONTENT_GATE_ORDER",
+        "content_gate_order",
+        "drop_failed_branch_head",
+        "failed_branch_target_named",
+        "_format_prior_task_context",
+        "investigation_observable_gate",
+        "check_untouched_first_target",
+        "check_task_cost_risk",
+        "_vet_goal_content",
+        "rebase_curated_queue",
+        "_check_issue_preconditions",
+        "_assess_criteria_outcome",
+        "_CRITERION_VERDICT_RE",
+        "_CRITERION_VERDICT_EVIDENCE_RE",
+        "_CRITERION_VERDICT_FIELD_MAX_CHARS",
+        "criteria_verdicts",
+        "CRITERIA_ASSESSMENT_PROMPT",
+        "TASK_GENERATION_PROMPT",
+        "TASK_GENERATION_PROMPT_EXTERNAL",
+        "select_task_generation_prompt",
+        "sort_queue_oldest_bugs_first",
+        "_min_issue_number",
+        "_clean_acceptance_criteria",
+        "PremiseObservation",
+        "PremiseReport",
+        "PremiseBackend",
+        "JsonlPremiseLedger",
+        "SqlitePremiseLedger",
+        "log_premise_observation",
+        "measure_premise_accuracy",
+        "load_all_premise_observations",
+        "cmd_list_gates",
+        "_build_premise_backend",
+        "sweep_expired_pending_plans",
+        "self_directed_tasks_enabled",
+        "task_queue_max",
+        "task_framing",
+        "work_task_framing",
+        "phantom_premise_gate_enabled",
+        "format_known_state_summary",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({
+        "task_generation_session",
+        "assess_criteria_outcome",
+        "task_generation",
+        "list-gates",
+        "premise_observations",
+    }),
+    prose=("task-gate registry",),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(
+        ("cost_tracking.py", "generate_task", "retired-caller cost roll-up"),
+        ("cost_tracking.py", "task_generation_session", "retired-caller cost roll-up"),
+        ("cost_tracking.py", "assess_criteria_outcome", "retired-caller cost roll-up"),
+        ("loop/iteration.py", "generate_task", "legacy lifecycle resume-cursor successor map"),
+    ),
+)
+
+
+_DIRECTIVE_SLOT = RetiredConcept(
+    name="directive_slot",
+    provenance=(
+        "proposal 169 step 5 (r3b): SelfModel.next_task_directive, its bridges, "
+        "the dropped-directive ledger and the obsolete-directive actuator were "
+        "deleted once self-directed generation, the slot's only consumer, was gone"
+    ),
+    identifiers=frozenset({
+        "next_task_directive",
+        "MAX_DIRECTIVE_CHARS",
+        "offer_directive",
+        "replay_dropped_directive",
+        "DirectiveGrounding",
+        "DroppedDirective",
+        "DroppedDirectiveBackend",
+        "JsonlDroppedDirectiveLedger",
+        "SqliteDroppedDirectiveLedger",
+        "load_all_dropped_directives",
+        "actuate_obsolete_directive",
+        "fire_directive_named_obsolete",
+        "DirectiveObsoleteKind",
+        "DirectiveObsoleteOutcome",
+        "finding_to_directive",
+        "truncate_directive",
+        "split_due_directive",
+        "split_due_directive_readback",
+        "apply_merge_clean_promotion_directive",
+        "environment_repair_directive",
+        "GENERATION_STANDDOWN_DIRECTIVE",
+        "_GENERATION_ADMISSION_DIRECTIVE",
+        "_OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE",
+        "_OPEN_THE_RED_GATE_DIRECTIVE",
+        "_SELF_COMMITTED_FIRE_OR_CLOSE_DIRECTIVE",
+        "_INHERITED_BASE_REPAIR_DIRECTIVE",
+        "measure_directive_compliance",
+        "format_directive_compliance_summary",
+        "DIRECTIVE_GATE_TYPES",
+        "dropped_directive_replay_enabled",
+        "loop_obsolete_directive_actuator_enabled",
+        "audit_split_due_directive_enabled",
+        "branch_promotion_pressure_enabled",
+    }),
+    keyword_args=frozenset({
+        "dropped_directives",
+        "obsolete_directive_actuator_enabled",
+        "split_due_directive_enabled",
+        "undefined_coinage_directive_enabled",
+    }),
+    literals=frozenset({
+        "dropped_directives.jsonl",
+        "audit_directive_bridge",
+        "obsolete_directive_actuator",
+        "rule_14_pr_less",
+        "dropped_directive_replay",
+        "undefined_coinage_directive",
+    }),
+    prose=(
+        "next_task_directive",
+        "directive_ledger",
+        "dropped directive",
+        "dropped-directive",
+        "dropped_directive",
+        "directive bridge",
+        "directive slot",
+        "fire-or-close directive",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+_PUBLICATION = RetiredConcept(
+    name="publication",
+    provenance=(
+        "proposal 169 step 6 (r4): the artifact-review phase, the publication "
+        "proposal ledger, its dashboard and Telegram approval surfaces and the "
+        "public-repo executor were deleted; the pipeline never published"
+    ),
+    identifiers=frozenset({
+        "ArtifactReviewer",
+        "ArtifactReview",
+        "ARTIFACT_REVIEW_PROMPT",
+        "Publisher",
+        "PublicationBlockedError",
+        "PublicationFailedError",
+        "_PublishContext",
+        "PublicationProposal",
+        "DuplicateProposalError",
+        "FINISHED_PUBLICATION_STATUSES",
+        "ProposalStatus",
+        "VALID_PROPOSAL_STATUSES",
+        "RejectRequest",
+        "PublicationNotFoundError",
+        "PublicationNotPendingError",
+        "approve_publication_action",
+        "reject_publication_action",
+        "notify_publication_for_review",
+        "resolve_publication",
+        "_publication_messages",
+        "create_public_repo",
+        "repo_exists",
+        "scrub_readme",
+        "scrub_file",
+        "cmd_reviews",
+        "cmd_publications",
+        "write_artifact_review",
+        "get_artifact_reviews",
+        "update_artifact_review_verdict",
+        "get_reviewed_task_ids",
+        "write_publication_proposal",
+        "get_publication_proposals",
+        "update_proposal_status",
+        "_phase_review_artifacts",
+        "_phase_execute_approved_publications",
+        "artifact_review_enabled",
+        "artifact_review_every",
+        "artifact_review_batch_size",
+        "publication_enabled",
+        "publication_owner",
+        "publication_secret_scan_enabled",
+    }),
+    keyword_args=frozenset({
+        "check_publication_scope",
+        "on_publication_approve",
+        "on_publication_reject",
+    }),
+    literals=frozenset({
+        "review_artifacts",
+        "execute_approved_publications",
+        "artifact_review",
+        "artifact_review_session",
+        "artifact_reviews.jsonl",
+        "publication_proposals.jsonl",
+        "pub_approve",
+        "pub_reject",
+    }),
+    prose=(
+        "publication proposal",
+        "publication pipeline",
+        "artifact review",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(
+        (
+            "cost_tracking.py",
+            "artifact_review",
+            "CALLER_GROUPS keeps the retired caller's group for historical "
+            "rows and RETIRED_CALLERS lists it",
+        ),
+        (
+            "cost_tracking.py",
+            "artifact_review_session",
+            "CALLER_GROUPS keeps the retired caller's group for historical "
+            "rows and RETIRED_CALLERS lists it",
+        ),
+    ),
+)
+
+
+_PHANTOM_AUDIT_RULES = RetiredConcept(
+    name="phantom_audit_rules",
+    provenance=(
+        "proposal 169 step 7 (r5): rules 12/14/19/20, 0 findings in 1,381 "
+        "audit rows; rule 21 kept"
+    ),
+    identifiers=frozenset({
+        "check_phantom_escalation",
+        "check_unconfirmed_own_landing",
+        "check_undercredited_landing",
+        "check_phantom_partial_prune",
+        "measure_phantom_landing_rate",
+        "cmd_measure_phantom_landings",
+        "UnconfirmedOwnLandingBackend",
+        "JsonUnconfirmedOwnLandingStore",
+        "SqliteUnconfirmedOwnLandingStore",
+        "load_all_unconfirmed_landing_seen",
+        "unconfirmed_own_landing",
+        "deliver_claimed_escalation",
+        "ClaimedEscalationDelivery",
+        "_summary_confirms_others_landing",
+        "_ON_BRANCH_HANDOFF_MARKERS",
+        "ESCALATION_PROSE_MARKER",
+        "phantom_escalation_enabled",
+        "phantom_escalation_delivery_enabled",
+        "unconfirmed_landing_enabled",
+        "unconfirmed_landing_age_cycles",
+        "unconfirmed_landing_forced_enabled",
+        "phantom_partial_prune_enabled",
+        "undercredited_landing_enabled",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({
+        "measure-phantom-landings",
+        "phantom_escalation",
+        "phantom_escalation_delivery",
+        "unconfirmed_landing",
+        "unconfirmed_landing_forced",
+        "rule_14_pr_less",
+        "phantom_partial_prune",
+        "undercredited_landing",
+        "claimed-escalation-",
+    }),
+    prose=(),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_MINT_CLEARANCE = RetiredConcept(
+    name="mint_clearance",
+    provenance="proposal 162 step 2",
+    identifiers=frozenset({
+        "clear_mint",
+        "MintClearance",
+        "declares_cli_capability",
+        "new_capability_names",
+        "MAX_CLEARANCE_NAMES",
+        "MAX_OFFENDING_CHARS",
+        "measured_problem_ids",
+        "_REALITY_NAMES_FIELDS_PROMPT",
+        "_REALITY_NAMES_SCHEMA_PROPERTIES",
+        "_load_generation_inventory",
+        "_reality_declarations_from_spec",
+        "cli_declaration_cleared",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset(),
+    prose=(
+        "only declare limitations your loop can act on",
+        "identity-prompt budget",
+        "the smallest change to your own code",
+        "propose your next self-improvement",
+        "your self-documentation",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_ITERATION_STATUS_PING = RetiredConcept(
+    name="iteration_status_ping",
+    provenance=(
+        "operator request 2026-11-27: the iteration-start Telegram status "
+        "message was deleted; status is asked for, not pushed"
+    ),
+    identifiers=frozenset({
+        "_send_status_update",
+        "send_status_update",
+        "_format_status_message",
+        "_last_status_iteration",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({"Status update notification failed"}),
+    prose=("iteration-start status",),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_PRE_MINT_SATURATION_ARMS = RetiredConcept(
+    name="pre_mint_saturation_arms",
+    provenance=(
+        "proposal 165 step 2 — admit_mint decides reviewable WIP pre-spend; "
+        "the proposal-120 pre-mint gate, the proposal-116 admission arm, the "
+        "submit-block, the red-gate saturation exemption and the proposal-118 "
+        "scope-rejection slicer are deleted"
+    ),
+    identifiers=frozenset({
+        "GenerationVerdict",
+        "may_mint_plan",
+        "_pre_mint_generation_verdict",
+        "_slice_scope_rejected_plan",
+        "_live_backlog_saturated",
+        "gap_issue_bypasses_gates",
+        "exempt_saturation",
+        "pending_plan_submit_block_threshold",
+        "pre_mint_generation_gate_enabled",
+        "generation_admission_enabled",
+        "generation_admission_theme_fraction",
+        "generation_admission_window",
+        "loop_pending_plan_submit_block_threshold",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset(),
+    prose=(
+        "pre_mint_generation_gate_enabled",
+        "generation_admission_enabled",
+        "generation_admission_theme_fraction",
+        "generation_admission_window",
+        "pending_plan_submit_block_threshold",
+        "_slice_scope_rejected_plan",
+        "_pre_mint_generation_verdict",
+    ),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_LINEAGE_CLOSURE = RetiredConcept(
+    name="lineage_closure",
+    provenance=(
+        "proposal 164 G-C — the per-key lineage closure refusal (D4) caught "
+        "1/14 held-out C rejections against the 70% bar; deleted 2026-12-02"
+    ),
+    identifiers=frozenset({
+        "LINEAGE_CLOSED_ABSTENTION",
+        "closed_reason",
+        "closed_key",
+        "closing_key",
+        "CLOSED_LINEAGE",
+        "LineageLens",
+        "lineage_replay_verdict",
+        "keys_of_plan_draft",
+        "is_human_rejection",
+    }),
+    keyword_args=frozenset(),
+    literals=frozenset({"lineage_closed", "closed_lineage"}),
+    prose=("[invalid:v3:closed]",),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(),
+)
+
+
+_GAP_DECISION_PARK_RENAME = RetiredConcept(
+    name="gap_decision_buy",
+    provenance=(
+        "the gap-decision reply word from the retired revenue lineage was "
+        "renamed to park; it only ever kept a gap parked"
+    ),
+    identifiers=frozenset({"_BUY_PARKED_OUTCOME"}),
+    keyword_args=frozenset(),
+    literals=frozenset({"buy"}),
+    prose=("reply 'buy'", "build or buy", "build/buy", "while it is bought"),
+    exempt_modules=frozenset(),
+    exempt_literal_sites=(
+        (
+            "evolution_fuel.py",
+            "buy",
+            "_LEGACY_DECISION_WORDS' pre-rename reply/row alias to park",
+        ),
+    ),
+)
+
+
 RETIRED_CONCEPTS: tuple[RetiredConcept, ...] = (
     _EVOLUTIONARY_STAGE,
     _PURPOSE_HYPOTHESIS,
     _PLANNING_OBJECTIVE,
     _REFLECT_CALL,
     _REVENUE_CHARTER,
+    _SDK_SEAM_CANARIES,
+    _IDENTITY_PROSE_SLABS,
+    _CONSCIOUS_WORKSPACE,
+    _REFLECTION,
+    _SELF_CALIBRATION,
+    _SELF_CLAIM_RULES,
+    _REFLECTION_SENSORS,
+    _SELF_DIRECTED_GENERATION,
+    _DIRECTIVE_SLOT,
+    _PUBLICATION,
+    _PHANTOM_AUDIT_RULES,
+    _MINT_CLEARANCE,
+    _ITERATION_STATUS_PING,
+    _PRE_MINT_SATURATION_ARMS,
+    _LINEAGE_CLOSURE,
+    _GAP_DECISION_PARK_RENAME,
+)
+
+
+# ---------------------------------------------------------------------------
+# Retired-guard registry (proposal 159, Lane rules).
+#
+# Distinct from ``RETIRED_CONCEPTS``: a retired *concept* is banned code, whereas
+# a retired *guard* is a ``CHOKEPOINT_GUARDS`` entry deleted together with the
+# machinery it policed (the coverage test checks absence by registry name only). Each row
+# keeps the incident the guard encoded answerable by naming the test (or live
+# scenario row) that now covers it, so a deletion lane cannot drop an incident
+# fix silently. ``tests/test_retired_guard_coverage.py`` checks every row.
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RetiredGuard:
+    """One structural guard retired by an overhaul deletion lane.
+
+    ``name`` is the guard's registry name (absent from ``CHOKEPOINT_GUARDS``
+    once retired); ``proposal`` the three-digit number of the proposal whose
+    lane retired it; ``incident`` the issue or failure the guard encoded;
+    ``covered_by`` the repo-relative test path, optionally ``::test_name``, or
+    an ``L-`` live-scenario id, that now covers that incident.
+    """
+
+    name: str
+    proposal: str
+    incident: str
+    covered_by: tuple[str, ...]
+
+
+# Each deletion lane appends its rows in the same PR that deletes the guard.
+RETIRED_GUARDS: tuple[RetiredGuard, ...] = (
+    RetiredGuard(
+        name="identity_prompt_slabs",
+        proposal="170",
+        incident=(
+            "volatile self-model fields leaking into the cache-stable "
+            "identity slab"
+        ),
+        covered_by=("tests/test_static_identity_slab.py",),
+    ),
+    RetiredGuard(
+        name="calibration_verdict_authority",
+        proposal="169",
+        incident="a self-graded reflection verdict authored over the measured one",
+        covered_by=(
+            "tests/test_reflection_retired.py::test_calibration_modules_absent",
+            "tests/test_audit_checks_calibration.py",
+        ),
+    ),
+    RetiredGuard(
+        name="reflection_retrieval",
+        proposal="169",
+        incident="a grounded reflection reaching a mutating or SDK tool",
+        covered_by=(
+            "tests/test_reflection_retired.py::test_reflection_surface_unregistered",
+            "tests/test_tool_surface.py",
+        ),
+    ),
+    RetiredGuard(
+        name="test_priced_introspection_phase_is_cadence_gated",
+        proposal="169",
+        incident="a priced phase without a cadence branch",
+        covered_by=(
+            "tests/test_reflection_retired.py::test_contemplate_phase_unregistered",
+            "tests/test_loop_phases.py",
+        ),
+    ),
+    RetiredGuard(
+        name="test_generate_task_scheduling_is_master_switch_gated",
+        proposal="169",
+        incident=(
+            "proposal 116 step 9: generate_task scheduling had to stay behind "
+            "[loop] self_directed_tasks_enabled"
+        ),
+        covered_by=(
+            "tests/test_task_generation_retired.py::"
+            "test_generate_task_phase_and_master_switch_are_gone",
+        ),
+    ),
+    RetiredGuard(
+        name="wip_primacy",
+        proposal="169",
+        incident=(
+            "proposal 092: a rival writer of the Finish/Hand off PR #N "
+            "WIP-focus next_task_directive outside the head-of-chain gate"
+        ),
+        covered_by=(
+            "tests/test_retired_concepts.py::"
+            "test_no_retired_concept_reference_in_maestro",
+            "tests/test_directive_slot_retired.py::"
+            "test_seeded_directive_slot_references_are_flagged",
+        ),
+    ),
+    RetiredGuard(
+        name="test_promotion_pressure_sites_name_master_switch",
+        proposal="169",
+        incident=(
+            "proposal 116 step 9: every branch-promotion-pressure site had to "
+            "consult [audit] branch_promotion_pressure_enabled"
+        ),
+        covered_by=(
+            "tests/test_directive_slot_retired.py::"
+            "test_branch_promotion_pressure_surface_is_gone",
+        ),
+    ),
+    RetiredGuard(
+        name="settled_pr_merge_predicate_ordering",
+        proposal="169",
+        incident=(
+            "proposal 097: a settled PR still paid a merge-oracle read before "
+            "the settled_prs pre-filter (rule 14, the only predicate-bearing rule)"
+        ),
+        covered_by=(
+            "tests/test_settlement_reconciler.py::test_each_registered_rule_consumes_settled_prs",
+            "tests/test_settlement_reconciler.py::test_settled_pr_registry_matches_declared_prefilter_rules",
+        ),
+    ),
+    RetiredGuard(
+        name="notify_dominated_by_reality_clearance",
+        proposal="162",
+        incident=(
+            "a plan notified for review without clearing its declared names "
+            "against the reality inventory"
+        ),
+        covered_by=(
+            "tests/test_mint_clearance_retired.py::"
+            "test_reality_clearance_co_occurrences_retired",
+            "tests/test_evolution_submission_cli.py::"
+            "test_submit_refuses_already_shipped_cli_surface",
+        ),
+    ),
+    RetiredGuard(
+        name="notify_dominated_by_reality_clearance_door",
+        proposal="162",
+        incident=(
+            "a plan notified for review without clearing its declared names "
+            "against the reality inventory"
+        ),
+        covered_by=(
+            "tests/test_mint_clearance_retired.py::"
+            "test_reality_clearance_co_occurrences_retired",
+            "tests/test_evolution_submission_cli.py::"
+            "test_submit_refuses_already_shipped_cli_surface",
+        ),
+    ),
+    RetiredGuard(
+        name="generation_authority",
+        proposal="165",
+        incident=(
+            "a priced self-initiated mint reaching propose_plan / "
+            "propose_plan_chain / mint_gap_plan past mint admission"
+        ),
+        covered_by=(
+            "tests/test_pre_mint_arms_retired.py::test_fuelled_evolve_dominated_by_admission",
+            "tests/test_pre_mint_arms_retired.py::test_priced_mint_sites_locked",
+            "tests/test_plan_admission.py",
+        ),
+    ),
 )
 
 
@@ -4486,3 +4847,293 @@ def _retired_literal_hit(
         if phrase in lowered:
             return f"prose {phrase!r}"
     return None
+
+
+# ── Transitive import purity (proposal 161) ─────────────────────────────────
+#
+# A graph rule, not a per-node detector, so it is not a ``ChokepointGuard``:
+# nothing under the roots may bind ``sdk.query`` or reach ``executor`` /
+# ``tool_gating``, even transitively through eager imports. Enforced by
+# ``tests/test_workflow_import_purity.py``.
+
+
+@dataclasses.dataclass(frozen=True)
+class TransitiveImportPurity:
+    """Roots whose eager import closure must stay clear of forbidden modules.
+
+    *baseline* holds ``(root, module)`` pairs of pre-existing reaches to a
+    module binding a forbidden name; it may only shrink.
+    """
+
+    roots: tuple[str, ...]
+    forbidden_modules: tuple[str, ...]
+    forbidden_bindings: tuple[tuple[str, str], ...]
+    baseline: frozenset[tuple[str, str]]
+
+
+WORKFLOW_IMPORT_PURITY = TransitiveImportPurity(
+    roots=("maestro/workflows", "maestro/planning"),
+    forbidden_modules=("maestro.executor", "maestro.tool_gating"),
+    forbidden_bindings=(("maestro.sdk", "query"),),
+    baseline=frozenset(),
+)
+
+ReadSource = Callable[[str], "str | None"]
+
+
+def _module_of(path: str) -> str:
+    stem = path.removesuffix(".py").removesuffix("/__init__")
+    return stem.replace("/", ".")
+
+
+def _module_source(module: str, read_source: ReadSource) -> str | None:
+    base = module.replace(".", "/")
+    for candidate in (f"{base}.py", f"{base}/__init__.py"):
+        text = read_source(candidate)
+        if text is not None:
+            return text
+    return None
+
+
+def _is_package(module: str, read_source: ReadSource) -> bool:
+    return read_source(module.replace(".", "/") + "/__init__.py") is not None
+
+
+def _resolve_from(node: ast.ImportFrom, module: str, is_pkg: bool) -> str:
+    if node.level == 0:
+        return node.module or ""
+    parts = module.split(".")
+    keep = len(parts) - node.level + (1 if is_pkg else 0)
+    base = ".".join(parts[:max(keep, 0)])
+    return f"{base}.{node.module}" if node.module else base
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (
+        (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
+        or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING")
+    )
+
+
+def _eager_import_nodes(body: Sequence[ast.stmt]) -> list[ast.Import | ast.ImportFrom]:
+    found: list[ast.Import | ast.ImportFrom] = []
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            found.append(stmt)
+        elif isinstance(stmt, ast.Try):
+            found += _eager_import_nodes(stmt.body)
+            for handler in stmt.handlers:
+                found += _eager_import_nodes(handler.body)
+            found += _eager_import_nodes(stmt.orelse)
+            found += _eager_import_nodes(stmt.finalbody)
+        elif isinstance(stmt, ast.If):
+            # The ``if TYPE_CHECKING:`` body is lazy; its ``else:`` is eager.
+            if not _is_type_checking(stmt.test):
+                found += _eager_import_nodes(stmt.body)
+            found += _eager_import_nodes(stmt.orelse)
+    return found
+
+
+def _imported_modules(
+    node: ast.Import | ast.ImportFrom, module: str, is_pkg: bool,
+    read_source: ReadSource,
+) -> list[str]:
+    """Every module object *node* imports (parents included)."""
+    targets: list[str] = []
+    if isinstance(node, ast.Import):
+        targets = [alias.name for alias in node.names]
+    else:
+        base = _resolve_from(node, module, is_pkg)
+        targets = [base]
+        for alias in node.names:
+            sub = f"{base}.{alias.name}"
+            if _module_source(sub, read_source) is not None:
+                targets.append(sub)
+    expanded: list[str] = []
+    for target in targets:
+        parts = target.split(".")
+        expanded += [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    return expanded
+
+
+def _binds_forbidden(
+    tree: ast.Module, module: str, is_pkg: bool,
+    bindings: tuple[tuple[str, str], ...], *, eager_only: bool,
+) -> bool:
+    nodes = (
+        _eager_import_nodes(tree.body) if eager_only
+        else [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    )
+    for node in nodes:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        source = _resolve_from(node, module, is_pkg)
+        for owner, name in bindings:
+            if source == owner and any(a.name == name for a in node.names):
+                return True
+    return False
+
+
+def _forbidden_hit(target: str, forbidden: tuple[str, ...]) -> str | None:
+    for mod in forbidden:
+        if target == mod or target.startswith(mod + "."):
+            return mod
+    return None
+
+
+def _own_file_violations(
+    path: str, tree: ast.Module, spec: TransitiveImportPurity,
+    read_source: ReadSource,
+) -> list[str]:
+    module = _module_of(path)
+    is_pkg = path.endswith("__init__.py")
+    out: list[str] = []
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                hit = _forbidden_hit(alias.name, spec.forbidden_modules)
+                if hit:
+                    out.append(f"{path}: imports {hit}")
+                aliases[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_from(node, module, is_pkg)
+            for alias in node.names:
+                full = f"{base}.{alias.name}"
+                hit = _forbidden_hit(base, spec.forbidden_modules) or _forbidden_hit(
+                    full, spec.forbidden_modules,
+                )
+                if hit:
+                    out.append(f"{path}: imports {hit}")
+                for owner, name in spec.forbidden_bindings:
+                    if base == owner and alias.name == name:
+                        out.append(f"{path}: binds {owner}.{name}")
+                aliases[alias.asname or alias.name] = full
+    out += _forbidden_attribute_uses(path, tree, aliases, spec.forbidden_bindings)
+    return out
+
+
+def _import_aliases(tree: ast.Module, module: str, is_pkg: bool) -> dict[str, str]:
+    """Map each local name an import binds to the dotted object it names."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_from(node, module, is_pkg)
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
+    return aliases
+
+
+def _forbidden_attribute_uses(
+    path: str, tree: ast.Module, aliases: dict[str, str],
+    bindings: tuple[tuple[str, str], ...],
+) -> list[str]:
+    """``sdk.query``-style attribute reaches through an imported module alias."""
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        chain: list[str] = [node.attr]
+        value: ast.expr = node.value
+        while isinstance(value, ast.Attribute):
+            chain.insert(0, value.attr)
+            value = value.value
+        if not isinstance(value, ast.Name) or value.id not in aliases:
+            continue
+        dotted = ".".join([aliases[value.id], *chain])
+        for owner, name in bindings:
+            if dotted == f"{owner}.{name}":
+                out.append(f"{path}:{node.lineno}: uses {owner}.{name}")
+    return out
+
+
+def _closure_reaches(
+    spec: TransitiveImportPurity, read_source: ReadSource,
+    list_files: Callable[[str], Sequence[str]],
+) -> tuple[list[str], set[tuple[str, str]]]:
+    """Return (own + closure violations, baseline pairs actually reached)."""
+    violations: list[str] = []
+    reached_pairs: set[tuple[str, str]] = set()
+    for root in spec.roots:
+        parent: dict[str, str | None] = {}
+        frontier: list[str] = []
+        for path in list_files(root):
+            text = read_source(path)
+            if text is None:
+                continue
+            tree = ast.parse(text)
+            violations += _own_file_violations(path, tree, spec, read_source)
+            module = _module_of(path)
+            parent.setdefault(module, None)
+            for node in _eager_import_nodes(tree.body):
+                for target in _imported_modules(
+                    node, module, path.endswith("__init__.py"), read_source,
+                ):
+                    if target not in parent:
+                        parent[target] = module
+                        frontier.append(target)
+        while frontier:
+            current = frontier.pop(0)
+            if not current.startswith("maestro"):
+                continue
+            hit = _forbidden_hit(current, spec.forbidden_modules)
+            chain = [current]
+            cursor = parent.get(current)
+            while cursor is not None:
+                chain.append(cursor)
+                cursor = parent.get(cursor)
+            rendered = " <- ".join(chain)
+            if hit:
+                violations.append(f"{root}: reaches {hit}: {rendered}")
+                continue
+            text = _module_source(current, read_source)
+            if text is None:
+                continue
+            tree = ast.parse(text)
+            is_pkg = _is_package(current, read_source)
+            if _binds_forbidden(
+                tree, current, is_pkg, spec.forbidden_bindings, eager_only=False,
+            ) or _forbidden_attribute_uses(
+                current, tree, _import_aliases(tree, current, is_pkg),
+                spec.forbidden_bindings,
+            ):
+                if (root, current) in spec.baseline:
+                    reached_pairs.add((root, current))
+                else:
+                    violations.append(
+                        f"{root}: reaches a forbidden binding in {current}: {rendered}"
+                    )
+            for node in _eager_import_nodes(tree.body):
+                for target in _imported_modules(node, current, is_pkg, read_source):
+                    if target not in parent:
+                        parent[target] = current
+                        frontier.append(target)
+    return violations, reached_pairs
+
+
+def transitive_import_violations(
+    spec: TransitiveImportPurity, read_source: ReadSource,
+    list_files: Callable[[str], Sequence[str]],
+) -> list[str]:
+    """Every own-file and eager-closure violation of *spec*, with its chain.
+
+    *read_source* maps a repo-relative path to its text (``None`` if absent);
+    *list_files* lists the ``.py`` paths under a root.
+    """
+    return _closure_reaches(spec, read_source, list_files)[0]
+
+
+def stale_baseline_entries(
+    spec: TransitiveImportPurity, read_source: ReadSource,
+    list_files: Callable[[str], Sequence[str]],
+) -> list[tuple[str, str]]:
+    """Baseline pairs the tree no longer reaches (the ratchet must shrink)."""
+    reached = _closure_reaches(spec, read_source, list_files)[1]
+    return sorted(spec.baseline - reached)

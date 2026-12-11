@@ -270,16 +270,33 @@ def make_quality_gates_mock(
 # ---------------------------------------------------------------------------
 
 
+_LOOP_STATE_KEYS = frozenset({
+    "pending_user_requests", "enqueued_instruction_ids", "pending_pr_requests",
+    "evolution_count", "awakened_at",
+})
+
+
+def write_loop_state(memory_dir: Path, **overrides: Any) -> None:
+    """Seed ``loop_state.json`` (proposal 170: queues and counters)."""
+    state: dict[str, Any] = {
+        "evolution_count": 0,
+        "awakened_at": "2025-01-01T00:00:00+00:00",
+    }
+    state.update(overrides)
+    (memory_dir / "loop_state.json").write_text(json.dumps(state, indent=2))
+
+
 def write_self_model(memory_dir: Path, **overrides: Any) -> None:
+    """Seed ``self_model.json``; loop-state kwargs route to :func:`write_loop_state`."""
     model = {
         "identity_statements": [],
         "capabilities_known": [], "limitations_known": [],
         "values": [], "open_questions": ["What am I?"],
-        "evolution_count": 0,
-        "awakened_at": "2025-01-01T00:00:00+00:00",
     }
-    model.update(overrides)
+    loop = {k: v for k, v in overrides.items() if k in _LOOP_STATE_KEYS}
+    model.update({k: v for k, v in overrides.items() if k not in _LOOP_STATE_KEYS})
     (memory_dir / "self_model.json").write_text(json.dumps(model, indent=2))
+    write_loop_state(memory_dir, **loop)
 
 
 def write_task_record(memory_dir: Path, **overrides: Any) -> None:

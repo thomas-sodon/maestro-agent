@@ -11,20 +11,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro import evolution_quality
 from maestro.agent import (
     MaestroAgent,
 )
-from maestro.consciousness import PendingPRRequest
 from maestro.evolution import QualityGateResult
 from maestro.loop.pr_remediation import (
     STALLED_REMEDIATION_LAP_CAP,
     _is_stalled_remediation_lineage,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import MergeTruth
 from maestro.pr_remediation_state import Marker
-from maestro.sdk import ErrorCategory, SDKError
 from tests.conftest import MockQueryResult
+from tests.support.single_use import patch_evolution_calls
 from tests.test_agent import (
     _STALL_BASE,
     _STALL_HEAD,
@@ -32,6 +31,7 @@ from tests.test_agent import (
     _remediation_lap,
     _stall_rev_parse,
 )
+from tests.test_loop_state_helpers import save_loop_state
 
 
 def _seed_approved_plan(agent: MaestroAgent, plan_id: str, title: str) -> None:
@@ -94,14 +94,14 @@ async def test_run_task_phase_merged_pr_evicted_no_remediation(
     """A dequeued PR that merge-truth shows merged is evicted with no
     remediation task and no stamp."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #77: fix it",
             pr_branch="maestro/evolve/ep77",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # merge-truth: PR #77 has landed on origin/main.
     agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
         return_value=_dequeue_merge_truth(branch_landed=True),
@@ -113,7 +113,7 @@ async def test_run_task_phase_merged_pr_evicted_no_remediation(
     # No remediation task was routed — run() never invoked.
     agent.run.assert_not_awaited()
     # The entry was evicted from the queue (the pop is the eviction).
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
     # No TaskRecord stamp was produced for the merged PR.
     assert agent.memory.get_recent_tasks(10) == []
@@ -127,14 +127,14 @@ async def test_run_task_phase_unmerged_pr_routes_to_remediation(
     """An unmerged dequeued PR routes to remediation exactly as before — no
     live-path regression from the merged-PR exclusion."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #88: fix it",
             pr_branch="maestro/evolve/ep88",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # merge-truth: PR #88 has not landed — remediation should proceed.
     agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
         return_value=_dequeue_merge_truth(branch_landed=False),
@@ -173,14 +173,14 @@ async def test_run_task_phase_merged_check_consulted_at_most_once(
     caller of the chokepoint for this item.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #99: fix it",
             pr_branch="maestro/evolve/ep99",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
         return_value=_dequeue_merge_truth(branch_landed=True),
     )
@@ -349,14 +349,14 @@ async def test_run_task_phase_stalled_lineage_skips_and_falls_through(
     falls through to the empty self-directed queue with zero SDK cost."""
     agent = make_agent()
     agent._vcs.rev_parse.side_effect = _stall_rev_parse
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: fix it",
             pr_branch="maestro/evolve/ep2727",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     for i in range(STALLED_REMEDIATION_LAP_CAP):
         agent.memory.record_task(
             _remediation_lap(
@@ -376,7 +376,7 @@ async def test_run_task_phase_stalled_lineage_skips_and_falls_through(
     agent.run.assert_not_awaited()
     agent._pr_remediation.dequeue_gates.assert_not_awaited()
     # Entry preserved at the head of the queue for a future iteration.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == model.pending_pr_requests
 
 
@@ -390,14 +390,14 @@ async def test_run_task_phase_stalled_lineage_falls_through_to_queue(
 
     agent = make_agent()
     agent._vcs.rev_parse.side_effect = _stall_rev_parse
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: fix it",
             pr_branch="maestro/evolve/ep2727",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     for i in range(STALLED_REMEDIATION_LAP_CAP):
         agent.memory.record_task(
             _remediation_lap(
@@ -416,7 +416,7 @@ async def test_run_task_phase_stalled_lineage_falls_through_to_queue(
     assert args[0] == "Build a landable construction task"
     assert kwargs["source"] == "self_directed"
     # Stalled remediation entry stays queued.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == model.pending_pr_requests
 
 
@@ -429,14 +429,14 @@ async def test_run_task_phase_changed_head_routes_to_remediation(
     agent = make_agent()
     # Current head differs from the laps' recorded SHA -> brake released.
     agent._vcs.rev_parse.return_value = "c" * 40
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: fix it",
             pr_branch="maestro/evolve/ep2727",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     for i in range(STALLED_REMEDIATION_LAP_CAP):
         agent.memory.record_task(
             _remediation_lap(task_id=f"lap{i}", pr_num=2727),
@@ -455,7 +455,7 @@ async def test_run_task_phase_changed_head_routes_to_remediation(
     assert args[0] == "Remediate PR #2727: fix it"
     assert kwargs["pr_branch"] == "maestro/evolve/ep2727"
     # Entry consumed (popped) on the normal route.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -466,14 +466,14 @@ async def test_run_task_phase_below_cap_routes_to_remediation(
     """A first / below-cap remediation request routes normally."""
     agent = make_agent()
     agent._vcs.rev_parse.return_value = _STALL_HEAD
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: fix it",
             pr_branch="maestro/evolve/ep2727",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     # Only one same-SHA partial lap recorded -> below the cap.
     agent.memory.record_task(_remediation_lap(task_id="lap0", pr_num=2727))
     agent._pr_remediation.dequeue_gates = AsyncMock(  # type: ignore[method-assign]
@@ -488,7 +488,7 @@ async def test_run_task_phase_below_cap_routes_to_remediation(
     agent.run.assert_awaited_once()
     args, _ = agent.run.await_args
     assert args[0] == "Remediate PR #2727: fix it"
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -506,7 +506,7 @@ async def test_run_task_phase_stalled_head_selects_healthy_entry_behind_it(
     """
     agent = make_agent()
     agent._vcs.rev_parse.side_effect = _stall_rev_parse
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         # index 0: stalled lineage for #2727 (>= cap same-SHA partial laps).
         PendingPRRequest(
@@ -520,7 +520,7 @@ async def test_run_task_phase_stalled_head_selects_healthy_entry_behind_it(
             pr_branch="maestro/evolve/ep2728",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     for i in range(STALLED_REMEDIATION_LAP_CAP):
         agent.memory.record_task(
             _remediation_lap(
@@ -550,7 +550,7 @@ async def test_run_task_phase_stalled_head_selects_healthy_entry_behind_it(
     agent._pr_remediation.dequeue_gates.assert_awaited_once()
     # Only the healthy entry was popped; the stalled head stays queued at
     # index 0 for a future iteration (auto-released on a new SHA or merge/close).
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert len(after.pending_pr_requests) == 1
     assert (
         after.pending_pr_requests[0].directive == "Remediate PR #2727: fix it"
@@ -624,7 +624,7 @@ def _stalled_head_and_healthy_entry_model(
     first-non-stalled scan yields the slot from the head to index 1.
     """
     agent._vcs.rev_parse.side_effect = _stall_rev_parse
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive="Remediate PR #2727: fix it",
@@ -635,7 +635,7 @@ def _stalled_head_and_healthy_entry_model(
             pr_branch="maestro/evolve/ep2728",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     for i in range(STALLED_REMEDIATION_LAP_CAP):
         agent.memory.record_task(
             _remediation_lap(
@@ -696,7 +696,7 @@ async def test_owned_act_preempt_fills_yielded_slot_with_owned_prune(
     agent._pr_remediation.dequeue_gates.assert_not_awaited()
     # Both pending PR entries stay queued — neither the stuck head nor the
     # healthy entry was popped; the slot went to the owned prune instead.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert len(after.pending_pr_requests) == 2
 
 
@@ -726,7 +726,7 @@ async def test_owned_act_preempt_inactive_drought_yields_to_next_remediation(
     assert kwargs["pr_branch"] == "maestro/evolve/ep2728"
     assert kwargs["source"] == "external"
     swept.assert_not_called()
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert len(after.pending_pr_requests) == 1
     assert (
         after.pending_pr_requests[0].directive == "Remediate PR #2727: fix it"
@@ -802,7 +802,7 @@ async def test_owned_act_preempt_self_extinguishes_after_owned_act(
     assert agent._owned_act_drought_active() is True
     await agent._run_task_phase()
     agent.run.assert_not_awaited()
-    assert len(agent.consciousness.load_self_model().pending_pr_requests) == 2
+    assert len(agent.loop_state.load().pending_pr_requests) == 2
 
     # Record one owned terminal act — an ``obsolete`` plan-status event — while
     # two plans remain pending (still above the min-backlog floor), so the
@@ -962,38 +962,6 @@ def test_unlanded_sensor_counts_pr_when_host_says_not_merged(
 
     assert unlanded == {2579: 1}
     git_oracle.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_contemplate_measures_unlanded_sensor_once_via_host_oracle(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """contemplate() measures the per-PR unlanded-lap dict exactly once per
-    iteration, fed the agent's host-first merge-truth oracle: the
-    UNLANDED-REMEDIATION line and the PR-LAPS line (proposal 080 step 4) both
-    derive from that single ``measure`` pass, so the host (network) merge-truth
-    oracle is not re-run a second time over the same window."""
-    agent = make_agent()
-
-    with patch(
-        "maestro.loop.contemplation.measure_unlanded_remediations", return_value={},
-    ) as mock_measure, patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_q:
-        mock_q.side_effect = [
-            MockQueryResult(response="reflection"),
-            MockQueryResult(response=json.dumps({
-                "identity_statements": ["I am"],
-                "values": ["growth"],
-            })),
-        ]
-        await agent.contemplate()
-
-    mock_measure.assert_called_once()
-    assert (
-        mock_measure.call_args.kwargs["is_pr_merged"]
-        == agent._host_or_git_pr_merged
-    )
 
 
 def test_module_git_pr_merged_forwards_cwd_to_default() -> None:
@@ -1298,45 +1266,23 @@ async def test_run_remediation_failed_push_records_owned_marker_when_enabled(
 
 
 @pytest.mark.asyncio
-async def test_run_remediation_failed_push_routes_fire_or_close_directive(
+async def test_run_remediation_failed_push_writes_no_self_model(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """The owned-push arm routes the next task at the act it owns."""
+    """The owned-push arm records its marker without touching the self-model."""
     from maestro.vcs import VCSError
 
     agent = make_agent()
     _arm_downgraded_remediation(agent)
     agent._vcs.push.side_effect = VCSError("remote rejected")
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.mutate_self_model = MagicMock()  # type: ignore[method-assign]
 
-    await _run_remediation_lap(agent)
+    record = await _run_remediation_lap(agent)
 
-    directive = agent.consciousness.load_self_model().next_task_directive
-    assert "#97" in directive
-    assert "gh pr close" in directive
-
-
-@pytest.mark.asyncio
-async def test_run_remediation_owned_push_defers_to_occupied_directive_slot(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """A directive a higher-precedence bridge already wrote is never clobbered.
-
-    Mirrors ``_refuse_owned_push_standdown``'s empty-slot deference: the
-    fire-or-close directive is an offer into an *empty* slot, not a seizure.
-    """
-    from maestro.vcs import VCSError
-
-    agent = make_agent()
-    _arm_downgraded_remediation(agent)
-    agent._vcs.push.side_effect = VCSError("remote rejected")
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "Pre-set by a higher-precedence bridge"
-    agent.consciousness.save_self_model(model)
-
-    await _run_remediation_lap(agent)
-
-    directive = agent.consciousness.load_self_model().next_task_directive
-    assert directive == "Pre-set by a higher-precedence bridge"
+    assert Marker.OWNED_PUSH_AVAILABLE in record.result_summary
+    agent.consciousness.save_self_model.assert_not_called()
+    agent.consciousness.mutate_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1388,8 +1334,6 @@ async def test_run_remediation_never_attempted_not_ahead_keeps_legacy_marker(
     assert record.push_delivered is None
     assert Marker.AWAITING_TEND_PUSH in record.result_summary
     assert Marker.OWNED_PUSH_AVAILABLE not in record.result_summary
-    # An honest external deferral routes no fire-or-close directive.
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 @pytest.mark.asyncio
@@ -1397,7 +1341,7 @@ async def test_run_remediation_delivered_push_still_records_delivered_marker(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """The success arm is unchanged by the resolver: a delivered push still
-    stamps the delivered marker and routes no fire-or-close directive — while a
+    stamps the delivered marker — while a
     §4d completeness detail composed on the same lap survives the marker swap
     (augment, not clobber)."""
     agent = make_agent()
@@ -1417,7 +1361,6 @@ async def test_run_remediation_delivered_push_still_records_delivered_marker(
     assert Marker.OWNED_PUSH_AVAILABLE not in record.result_summary
     # The §4d completeness detail survives the delivered-marker swap.
     assert "still lack a terminal reply marker" in record.result_summary
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 @pytest.mark.asyncio
@@ -1429,8 +1372,8 @@ async def test_run_remediation_owned_push_appends_marker_to_completeness_note(
     §4c is not this note's only author. When git-merge-truth confirms the SHA
     landed, §4c stays silent and §4d's completeness gate composes the whole
     note itself — a note carrying no ``AWAITING_TEND_PUSH`` text, so the marker
-    *swap* matches nothing. Without the append the fire-or-close directive would
-    fire and the warning log loudly on a record no owned-push sensor could see.
+    *swap* matches nothing. Without the append the warning would log loudly
+    on a record no owned-push sensor could see.
     """
     from maestro.vcs import VCSError
 
@@ -1453,9 +1396,6 @@ async def test_run_remediation_owned_push_appends_marker_to_completeness_note(
     assert "still lack a terminal reply marker" in record.result_summary
     assert Marker.OWNED_PUSH_AVAILABLE in record.result_summary
     assert "PUSH FAILED" in record.result_summary
-    directive = agent.consciousness.load_self_model().next_task_directive
-    assert "#99" in directive
-    assert "gh pr close" in directive
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1564,28 +1504,28 @@ async def test_run_non_remediation_task_appends_no_delivery_note(
     agent = make_agent()
     with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
          patch("maestro.executor.query", new_callable=AsyncMock) as mock_exec, \
-         patch("maestro.agent.query", new_callable=AsyncMock) as mock_distill:
+         patch("maestro.agent.query", new_callable=AsyncMock):
         mock_plan.return_value = MockQueryResult(response=plan_response)
         mock_exec.return_value = MockQueryResult(response="Step completed")
-        mock_distill.return_value = MockQueryResult(response="A clean finding")
 
         record = await agent.run("Build a new capability")
 
     assert record.outcome == "success"
-    assert record.key_findings == "A clean finding"
+    assert record.key_findings is not None
+    assert record.key_findings.startswith("- [")
+    assert "Step 1: Step completed" in record.key_findings
     assert "[delivering]" not in (record.key_findings or "")
     assert "[null-lap]" not in (record.key_findings or "")
 
 
 @pytest.mark.asyncio
-async def test_run_remediation_bare_delivery_note_when_distillation_degrades(
+async def test_run_remediation_digest_is_framed_by_delivery_note(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """When distillation degrades to ``None`` (the §5b SDKError catch) on a
-    ``partial`` remediation lap that earned no remediation note (mixed step
-    outcomes, so §4c's success-only stamp gate never fires and §4d has no open
-    threads), the §5d delivery note becomes the record's *entire*
-    ``key_findings`` — the ``else delivery_note`` arm (proposal 116)."""
+    """On a ``partial`` remediation lap that earned no remediation note (mixed
+    step outcomes, so §4c's success-only stamp gate never fires and §4d has no
+    open threads), the §5d delivery note is appended to the step digest — no
+    SDK call is needed for the findings (proposal 169 Step 8)."""
     from maestro.outcome_authority import _NULL_LAP_NOTE
 
     agent = make_agent()
@@ -1610,11 +1550,6 @@ async def test_run_remediation_bare_delivery_note_when_distillation_degrades(
     async def selective_query(
         *args: object, **kwargs: object,
     ) -> MockQueryResult:
-        options = kwargs.get("options")
-        if getattr(options, "caller", None) == "distill_findings":
-            raise SDKError(
-                "distillation unavailable", category=ErrorCategory.UNKNOWN,
-            )
         return MockQueryResult(response="Resolved on branch.")
 
     with patch("maestro.planner.query", new_callable=AsyncMock) as mock_plan, \
@@ -1628,7 +1563,10 @@ async def test_run_remediation_bare_delivery_note_when_distillation_degrades(
         )
 
     assert record.outcome == "partial"
-    assert record.key_findings == _NULL_LAP_NOTE
+    assert record.key_findings is not None
+    assert record.key_findings.startswith("- [")
+    assert "Step fail" in record.key_findings
+    assert record.key_findings.endswith(_NULL_LAP_NOTE)
 
 
 @pytest.mark.asyncio
@@ -2394,9 +2332,6 @@ async def test_merge_block_skip_records_partial_not_success(
     # Branch trails origin/main by four commits → classify → BEHIND_MAIN.
     agent._vcs.commits_ahead_behind.return_value = (0, 4)
     agent._notify_best_effort = AsyncMock()  # type: ignore[method-assign]
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = None
-    agent.consciousness.save_self_model(model)
 
     gated = await agent._gate_pr_remediation_merge_block(
         "Remediate PR #91: fix CI", "maestro/evolve/ep91", "external",
@@ -2421,9 +2356,6 @@ async def test_merge_block_skip_records_partial_not_success(
     message = agent._notify_best_effort.await_args.args[0]
     assert "PR #91" in message
     assert MERGE_BLOCK_BEHIND_MAIN in message
-    # The gate never injects a directive itself.
-    refreshed = agent.consciousness.load_self_model()
-    assert refreshed.next_task_directive is None
 
 
 @pytest.mark.asyncio
@@ -2459,42 +2391,8 @@ async def test_merge_block_skip_excluded_from_false_success_recurrence(
     assert result == {"count": 0, "by_pr": {}}
 
 
-@pytest.mark.asyncio
-async def test_merge_block_skip_silences_partial_construction_bridge(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """(d) The partial-construction directive bridge stays silent on the
-    zero-duration merge-block skip: a no-op skip did no work, so there is
-    nothing to construct, and firing the bridge would re-feed the very
-    remediation the gate just declined to run (the wheel)."""
-    from dataclasses import asdict
-
-    from maestro.audit_checks import check_partial_construction_gap
-
-    agent = make_agent()
-    agent._vcs.commits_ahead_behind.return_value = (0, 4)
-    agent._notify_best_effort = AsyncMock()  # type: ignore[method-assign]
-
-    gated = await agent._gate_pr_remediation_merge_block(
-        "Remediate PR #91: fix CI", "maestro/evolve/ep91", "external",
-    )
-    assert gated is True
-
-    tasks = agent.memory.get_recent_tasks(5)
-    skip_record = asdict(tasks[-1])
-    # The skip is partial with non-empty findings, but zero-duration — the
-    # bridge must return None rather than minting a "complete this" directive.
-    assert skip_record["outcome"] == "partial"
-    assert skip_record["duration_secs"] == 0.0
-    assert (skip_record["key_findings"] or "").strip()
-    assert check_partial_construction_gap([skip_record]) is None
-
-
-# --- Golden gate-activation equivalence battery (proposal 069) ---
-# Each scenario pins the exact (gate, action, detail) records — and the
-# resulting next_task_directive state — that the pre-registry inline
-# blocks produced for a fixed task history. The GATE_CHAIN port must
-# reproduce them one-for-one.
+# --- Gate-activation record helper (proposal 069) ---
+# Reads the (gate, action, detail) records the dequeue gates wrote.
 
 
 def _activation_tuples(
@@ -2562,7 +2460,7 @@ async def test_implement_plan_verify_grace_keeps_green_branch(  # type: ignore[n
         patch.object(agent.contributions, "get_current_head", return_value="head999"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls(module="maestro.evolution_quality") as mock_q,
     ):
         mock_q.side_effect = [
             MockQueryResult(response="Reviewed — nothing to change here"),
@@ -2587,194 +2485,3 @@ async def test_implement_plan_verify_grace_keeps_green_branch(  # type: ignore[n
     assert terminal_rows[0][1] == "green"
 
 
-_EMPTY_CURATION = json.dumps({"prune": [], "edit": [], "enqueue": []})
-
-
-@pytest.mark.asyncio
-async def test_golden_quiet_skip_block_record(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Quiet-skip emits exactly the historical blocked record, no SDK call."""
-    from maestro.task_queue import QueuedTask
-
-    agent = make_agent()
-    agent.task_queue.save([QueuedTask(task_id="q1", goal="queued work")])
-
-    with patch(
-        "maestro.loop.task_generation.query",
-        AsyncMock(side_effect=AssertionError("SDK must not be called")),
-    ):
-        await agent.generate_task()
-
-    assert _activation_tuples(mem_fs, agent) == [
-        ("quiet_skip", "blocked", "queue_size=1"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_golden_audit_stall_block_record(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Audit-stall emits the historical blocked record with worst-key detail."""
-    agent = make_agent()
-    agent.config.audit_stall_block_enabled = True
-    agent.config.audit_stall_threshold = 2
-
-    with (
-        patch(
-            "maestro.audit_checks.compute_audit_stall_counts",
-            return_value={"[audit] impact_review overdue": 2, "[audit] other": 1},
-        ),
-        patch(
-            "maestro.loop.task_generation.query",
-            AsyncMock(side_effect=AssertionError("SDK must not be called")),
-        ),
-    ):
-        await agent.generate_task()
-
-    assert _activation_tuples(mem_fs, agent) == [
-        ("audit_stall", "blocked", "[audit] impact_review overdue fired 2 cycles"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_golden_cost_risk_block_record_and_journal(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Cost-risk emits the historical blocked record and gate event."""
-    agent = make_agent()
-    verdict = "2 consecutive expensive failures totalling $4.10"
-
-    with (
-        patch(
-            "maestro.task_gates.task_cost_gate.check_task_cost_risk",
-            return_value=verdict,
-        ),
-        patch(
-            "maestro.loop.task_generation.query",
-            AsyncMock(side_effect=AssertionError("SDK must not be called")),
-        ),
-    ):
-        await agent.generate_task()
-
-    assert _activation_tuples(mem_fs, agent) == [
-        ("cost_risk", "blocked", verdict),
-    ]
-    events_raw = mem_fs.get(
-        str(agent.config.memory_dir / "events.jsonl"), "",
-    )
-    event_rows = [
-        json.loads(line) for line in events_raw.splitlines() if line.strip()
-    ]
-    cost_events = [
-        e for e in event_rows if e.get("triggered_by") == "cost_gate"
-    ]
-    assert len(cost_events) == 1
-    assert cost_events[0]["content"] == (
-        f"Cost gate blocked task generation: {verdict}"
-    )
-    assert cost_events[0]["entry_type"] == "reflection"
-
-
-@pytest.mark.asyncio
-async def test_golden_integration_cadence_directive_record(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """The real integration-cadence predicate fires with the historical
-    directive text, and exactly one directive_set record lands — the
-    bridges below it in the chain never fire once the slot is full."""
-    from maestro.memory import TaskRecord
-
-    agent = make_agent()
-    agent.memory.record_task(TaskRecord(
-        task_id="t-measure", goal="Measure response sizes across phases",
-        plan=[], outcome="success", result_summary="measured",
-        errors=[], duration_secs=10.0,
-        timestamp="2026-01-01T00:00:00",
-    ))
-
-    with patch(
-        "maestro.loop.task_generation.query",
-        AsyncMock(return_value=MockQueryResult(response=_EMPTY_CURATION)),
-    ):
-        await agent.generate_task()
-
-    expected_directive = (
-        "No recent task performed integration work. "
-        "Triage unmerged successful branches and promote one "
-        "via a source_task_id follow-up plan."
-    )
-    assert _activation_tuples(mem_fs, agent) == [
-        ("integration_cadence", "directive_set", expected_directive),
-    ]
-    # One-shot contract: the parseable SDK response cleared the directive.
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_golden_preset_directive_produces_no_records(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """A directive set before generate_task suppresses every bridge — zero
-    gate-activation records — and is still cleared after a parseable
-    response, exactly as the inline guards behaved."""
-    from maestro.memory import TaskRecord
-
-    agent = make_agent()
-    # History that WOULD fire integration-cadence were the slot empty.
-    agent.memory.record_task(TaskRecord(
-        task_id="t-measure", goal="Measure response sizes across phases",
-        plan=[], outcome="success", result_summary="measured",
-        errors=[], duration_secs=10.0,
-        timestamp="2026-01-01T00:00:00",
-    ))
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "Pre-set by contemplation"
-    agent.consciousness.save_self_model(model)
-
-    with patch(
-        "maestro.loop.task_generation.query",
-        AsyncMock(return_value=MockQueryResult(response=_EMPTY_CURATION)),
-    ):
-        await agent.generate_task()
-
-    assert _activation_tuples(mem_fs, agent) == []
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_golden_first_bridge_wins_lower_bridge_not_called(make_agent, mem_fs) -> None:  # type: ignore[no-untyped-def]
-    """Precedence: once self-directed-success fills the slot, the
-    forced-read bridge is never consulted — one record, first bridge's."""
-    from maestro.memory import TaskRecord
-
-    agent = make_agent()
-    # Isolate: satisfy integration-cadence and keep rate gates quiet.
-    agent.config.investigation_rate_enabled = False
-    agent.memory.record_task(TaskRecord(
-        task_id="t-triage", goal="Triage unmerged branches and promote one",
-        plan=[], outcome="success", result_summary="triaged",
-        errors=[], duration_secs=10.0,
-        timestamp="2026-01-01T00:00:00",
-    ))
-
-    forced_read = MagicMock(return_value="steer B")
-    with (
-        patch(
-            "maestro.task_gates.check_self_directed_success_rate",
-            return_value="steer A",
-        ),
-        patch("maestro.task_gates.check_forced_read_directive", forced_read),
-        patch(
-            "maestro.loop.task_generation.query",
-            AsyncMock(return_value=MockQueryResult(response=_EMPTY_CURATION)),
-        ),
-    ):
-        await agent.generate_task()
-
-    assert _activation_tuples(mem_fs, agent) == [
-        ("self_directed_success", "directive_set", "steer A"),
-    ]
-    forced_read.assert_not_called()
-
-
-def test_generate_task_source_has_no_directive_guards() -> None:
-    """Step-2 acceptance (proposal 069): the inline ``if not
-    model.next_task_directive:`` guard pattern is gone from the
-    task-generation body — precedence lives in GATE_CHAIN order."""
-    import inspect
-
-    from maestro.loop import task_generation
-
-    source = inspect.getsource(task_generation)
-    assert "if not model.next_task_directive" not in source

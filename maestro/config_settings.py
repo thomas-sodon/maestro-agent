@@ -141,14 +141,13 @@ class _GithubSettings(_Section):
 
 class _WorkSettings(_Section):
     work_focus_profile: str = Field(alias="focus_profile")
-    work_task_framing: str = Field(alias="task_framing")
     work_repo_workspace: str = Field(alias="repo_workspace")
     work_github_repo: str = Field(alias="github_repo")
     work_gate_source_path: str = Field(alias="gate_source_path")
     work_gate_tests_path: str = Field(alias="gate_tests_path")
     work_gate_lint_extra_paths: list[str] = Field(alias="gate_lint_extra_paths")
 
-    @field_validator("work_focus_profile", "work_task_framing")
+    @field_validator("work_focus_profile")
     @classmethod
     def _check_framing(cls, value: str) -> str:
         if value not in VALID_WORK_FRAMINGS:
@@ -166,7 +165,6 @@ class _TimeoutsSettings(_Section):
     implement_timeout: _NumericInt = Field(alias="implement", gt=0)
     pr_creation_timeout: _NumericInt = Field(alias="pr_creation", gt=0)
     gh_timeout: _NumericInt = Field(alias="gh", gt=0)
-    shutdown_timeout: _NumericFloat = Field(alias="shutdown", gt=0, allow_inf_nan=False)
 
 
 class _DashboardSettings(_Section):
@@ -189,12 +187,11 @@ class _LoopSettings(_Section):
     loop_interval: _NumericInt = Field(alias="interval", ge=1)
     loop_evolve_every: _NumericInt = Field(alias="evolve_every", ge=0)
     loop_task_every: _NumericInt = Field(alias="task_every", ge=0)
-    task_queue_max: _NumericInt = Field(ge=0, le=1000)
     loop_dream_every: _NumericInt = Field(alias="dream_every", ge=0)
     loop_audit_self_every: _NumericInt = Field(alias="audit_self_every", ge=0)
-    loop_contemplate_every: _NumericInt = Field(alias="contemplate_every", ge=0)
     loop_curate_every: _NumericInt = Field(alias="curate_every", ge=0)
     loop_curate_enabled: bool = Field(alias="curate_enabled")
+    loop_implementation_enabled: bool = Field(alias="implementation_enabled")
     loop_curate_min_plan_age_hours: _NumericFloat = Field(
         alias="curate_min_plan_age_hours", ge=0, allow_inf_nan=False
     )
@@ -215,34 +212,12 @@ class _LoopSettings(_Section):
         alias="pending_cluster_threshold", allow_inf_nan=False
     )
     loop_pending_cluster_max: _NumericInt = Field(alias="pending_cluster_max")
-    loop_pending_cluster_sweep_enabled: bool = Field(
-        alias="pending_cluster_sweep_enabled"
-    )
-    loop_restatement_sweep_enabled: bool = Field(alias="restatement_sweep_enabled")
-    loop_obsolete_directive_actuator_enabled: bool = Field(
-        alias="obsolete_directive_actuator_enabled"
-    )
-    loop_restatement_concept_key_enabled: bool = Field(
-        alias="restatement_concept_key_enabled"
-    )
-    loop_pending_plan_submit_block_threshold: _NumericInt = Field(
-        alias="pending_plan_submit_block_threshold"
-    )
-    loop_plan_review_expiry_days: _NumericInt = Field(alias="plan_review_expiry_days")
     loop_max_replans: _NumericInt = Field(alias="max_replans", ge=0)
     max_consecutive_remediation: _NumericInt = Field(ge=0)
     checkpoint_max_age_days: _NumericInt = Field(ge=0)
     post_implement_review: bool
     task_branch_reuse_enabled: bool
     planning_excludes_remediation_enabled: bool
-    self_directed_tasks_enabled: bool
-    generation_admission_enabled: bool
-    generation_admission_theme_fraction: _NumericFloat = Field(
-        ge=0.0, le=1.0, allow_inf_nan=False
-    )
-    generation_admission_window: _NumericInt = Field(ge=1)
-    pre_mint_generation_gate_enabled: bool
-    self_model_external_anchor_enabled: bool
     tend_prs_enabled: bool
     tend_prs_every: _NumericInt = Field(ge=1)
     tend_bug_comments_enabled: bool
@@ -276,23 +251,6 @@ class _LoopSettings(_Section):
     peak_throttle_weekdays_only: bool
     peak_throttle_rate_multiplier: _NumericFloat = Field(gt=0, allow_inf_nan=False)
     long_context_implementation_enabled: bool
-    experiment_cadence: _NumericInt = Field(ge=1)
-    promotable_backlog_threshold: _NumericInt = Field(ge=0)
-    promotable_backlog_directive_enabled: bool
-    promotable_branch_hint_enabled: bool
-    promotable_branch_max_shown: _NumericInt = Field(ge=1)
-    prior_task_context_enabled: bool
-    integration_cadence: _NumericInt = Field(ge=1)
-    branchless_streak_threshold: _NumericInt = Field(ge=1)
-    investigation_streak_threshold: _NumericInt = Field(ge=1)
-    investigation_streak_enabled: bool
-    investigation_rate_window: _NumericInt = Field(ge=1)
-    investigation_rate_threshold: _NumericFloat = Field(ge=0.0, le=1.0, allow_inf_nan=False)
-    investigation_rate_enabled: bool
-    readmission_construction_directive_enabled: bool
-    readmission_construction_ratio_threshold: _NumericFloat = Field(
-        ge=0.0, le=1.0, allow_inf_nan=False
-    )
     remediation_noop_threshold: _NumericInt = Field(ge=1)
     remediation_noop_gate_enabled: bool
     branch_resolved_gate_enabled: bool
@@ -313,29 +271,28 @@ class _LoopSettings(_Section):
     standdown_refutation_release_cap: _NumericInt = Field(ge=1)
     owned_act_preempt_enabled: bool
     multi_pr_proposals_enabled: bool
+    plan_workflow_enabled: bool
+    plan_lineage_enabled: bool
+    plan_critic_enabled: bool
+    plan_unaffected_sites_enabled: bool
+    plan_forced_callsites_enabled: bool
+    plan_gap_survey_enabled: bool
     unwinnable_race_re_entry_threshold: _NumericInt = Field(ge=1)
     require_claude_md_update: bool
     session_landing_enabled: bool
     obligation_fork_floor_enabled: bool
     owned_committed_push_actuator_enabled: bool
     progress_aware_lap_budget_enabled: bool
-    dropped_directive_replay_enabled: bool
     uncalled_symbol_gate_enabled: bool
     criteria_alignment_enabled: bool
-    compound_scope_gate_enabled: bool
-    phantom_premise_gate_enabled: bool
-    investigation_observable_gate_enabled: bool
     plan_grounding_enabled: bool
     generator_reality_grounding_enabled: bool
     uncalled_symbol_max_allowed: _NumericInt = Field(ge=0)
-    quiet_skip_enabled: bool
     self_review_max_rounds: _NumericInt = Field(ge=0)
     self_review_own_session_enabled: bool
     auto_fix_max_rounds: _NumericInt = Field(ge=0)
     gate_convergence_ceiling: _NumericInt = Field(ge=1)
     gate_observation_enabled: bool
-    conscious_workspace_observe_enabled: bool
-    conscious_workspace_broadcast_enabled: bool
     gate_lease_enabled: bool
     gate_lease_cgroup_reserve_enabled: bool
     gate_lease_admission_cap_enabled: bool
@@ -348,11 +305,9 @@ class _LoopSettings(_Section):
     max_implementation_attempts: _NumericInt = Field(ge=1)
     attempt_disposition_enabled: bool
     max_resume_attempts: _NumericInt = Field(ge=1)
-    grounded_reflection_enabled: bool
     grounded_planning_enabled: bool
     grounded_planning_callers: list[str]
     grounded_planning_rejection_tool_enabled: bool
-    stale_repeat_bet_guard_enabled: bool
     max_implementations_per_iteration: _NumericInt = Field(ge=1)
     max_open_evolution_prs: _NumericInt
     executor_loop_detect_repeats: _NumericInt = Field(ge=2)
@@ -360,9 +315,6 @@ class _LoopSettings(_Section):
 
 
 class _AuditSettings(_Section):
-    audit_stall_threshold: _NumericInt = Field(alias="stall_threshold", ge=1)
-    audit_stall_block_enabled: bool = Field(alias="stall_block_enabled")
-    audit_stale_entry_enabled: bool = Field(alias="stale_entry_enabled")
     audit_impact_review_enabled: bool = Field(alias="impact_review_enabled")
     audit_impact_review_after_days: _NumericInt = Field(
         alias="impact_review_after_days", ge=0
@@ -374,64 +326,18 @@ class _AuditSettings(_Section):
     orphaned_cure_age_cycles: _NumericInt = Field(ge=1)
     orphaned_cure_retire_enabled: bool
     orphaned_cure_retire_age_cycles: _NumericInt = Field(ge=1)
-    phantom_escalation_enabled: bool
-    phantom_escalation_delivery_enabled: bool
-    unconfirmed_landing_enabled: bool
-    unconfirmed_landing_age_cycles: _NumericInt = Field(ge=1)
-    unconfirmed_landing_forced_enabled: bool
-    audit_ungrounded_closure_enabled: bool = Field(alias="ungrounded_closure_enabled")
     construction_dominance_enabled: bool
     construction_dominance_threshold: _NumericFloat = Field(
         ge=0.0, le=1.0, allow_inf_nan=False
     )
     construction_dominance_window: _NumericInt = Field(ge=1)
-    phantom_partial_prune_enabled: bool
-    undercredited_landing_enabled: bool
     reconcile_near_miss_enabled: bool
     reconcile_near_max_behind: _NumericInt = Field(ge=1)
     green_ready_handoff_enabled: bool
     banked_owned_act_enabled: bool
     owned_act_drought_enabled: bool
-    branch_promotion_pressure_enabled: bool
     owned_act_drought_window: _NumericInt = Field(ge=1)
     owned_act_drought_min_backlog: _NumericInt = Field(ge=1)
-    audit_reality_refutation_display_enabled: bool = Field(
-        alias="reality_refutation_display_enabled"
-    )
-    audit_undefined_coinage_display_enabled: bool = Field(
-        alias="undefined_coinage_display_enabled"
-    )
-    audit_costume_display_enabled: bool = Field(alias="costume_display_enabled")
-    audit_flag_horizon_display_enabled: bool = Field(
-        alias="flag_horizon_display_enabled"
-    )
-    audit_split_due_sensor_enabled: bool = Field(alias="split_due_sensor_enabled")
-    audit_split_due_directive_enabled: bool = Field(alias="split_due_directive_enabled")
-    audit_undefined_coinage_directive_enabled: bool = Field(
-        alias="undefined_coinage_directive_enabled"
-    )
-    audit_reality_refutation_threshold: _NumericInt = Field(
-        alias="reality_refutation_threshold", ge=1
-    )
-    audit_reality_refutation_enabled: bool = Field(alias="reality_refutation_enabled")
-    retire_unlanded_limitations_enabled: bool
-    generative_debt_threshold: _NumericInt = Field(ge=1)
-    audit_self_calibration_enabled: bool = Field(alias="self_calibration_enabled")
-    audit_calibration_verdict_authority_enabled: bool = Field(
-        alias="calibration_verdict_authority_enabled"
-    )
-    audit_evidence_bound_claims_enabled: bool = Field(
-        alias="evidence_bound_claims_enabled"
-    )
-    audit_closed_reference_enabled: bool = Field(
-        alias="closed_reference_enabled"
-    )
-    audit_refutation_accountability_enabled: bool = Field(
-        alias="refutation_accountability_enabled"
-    )
-    audit_refutation_rejection_cycles: _NumericInt = Field(
-        alias="refutation_rejection_cycles", ge=1
-    )
 
 
 class _CliSettings(_Section):
@@ -484,15 +390,6 @@ class _SdkSettings(_Section):
         alias="rate_limit_idle_max_probe_interval", ge=10
     )
     sdk_max_concurrent_queries: _NumericInt = Field(alias="max_concurrent_queries", ge=1)
-    sdk_single_use_evolution_calls_enabled: bool = Field(
-        alias="single_use_evolution_calls_enabled"
-    )
-    sdk_call_policy_resolution_enabled: bool = Field(
-        alias="call_policy_resolution_enabled"
-    )
-    sdk_enforced_tool_surface_enabled: bool = Field(
-        alias="enforced_tool_surface_enabled"
-    )
     sdk_stream_idle_timeout_seconds: _NumericFloat = Field(
         alias="stream_idle_timeout_seconds", ge=0, allow_inf_nan=False
     )
@@ -526,31 +423,6 @@ class _EmailSettings(_Section):
     email_max_length: _NumericInt = Field(alias="max_length", ge=1)
 
 
-class _ArtifactsSettings(_Section):
-    artifact_review_enabled: bool = Field(alias="review_enabled")
-    artifact_review_every: _NumericInt = Field(alias="review_every", ge=1)
-    artifact_review_batch_size: _NumericInt = Field(alias="review_batch_size", ge=1)
-    artifact_review_max_file_bytes: _NumericInt = Field(alias="review_max_file_bytes", ge=1)
-    artifact_review_max_files_per_task: _NumericInt = Field(
-        alias="review_max_files_per_task", ge=1
-    )
-    artifact_review_max_bundle_bytes: _NumericInt = Field(
-        alias="review_max_bundle_bytes", ge=1
-    )
-
-
-class _PublicationSettings(_Section):
-    publication_enabled: bool = Field(alias="enabled")
-    publication_owner: str = Field(alias="owner")
-    publication_copyright_holder: str = Field(alias="copyright_holder", min_length=1)
-    publication_license: str = Field(alias="license", min_length=1)
-    publication_secret_scan_enabled: bool = Field(alias="secret_scan_enabled")
-    publication_executing_stale_timeout_seconds: _NumericInt = Field(
-        alias="executing_stale_timeout_seconds", ge=60
-    )
-    publication_push_retry_limit: _NumericInt = Field(alias="push_retry_limit", ge=1)
-
-
 class _McpSettings(_Section):
     context7_mcp_enabled: bool = Field(alias="context7_enabled")
     context7_mcp_command: str = Field(alias="context7_command", min_length=1)
@@ -565,6 +437,7 @@ _GITHUB_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 class _EvolutionFuelSettings(_Section):
     evolution_fuel_max_plans_per_gap: _NumericInt = Field(alias="max_plans_per_gap", ge=1)
+    evolution_fuel_max_live_mints: _NumericInt = Field(alias="max_live_mints", ge=1)
     evolution_fuel_red_main_grace_hours: _NumericFloat = Field(
         alias="red_main_grace_hours", ge=0, allow_inf_nan=False,
     )
@@ -606,8 +479,6 @@ _SECTION_MODELS: dict[str, type[_Section]] = {
     "sdk": _SdkSettings,
     "messaging": _MessagingSettings,
     "email": _EmailSettings,
-    "artifacts": _ArtifactsSettings,
-    "publication": _PublicationSettings,
     "mcp": _McpSettings,
     "evolution_fuel": _EvolutionFuelSettings,
 }
@@ -807,7 +678,7 @@ def build_config_via_pydantic(
 
     # Section-level analogue of ``_Section``'s per-key ``extra="forbid"``: a
     # top-level table that maps to no declarative model and is not a known
-    # external section (today ``[review]``) fails loud at load, replacing the
+    # external section (``_KNOWN_EXTERNAL_SECTIONS``) fails loud at load, replacing the
     # legacy loader's silent drop-and-warn of an unrecognised section (a typo
     # like ``[looop]``) with a hard error on the authoritative path.
     unknown_sections = set(merged) - set(_SECTION_MODELS) - _KNOWN_EXTERNAL_SECTIONS
@@ -815,8 +686,8 @@ def build_config_via_pydantic(
         raise ValueError(
             "Unknown top-level TOML section(s): "
             f"{', '.join(sorted(unknown_sections))}. Every section must map to a "
-            "declarative model in _SECTION_MODELS or be a known external section "
-            f"({', '.join(sorted(_KNOWN_EXTERNAL_SECTIONS))})."
+            "declarative model in _SECTION_MODELS or be named in "
+            "_KNOWN_EXTERNAL_SECTIONS."
         )
 
     flat: dict[str, Any] = {}
@@ -857,7 +728,6 @@ def build_config_via_pydantic(
     kwargs["dashboard_token"] = os.environ.get("MAESTRO_DASHBOARD_TOKEN")
     kwargs["email_address"] = os.environ.get("MAESTRO_EMAIL_ADDRESS")
     kwargs["email_password"] = os.environ.get("MAESTRO_EMAIL_PASSWORD")
-    kwargs["email_thomas"] = os.environ.get("MAESTRO_EMAIL_THOMAS")
     kwargs["sdk_phase_providers"] = phase_providers
     if pricing:
         kwargs["sdk_pricing"] = pricing

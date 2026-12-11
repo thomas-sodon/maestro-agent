@@ -278,57 +278,6 @@ async def test_planner_decompose_prompt_drops_doc_step_when_flag_off() -> None:
 
 
 @pytest.mark.asyncio
-async def test_planner_decompose_prepends_workspace_moment_both_paths() -> None:
-    """Proposal 130: a non-empty ``workspace_moment`` is prepended once to the
-    front of the assembled prompt on both the bare-``query()`` and
-    ``query_on_session`` delivery paths; an empty moment (the default, flag-off
-    path) leaves the prompt byte-identical.
-    """
-    from unittest.mock import MagicMock
-
-    moment = (
-        "## Conscious moment (broadcast to task_execution)\n"
-        "Focus: the focus"
-    )
-    planner = Planner()
-
-    # --- Bare query() path ---
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response='{"steps": []}')
-        await planner.decompose("goal", "ctx")
-    prompt_off_bare = mock_q.call_args.kwargs["prompt"]
-
-    with patch("maestro.planner.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response='{"steps": []}')
-        await planner.decompose("goal", "ctx", workspace_moment=moment)
-    prompt_on_bare = mock_q.call_args.kwargs["prompt"]
-
-    assert prompt_on_bare.startswith(moment + "\n\n")
-    # Byte-identity: the only difference is the prepended block.
-    assert prompt_on_bare == moment + "\n\n" + prompt_off_bare
-
-    # --- query_on_session path (prompt is the second positional arg) ---
-    with patch(
-        "maestro.planner.query_on_session", new_callable=AsyncMock,
-    ) as mock_qos:
-        mock_qos.return_value = MockQueryResult(response='{"steps": []}')
-        await planner.decompose("goal", "ctx", session=MagicMock())
-    prompt_off_sess = mock_qos.call_args.args[1]
-
-    with patch(
-        "maestro.planner.query_on_session", new_callable=AsyncMock,
-    ) as mock_qos:
-        mock_qos.return_value = MockQueryResult(response='{"steps": []}')
-        await planner.decompose(
-            "goal", "ctx", session=MagicMock(), workspace_moment=moment,
-        )
-    prompt_on_sess = mock_qos.call_args.args[1]
-
-    assert prompt_on_sess.startswith(moment + "\n\n")
-    assert prompt_on_sess == moment + "\n\n" + prompt_off_sess
-
-
-@pytest.mark.asyncio
 async def test_planner_replan_passes_json_complete() -> None:
     """replan threads json_complete through both session and stateless paths."""
     from unittest.mock import MagicMock

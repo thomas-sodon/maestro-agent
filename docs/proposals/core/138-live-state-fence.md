@@ -14,7 +14,7 @@
 
 Maestro's own quality gate is writing test traffic into production state. When the loop runs pytest, it does so from inside the live workspace. Tests there leave process-global SDK sinks pointed at the live data directory. For the rest of that pytest process, every test that drives the SDK seam appends a real cost sample to `data/cost_samples.jsonl` and writes a session log under `data/logs/sdk/`. In the week measured below, **every** test-caller row in the production cost ledger falls inside one of the loop's own gate-run windows. 91% of all rows in the hot ledger are test traffic, and 70% of recent SDK session-log files are test runs.
 
-This matters now because cost telemetry is one of the instruments Maestro uses to measure itself. The burn-rate throttle reads this ledger and so do the cost reports. The per-caller cost/effort analysis that prompted this proposal was also built on it. Phantom test spend moves the throttle: up to $— in a single 5-hour window, 11.5% of that window's $— budget. Test fixtures that reuse real caller names (`introspect`, `planner`, `execute_step`, …) also inflate per-call-site counts in ways a caller filter cannot undo. The "never write to the file system" testing rule exists only as prose. `mem_fs` protects a test only while that test is running, and the leak happens *after* it ends.
+This matters now because cost telemetry is one of the instruments Maestro uses to measure itself. The burn-rate throttle reads this ledger and so do the cost reports. The per-caller cost/effort analysis that prompted this proposal was also built on it. Phantom test spend moves the throttle: up to $8.02 in a single 5-hour window, 11.5% of that window's $70 budget. Test fixtures that reuse real caller names (`introspect`, `planner`, `execute_step`, …) also inflate per-call-site counts in ways a caller filter cannot undo. The "never write to the file system" testing rule exists only as prose. `mem_fs` protects a test only while that test is running, and the leak happens *after* it ends.
 
 The failure class is: **state configured inside one test outlives it and later reaches a real, live-state path, because nothing owns the lifetime of process-global sinks and nothing stops a test process from writing live state.** The remedy closes this class with two structural pieces and one cleanup:
 
@@ -26,17 +26,17 @@ When this lands, a test that leaks a sink cannot pollute anything, because the o
 
 ## Production Evidence
 
-`$DATA_DIR` = `/opt/maestro/data`, resolved through the `maestro-loop` bind mount (`/opt/maestro` → `/workspace`). All reads were read-only.
+`$DATA_DIR` = `/home/maestro/maestro/data`, resolved through the `maestro-loop` bind mount (`/home/maestro/maestro` → `/workspace`). All reads were read-only.
 
 **Test-caller rows in `cost_samples.jsonl`.** "Test-caller" means one of the 11 caller literals that appear as `caller=` values in `tests/` and never as a `caller=` value in `maestro/`: `test`, `tracker`, `contemplate`, `a`, `b`, `c1`, `c2`, `t`, `phase-a`, `non_probe`, `test_caller`. (`contemplate` does appear as a string in `maestro/`, as a CLI subcommand and phase name, but never as a caller label.) The figures below also count the fixture rows under the real fallback name `unknown` and the real probe name `warning_hold_probe`, which the gate-window test separates.
 
 | Window | Finding |
 |---|---|
 | whole hot ledger, 2026-08-16T10:48Z → 2026-09-24T12:17Z | 195,918 rows; **177,970 (90.8%)** carry a test-caller signature. The first one is at 2026-08-16T11:17:18Z, 29 minutes after the oldest hot row, so the leak predates the visible ledger (`archive_threshold_days = 0`, no cold sibling). |
-| 7 full days, 2026-09-17T00:00Z → 2026-09-24T00:00Z | 26,522 test-signature rows costing **$—**, against $— of real-named spend: **13.5% of the $— recorded**. |
-| same 7 days, joined with `gate_runs.jsonl` | **26,522 of 26,522 (100%)** fall inside a recorded gate-run window. There were 161 gate runs in the window, each carrying phantom spend. Gate-run sources: 170 `in_process`, 5 unlabelled (window 2026-09-17 → 2026-09-24T12:17Z). |
-| same 7 days, rolling 5 h | Maximum phantom spend in any `budget_rate_window_hours = 5.0` window: **$—**, starting 2026-09-17T21:31Z. That is 11.5% of the window budget (`max_loop_budget_usd_per_hour` × 5 h). |
-| 2026-09-17T00:00Z → 2026-09-24T12:17Z, real-named callers inside gate windows | `execute_step` 485 rows ($—, averaging about a tenth of a real step's cost), `introspect` 477 ($0), `planner` 318 ($0), `reflect` 159 ($0), `distill_findings` 159 ($0). These are fixture rows under production caller names. They inflate per-caller call counts (for example, 477 of the 819 `introspect` rows) and no caller-name filter can remove them. |
+| 7 full days, 2026-09-17T00:00Z → 2026-09-24T00:00Z | 26,522 test-signature rows costing **$73.58**, against $470.18 of real-named spend: **13.5% of the $543.76 recorded**. |
+| same 7 days, joined with `gate_runs.jsonl` | **26,522 of 26,522 (100%)** fall inside a recorded gate-run window. There were 161 gate runs in the window, costing $0.457 of phantom spend each. Gate-run sources: 170 `in_process`, 5 unlabelled (window 2026-09-17 → 2026-09-24T12:17Z). |
+| same 7 days, rolling 5 h | Maximum phantom spend in any `budget_rate_window_hours = 5.0` window: **$8.02**, starting 2026-09-17T21:31Z. That is 11.5% of the $70 window budget (`max_loop_budget_usd_per_hour = 14.00`). |
+| 2026-09-17T00:00Z → 2026-09-24T12:17Z, real-named callers inside gate windows | `execute_step` 485 rows ($16.70, averaging $0.034 against $0.36 for a real step), `introspect` 477 ($0), `planner` 318 ($0), `reflect` 159 ($0), `distill_findings` 159 ($0). These are fixture rows under production caller names. They inflate per-caller call counts (for example, 477 of the 819 `introspect` rows) and no caller-name filter can remove them. |
 
 Representative rows (the dev tree shows the same shapes):
 
@@ -57,7 +57,7 @@ Representative rows (the dev tree shows the same shapes):
 
 **Checked and clean.** `usage.jsonl` has 10,693 rows and none carries a test caller; its sink (`_usage_sink`) is installed by the agent, not by `cli.main`. The 1,111 transcript `.jsonl` sidecars in the same 8 days contain no test headers. `logs/maestro.log` shows no test traffic.
 
-**Dev tree corroboration.** `/opt/maestro-dev/data/` exists only because tests created it; no loop runs in that checkout. It holds 2,515 cost rows and 1,346 SDK log files.
+**Dev tree corroboration.** `/home/maestro/maestro.dev/data/` exists only because tests created it; no loop runs in that checkout. It holds 2,515 cost rows and 1,346 SDK log files.
 
 **Reproduction** (dev tree, 2026-09-24, `-p no:randomly --no-cov`):
 

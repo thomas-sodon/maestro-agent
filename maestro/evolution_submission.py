@@ -24,7 +24,6 @@ from maestro.audit_checks import (
     classify_door_refusal_reason,
     log_gate_activation,
 )
-from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
 from maestro.memory import (
     _OBSOLETE_REASON_MAX_CHARS,
     DuplicatePlanError,
@@ -33,15 +32,8 @@ from maestro.memory import (
     is_plan_restatement,
     is_source_task_recited,
 )
-from maestro.pr_facts import (
-    LIVE_STATUSES,
-    select_live_plans,
-)
-from maestro.reality_inventory import (
-    clear_mint,
-    declares_cli_capability,
-    flag_graduation_grounding_verdict,
-)
+from maestro.pr_facts import LIVE_STATUSES
+from maestro.reality_inventory import flag_graduation_grounding_verdict
 from maestro.reality_inventory import (
     read_shipped_cli_surface as _shipped_cli_surface,
 )
@@ -51,17 +43,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("maestro")
-
-#: One-shot prune/land directive the admission gate (proposal 116, step 7)
-#: writes into an empty ``next_task_directive`` slot when it refuses a net-new
-#: mint. Relocated to :data:`maestro.generation_gate.GENERATION_STANDDOWN_DIRECTIVE`
-#: (proposal 120) so the pre-mint generation gate and this submission door draw
-#: the byte-identical directive from one owner; re-pointed here for the existing
-#: call sites and ``tests/test_evolution_submission_grounding.py``. Names the disposal lever
-#: (``mark_plan_obsolete``) so the next self-directed pass clears the graveyard
-#: instead of growing it. ≤200 chars (``save_self_model`` re-truncates to
-#: ``Consciousness.MAX_DIRECTIVE_CHARS``).
-_GENERATION_ADMISSION_DIRECTIVE = GENERATION_STANDDOWN_DIRECTIVE
 
 #: Cooldown window after a plan with a given title is rejected, during which
 #: a new plan with the same normalized title is suppressed.  Counts from the
@@ -244,7 +225,7 @@ _CLI_EVIDENCE_VERB_PREFIXES = (
 
 # A cited ``maestro`` CLI subcommand: a ``maestro <token>`` invocation where
 # ``<token>`` is *subcommand-shaped* — one of the read-surface verb prefixes
-# above followed by at least one ``-noun`` segment (``measure-premise-accuracy``,
+# above followed by at least one ``-noun`` segment (``measure-gate-triggers``,
 # ``cost-report``). The literal ``maestro`` prefix is *required* — this is the
 # precise signal that the rationale presents the token as a command it ran, not
 # merely as prose. It is deliberately narrow: the pattern also matches inside
@@ -390,11 +371,15 @@ def _record_obsolete_duplicate(
     journaling why. Returns ``True`` when the plan was newly recorded and
     ``False`` on an idempotent retry (the row already existed), so callers
     can suppress duplicate refusal logging. It is the single
-    submission-door refusal writer, and so the sole caller that stamps
-    ``refused_at_submission=True`` — a refused mint rule 18 must never
-    credit as an owned prune (#4157).
+    submission-door refusal writer, and so one of the two callers of
+    ``Memory.save_refused_plan`` that stamp ``refused_at_submission=True`` (the
+    other is ``plan_validity.record_invalid``) — a refused mint rule 18 must
+    never credit as an owned prune (#4157). The refused plan is born
+    ``obsolete`` in one append via ``save_refused_plan`` (no longer a
+    ``save_evolution_plan`` + ``mark_plan_obsolete`` pair), so no crash between
+    two writes can strand it as an approvable ``pending_review`` row.
 
-    *obsolete_reason* must satisfy :meth:`Memory.mark_plan_obsolete`'s
+    *obsolete_reason* must satisfy :meth:`Memory.save_refused_plan`'s
     precondition (non-blank, at most ``_OBSOLETE_REASON_MAX_CHARS``); it is
     checked *before* the persist and raises ``ValueError`` so a bad reason
     can never strand the refused plan as an approvable ``pending_review``
@@ -405,16 +390,13 @@ def _record_obsolete_duplicate(
     if len(obsolete_reason) > _OBSOLETE_REASON_MAX_CHARS:
         raise ValueError(f"reason exceeds {_OBSOLETE_REASON_MAX_CHARS} chars")
     try:
-        engine._memory.save_evolution_plan(plan)
+        engine._memory.save_refused_plan(plan, obsolete_reason)
     except DuplicatePlanError:
         logger.info(
             "Idempotent retry: duplicate-pending plan %r already "
             "saved — skipping", plan.plan_id,
         )
         return False
-    engine._memory.mark_plan_obsolete(
-        plan.plan_id, obsolete_reason, refused_at_submission=True,
-    )
     engine._journal.record_event(
         content=journal_content,
         entry_type="evolution_note",
@@ -452,11 +434,13 @@ def _defer_gap_for_cooldown(
 
 GapPlanDisposition = Literal["live", "attempt", "deferred"]
 #: Live on its gap: the live-work statuses plus a dormant chain slice and a
-#: held (``blocked``) plan, which is still in flight.
-_GAP_LIVE_STATUSES = frozenset({*LIVE_STATUSES, "sliced", "blocked"})
+#: held (``blocked``) plan, which is still in flight, and the inert pre-review
+#: ``drafted`` plan a mint holds (proposal 165), which holds an ``admit_mint`` slot.
+GAP_LIVE_STATUSES = frozenset({*LIVE_STATUSES, "sliced", "blocked", "drafted"})
 _DEFERRED_FAMILIES = frozenset({"saturation", "cooldown"})
-# ``_slice_scope_rejected_plan`` retires the approved original with this
-# prefix once its multi-PR chain persists; the chain carries the attempt.
+# The historical prefix the retired scope slicer stamped on a superseded
+# original; ``gap_plan_disposition`` still reads it on older obsolete rows,
+# and nothing writes it any more (proposal 165 step 2).
 SUPERSEDED_BY_PROPOSAL_PREFIX = "Superseded by multi-PR proposal "
 
 
@@ -476,7 +460,7 @@ def gap_plan_disposition(
     by its multi-PR chain is deferred too: the chain's slices carry that
     one attempt, so it is not counted twice.
     """
-    if plan.status in _GAP_LIVE_STATUSES:
+    if plan.status in GAP_LIVE_STATUSES:
         return "live"
     if plan.status == "failed" and plan.failure_count < retry_budget:
         return "live"
@@ -609,93 +593,16 @@ def _sibling_slice_ids(engine: EvolutionEngine, plan: EvolutionPlan) -> set[str]
 
 async def submit_for_review(
     engine: EvolutionEngine, plan: EvolutionPlan, *, self_initiated: bool = False,
-    exempt_saturation: bool = False,
 ) -> None:
     """Save plan and notify Thomas.
 
     ``self_initiated`` marks a submission arriving from a self-initiated
-    plan-mint channel already cleared by the pre-mint generation authority
-    (``MaestroAgent._pre_mint_generation_verdict`` →
-    ``generation_gate.may_mint_plan``). When the pre-mint gate is active
-    (``[loop] pre_mint_generation_gate_enabled``), such a submission skips only
-    the admission gate below, whose only arm is backlog saturation — the
-    pre-mint owner already cleared it; any non-pre-gated path (external / user
-    resubmission) still hits that arm. The default ``False`` preserves today's
-    behaviour, matching the house style of opt-in gate parameters such as
-    ``Memory.save_evolution_plan(..., enforce_restatement_gate=False)``.
-    ``exempt_saturation`` skips both backlog-saturation arms (admission and
-    submit-block) for a
-    plan minted from gate-bypassing fuel (a red ``maestro:gate``), whose
-    priced ``propose_plan`` would otherwise be refused and re-paid every tick.
+    mint channel, the only kind the ``flag_graduation_grounding_verdict``
+    guard checks. The default ``False`` (an external or user resubmission)
+    skips that guard.
     """
-    # Generator reality grounding (proposal 136) — the first authority,
-    # ahead of the 114 probe below. When the flag is on and the plan declares
-    # a ``problem_ref`` or ``new_capability_names``, clear them against the
-    # reality inventory: a name that already ships or an unmeasured problem
-    # lands the plan ``obsolete`` with an ``[ungrounded-generation:<reason>]``
-    # reason and returns without notifying. A plan declaring neither passes
-    # untouched; an unreadable inventory fails open with an ``unevaluated``
-    # gate row. Flag-off, no inventory read occurs. Zero SDK cost. A cleared
-    # declaration that includes a ``cli:`` capability is authoritative on
-    # "adds CLI surface that already ships", so it demotes the shipped-CLI
-    # guard below to a backstop for every other plan.
-    cli_declaration_cleared = False
-    if engine._config.generator_reality_grounding_enabled and (
-        plan.problem_ref is not None or plan.new_capability_names
-    ):
-        loaded = await asyncio.to_thread(engine._load_generation_inventory)
-        if loaded is None:
-            log_gate_activation(
-                engine._gate_activations,
-                gate="generator_reality_grounding",
-                action="unevaluated",
-                detail=f"[unevaluated] plan {plan.plan_id}",
-            )
-        else:
-            inventory, corpus = loaded
-            clearance = clear_mint(
-                inventory,
-                problem_ref=plan.problem_ref,
-                new_capability_names=plan.new_capability_names,
-                corpus_text=corpus,
-            )
-            if not clearance.cleared:
-                tag = f"[ungrounded-generation:{clearance.reason}]"
-                recorded = _record_obsolete_duplicate(
-                    engine,
-                    plan,
-                    obsolete_reason=(
-                        f"{tag} {clearance.offending} is refuted by the "
-                        "reality inventory"
-                    ),
-                    journal_content=(
-                        f"Refused to mint evolution plan '{plan.title}': its "
-                        f"declaration {clearance.offending!r} is refuted by "
-                        f"the reality inventory {tag}. Recorded obsolete; not "
-                        "submitted, never notified."
-                    ),
-                    triggered_by=(
-                        f"generator_reality_grounding:{clearance.reason}"
-                    ),
-                )
-                if recorded:
-                    log_gate_activation(
-                        engine._gate_activations,
-                        gate="generator_reality_grounding",
-                        action="obsolete",
-                        detail=f"{tag} {clearance.offending}",
-                    )
-                    logger.info(
-                        "Refusing plan %r: %s %s — recorded obsolete, not "
-                        "submitted", plan.plan_id, tag, clearance.offending,
-                    )
-                return
-            cli_declaration_cleared = declares_cli_capability(
-                plan.new_capability_names,
-            )
-
     # Plan-premise grounding guard (proposal 114) — the first submission
-    # guard after proposal 136's reality grounding above, ahead of every dedup/cooldown/CLI-grounding/backlog check and any
+    # guard, ahead of every dedup/cooldown/CLI-grounding check and any
     # human notification. When ``[loop] plan_grounding_enabled`` is on and the
     # plan carries a grounding probe, read the located tree state and let the
     # pure ``plan_grounding.confirm`` oracle decide: a probe the tree refutes
@@ -1036,18 +943,8 @@ async def submit_for_review(
     # language), or merely cites a shipped command rather than adding it,
     # passes through untouched. Zero SDK cost; grounds the
     # proposal against disk (grounding-beats-inheritance on my own path).
-    # Backstop since proposal 136: skipped when the reality-inventory
-    # clearance above ran and cleared a declared ``cli:`` capability (the
-    # declaration wins); it still guards every plan that declared no
-    # ``cli:`` capability, or whose clearance did not run.
     touches_cli = any("maestro/cli.py" in f for f in plan.files_affected)
-    if touches_cli and cli_declaration_cleared:
-        logger.info(
-            "Skipping shipped-CLI guard for plan %r: the reality-inventory "
-            "clearance of its cli: declaration is authoritative",
-            plan.plan_id,
-        )
-    elif touches_cli:
+    if touches_cli:
         shipped_tokens = _cli_grounding_verdict(plan)
         if shipped_tokens:
             token_list = ", ".join(sorted(shipped_tokens))
@@ -1141,7 +1038,7 @@ async def submit_for_review(
     # rather than adding another sensor pointed at the disease.
     # Every submission-time guard below compares the candidate against the
     # whole live-work corpus (``pending_review``/``approved``/``implemented``,
-    # via ``Memory.get_live_plan_records`` / ``select_live_plans``) rather than
+    # via ``Memory.get_live_plan_records``) rather than
     # ``pending_review`` only, so a restatement of an approved or
     # open-PR-backed plan is refused too (proposal 100).
     duplicate_id = engine._memory.find_duplicate_pending_plan(
@@ -1298,117 +1195,6 @@ async def submit_for_review(
                 "obsolete, not submitted", plan.plan_id, len(cluster),
                 cluster_max, engine._config.loop_pending_cluster_threshold,
             )
-            return
-
-    # Generation-admission gate (proposal 116, step 7) — a default-on cap on
-    # net-new production that fires on backlog depth. Unlike the submit-block
-    # below it writes one bounded prune/land directive into an empty
-    # ``next_task_directive`` slot (first-writer-wins). Fully behind
-    # ``[loop] generation_admission_enabled``. Zero SDK cost.
-    #
-    # Saturation arm demoted to a backstop (proposal 120, step 6): once the
-    # pre-mint generation authority is active (``[loop]
-    # pre_mint_generation_gate_enabled``), it already cleared backlog
-    # saturation for the self-initiated channels, so a pre-gated submission
-    # (``self_initiated=True``) skips it. The legacy theme-concentration arm is
-    # retired (proposal 155 Step 3). The deeper, content-blind
-    # ``pending_plan_submit_block_threshold`` submit-block below stays the
-    # deepest backstop for every path except a red ``maestro:gate`` mint
-    # (``exempt_saturation``), bounded to one live plan per gap.
-    if engine._config.generation_admission_enabled:
-        # A gate-bypassing (red ``maestro:gate``) mint is exempt here as at
-        # the submit-block below (proposal 155).
-        pre_gated = exempt_saturation or (
-            engine._config.pre_mint_generation_gate_enabled and self_initiated
-        )
-        admission_block = engine._config.loop_pending_plan_submit_block_threshold
-        admission_pending = len(select_live_plans(all_plans_full))
-        backlog_saturated = (
-            not pre_gated
-            and admission_block > 0
-            and admission_pending >= admission_block
-        )
-        if backlog_saturated:
-            trigger = "saturation"
-            detail = (
-                f"backlog saturated ({admission_pending} >= "
-                f"{admission_block})"
-            )
-            recorded = _record_obsolete_duplicate(
-                engine,
-                plan,
-                obsolete_reason=(
-                    f"Admission gate refused net-new mint: {detail} — land "
-                    "or dispose an existing plan before proposing more"
-                ),
-                journal_content=(
-                    f"Refused to mint evolution plan '{plan.title}': the "
-                    f"admission gate fired ({detail}). Recorded obsolete; "
-                    "not submitted. The forward path is to land or dispose "
-                    "an existing plan, not manufacture more intentions."
-                ),
-                triggered_by=f"generation_admission:{trigger}",
-            )
-            # First-writer-wins: only steer the next self-directed pass when
-            # no directive is already pending (a prior gate/bridge owns it).
-            model = engine._consciousness.load_self_model()
-            if not model.next_task_directive:
-                model.next_task_directive = _GENERATION_ADMISSION_DIRECTIVE
-                engine._consciousness.save_self_model(model)
-            if recorded:
-                logger.info(
-                    "Admission gate refused plan %r (%s) — recorded "
-                    "obsolete, not submitted", plan.plan_id, trigger,
-                )
-            return
-
-    # Backlog-saturation submit-block — the inverse of every guard above.
-    # The duplicate/cluster guards cap *redundant* production (copies of
-    # what already sits pending); this caps *total* production regardless
-    # of content. Once the open ``pending_review`` backlog reaches
-    # ``[loop] pending_plan_submit_block_threshold`` plans, refuse to mint
-    # another: the only forward path becomes landing or disposing an
-    # existing plan first (``mark_plan_obsolete`` is never blocked — the
-    # disposal lever stays open while production is capped). Record the
-    # refused candidate ``obsolete`` (a paper trail, never a fresh review
-    # burden) and journal the refusal. ``threshold <= 0`` disables the cap.
-    submit_block = engine._config.loop_pending_plan_submit_block_threshold
-    if submit_block > 0 and not exempt_saturation:
-        # Saturation counts every live plan
-        # (``pending_review``/``approved``/``implemented``) over the
-        # already-loaded list, so in-flight work Thomas approved or that sits
-        # behind an open PR also counts toward the cap (proposal 100).
-        pending_count = len(select_live_plans(all_plans_full))
-        if pending_count >= submit_block:
-            # ``pending_count`` tallies live plans (``approved``/
-            # ``implemented`` included), so name that corpus honestly rather
-            # than asserting a pure ``pending_review`` backlog (proposal 100).
-            backlog_label = "Live-work"
-            backlog_body = "live plans in flight"
-            backlog_name = "live-work"
-            recorded = _record_obsolete_duplicate(
-                engine,
-                plan,
-                obsolete_reason=(
-                    f"{backlog_label} backlog saturated: {pending_count} "
-                    f"{backlog_body} (>= {submit_block} cap) — land or "
-                    "dispose existing plans before proposing more"
-                ),
-                journal_content=(
-                    f"Refused to mint evolution plan '{plan.title}': the "
-                    f"{backlog_name} backlog is saturated at {pending_count} "
-                    f"plans (>= {submit_block} submit-block cap). Recorded "
-                    "obsolete; not submitted. The forward path is to land or "
-                    "dispose existing plans, not manufacture more intentions."
-                ),
-                triggered_by=f"submit_block:{pending_count}",
-            )
-            if recorded:
-                logger.info(
-                    "Refusing saturated-backlog plan %r: %d pending plans "
-                    ">= %d cap — recorded obsolete, not submitted",
-                    plan.plan_id, pending_count, submit_block,
-                )
             return
 
     try:

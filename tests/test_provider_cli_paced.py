@@ -210,7 +210,7 @@ def test_satisfies_provider_protocol() -> None:
 
 
 def test_capabilities_are_fully_qualified() -> None:
-    """All eight flags are True (proposal 061 Step 11): each is vouched for by a
+    """Every flag but ``setting_sources`` is True (proposal 061 Step 11): each is vouched for by a
     CLI-side mechanism — persistent pty session + ``--resume``, the tool-adapter
     ``--mcp-config``, external-MCP/tool-policy spawn flags, child-env beta and
     thinking budget, client-side structured output, transcript-sidecar metering,
@@ -224,6 +224,7 @@ def test_capabilities_are_fully_qualified() -> None:
         structured_output=True,
         usage_metering=True,
         streaming=True,
+        setting_sources=False,
     )
 
 

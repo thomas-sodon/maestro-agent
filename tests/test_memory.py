@@ -1,5 +1,5 @@
 """Tests for Memory persistence — TaskRecord, add_task, get_recent_tasks, task_count,
-get_success_rate, validate_task_history.  Fully mocked I/O via mem_fs."""
+get_success_rate.  Fully mocked I/O via mem_fs."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from maestro.memory import (
     EvolutionPlan,
     Memory,
     PlanStep,
-    PublicationProposal,
     TaskRecord,
     compute_plan_content_hash,
 )
@@ -26,6 +25,52 @@ FAKE_DIR = Path("/fake/mem")
 
 def _make_memory(mem_fs: dict[str, str]) -> Memory:
     return Memory(FAKE_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Production-dead method / attribute removal guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "validate_task_history",
+        "_load_all_tasks",
+        "_coerce_plan_steps_lenient",
+        "live_cited_source_task_ids",
+        "_parse_audit_line",
+    ],
+)
+def test_removed_dead_memory_methods_are_gone(name: str) -> None:
+    """The production-dead Memory methods are not redefined."""
+    assert not hasattr(Memory, name)
+
+
+@pytest.mark.parametrize(
+    "attr",
+    ["_rejections_path", "_question_resolutions_path", "_audit_history_path"],
+)
+def test_removed_write_only_path_attributes_are_gone(
+    mem_fs: dict[str, str], attr: str,
+) -> None:
+    """``Memory.__init__`` no longer assigns the write-only warning-source paths."""
+    mem = _make_memory(mem_fs)
+    assert not hasattr(mem, attr)
+
+
+def test_task_count_docstring_drops_validate_reference() -> None:
+    """The ``task_count`` docstring no longer points at the removed method."""
+    doc = Memory.task_count.__doc__ or ""
+    assert "validate_task_history" not in doc
+
+
+def test_live_cited_helper_docstring_drops_removed_method() -> None:
+    """The module-level helper docstring no longer names the removed method."""
+    from maestro.memory import _live_cited_source_task_ids
+
+    doc = _live_cited_source_task_ids.__doc__ or ""
+    assert "Memory.live_cited_source_task_ids" not in doc
 
 
 # ---------------------------------------------------------------------------
@@ -96,8 +141,7 @@ def test_record_task_uses_file_lock(mem_fs: dict[str, str]) -> None:
     ``Memory.archive`` rotates ``task_history.jsonl`` under ``file_lock``
     across ``read_text`` -> ``atomic_write``; an advisory ``flock`` only
     excludes writers who also take it, so an unlocked append landing inside
-    that window is destroyed by the rename.  Mirrors
-    ``test_write_artifact_review_uses_file_lock``.
+    that window is destroyed by the rename.
     """
     mem = _make_memory(mem_fs)
 
@@ -156,50 +200,6 @@ def test_record_task_validates_before_locking(mem_fs: dict[str, str]) -> None:
         ))
 
     assert called_with == []
-
-
-def test_record_task_round_trips_criteria_verdicts(mem_fs: dict[str, str]) -> None:
-    """A TaskRecord carrying criteria_verdicts survives write + read with the
-    structured list preserved verbatim."""
-    mem = _make_memory(mem_fs)
-    verdicts = [
-        {"criterion": "Feature A", "verdict": "MET", "evidence": "done in a.py"},
-        {"criterion": "Feature B", "verdict": "UNMET", "evidence": "no tests"},
-    ]
-    mem.record_task(TaskRecord(
-        task_id="t1",
-        goal="Test goal",
-        plan=[],
-        outcome="partial",
-        result_summary="ok",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-        criteria_verdicts=verdicts,
-    ))
-
-    tasks = mem.get_recent_tasks()
-    assert len(tasks) == 1
-    assert tasks[0].criteria_verdicts == verdicts
-
-
-def test_legacy_task_row_deserializes_criteria_verdicts_as_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """A legacy task_history.jsonl row written before the field existed (no
-    criteria_verdicts key) deserializes to criteria_verdicts is None."""
-    mem = _make_memory(mem_fs)
-    legacy = {
-        "task_id": "t1", "goal": "legacy goal", "plan": [],
-        "outcome": "success", "result_summary": "ok",
-        "errors": [], "duration_secs": 1.0,
-        "timestamp": "2025-01-01T00:00:00Z",
-    }
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = json.dumps(legacy) + "\n"
-
-    tasks = mem.get_recent_tasks()
-    assert len(tasks) == 1
-    assert tasks[0].criteria_verdicts is None
 
 
 def test_record_task_round_trips_push_delivered_true(mem_fs: dict[str, str]) -> None:
@@ -307,76 +307,6 @@ def test_legacy_task_row_deserializes_base_head_sha_as_none(
     got = mem.get_task_record("t1")
     assert got is not None
     assert got.base_head_sha is None
-
-
-def test_record_task_round_trips_workspace_citation(mem_fs: dict[str, str]) -> None:
-    """A TaskRecord carrying conscious-access citation provenance survives
-    write + read with values intact (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    mem.record_task(TaskRecord(
-        task_id="t1",
-        goal="goal",
-        plan=[],
-        outcome="success",
-        result_summary="ok",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-        workspace_moment_id="moment-abc",
-        workspace_item_ids=["item-1", "item-2"],
-    ))
-
-    got = mem.get_task_record("t1")
-    assert got is not None
-    assert got.workspace_moment_id == "moment-abc"
-    assert got.workspace_item_ids == ["item-1", "item-2"]
-
-
-def test_legacy_task_row_deserializes_workspace_citation_as_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """A legacy row written before the citation fields existed deserializes both
-    to None — the never-cited default, distinct from [] (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    legacy = {
-        "task_id": "t1", "goal": "legacy goal", "plan": [],
-        "outcome": "success", "result_summary": "ok",
-        "errors": [], "duration_secs": 1.0,
-        "timestamp": "2025-01-01T00:00:00Z",
-    }
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = json.dumps(legacy) + "\n"
-
-    got = mem.get_task_record("t1")
-    assert got is not None
-    assert got.workspace_moment_id is None
-    assert got.workspace_item_ids is None
-
-
-def test_task_workspace_item_ids_malformed_coerces(mem_fs: dict[str, str]) -> None:
-    """_parse_task_dict coerces workspace_item_ids the same way the plan path
-    does: non-str members are dropped from a list, and a non-list value (even a
-    str) collapses to None rather than loading unsanitized (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    base = {
-        "task_id": "t", "goal": "g", "plan": [], "outcome": "success",
-        "result_summary": "ok", "errors": [], "duration_secs": 1.0,
-        "timestamp": "2025-01-01T00:00:00Z",
-    }
-    rows = [
-        {**base, "task_id": "t-list",
-         "workspace_item_ids": ["ok", 3, None, "also-ok"]},
-        {**base, "task_id": "t-nonlist", "workspace_item_ids": "not-a-list"},
-    ]
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = "".join(
-        json.dumps(r) + "\n" for r in rows
-    )
-
-    listed = mem.get_task_record("t-list")
-    assert listed is not None
-    assert listed.workspace_item_ids == ["ok", "also-ok"]
-    nonlist = mem.get_task_record("t-nonlist")
-    assert nonlist is not None
-    assert nonlist.workspace_item_ids is None
 
 
 def test_task_record_extra_fields(mem_fs: dict[str, str]) -> None:
@@ -748,10 +678,7 @@ def test_task_count_matches_recorded_tasks(mem_fs: dict[str, str]) -> None:
 
 
 def test_task_count_includes_corrupted_lines(mem_fs: dict[str, str]) -> None:
-    """task_count counts all non-empty lines (fast path), including corrupt ones.
-
-    Per-entry JSON validation is in validate_task_history().
-    """
+    """task_count counts all non-empty lines (fast path), including corrupt ones."""
     mem = _make_memory(mem_fs)
     valid = json.dumps({
         "task_id": "t1", "goal": "ok", "plan": [],
@@ -761,7 +688,6 @@ def test_task_count_includes_corrupted_lines(mem_fs: dict[str, str]) -> None:
     tasks_path = str(FAKE_DIR / "task_history.jsonl")
     mem_fs[tasks_path] = valid + "\nCORRUPT LINE\n" + valid.replace("t1", "t2") + "\n"
     assert mem.task_count() == 3
-    assert mem.validate_task_history() == 2
 
 
 def test_task_count_returns_zero_for_empty_file(mem_fs: dict[str, str]) -> None:
@@ -911,116 +837,6 @@ def test_get_success_rate_respects_n(mem_fs: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# get_task — public lookup helper for the publication pipeline
-# ---------------------------------------------------------------------------
-
-
-def test_get_task_returns_matching_record(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.record_task(TaskRecord(
-        task_id="t1", goal="first", plan=[],
-        outcome="success", result_summary="", errors=[],
-        duration_secs=1.0, timestamp="2025-01-01T00:00:00Z",
-    ))
-    mem.record_task(TaskRecord(
-        task_id="t2", goal="second", plan=[],
-        outcome="success", result_summary="", errors=[],
-        duration_secs=1.0, timestamp="2025-01-02T00:00:00Z",
-    ))
-    found = mem.get_task("t2")
-    assert found is not None
-    assert found.goal == "second"
-
-
-def test_get_task_returns_none_when_missing(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.record_task(TaskRecord(
-        task_id="t1", goal="only", plan=[],
-        outcome="success", result_summary="", errors=[],
-        duration_secs=1.0, timestamp="2025-01-01T00:00:00Z",
-    ))
-    assert mem.get_task("nope") is None
-
-
-def test_get_task_returns_most_recent_when_duplicate_ids(
-    mem_fs: dict[str, str],
-) -> None:
-    """The JSONL log is append-only — a re-recorded task must surface
-    the latest version so the publication pipeline reads current state."""
-    mem = _make_memory(mem_fs)
-    mem.record_task(TaskRecord(
-        task_id="t1", goal="old", plan=[],
-        outcome="failure", result_summary="", errors=[],
-        duration_secs=1.0, timestamp="2025-01-01T00:00:00Z",
-        artifacts_dir="/old/dir",
-    ))
-    mem.record_task(TaskRecord(
-        task_id="t1", goal="new", plan=[],
-        outcome="success", result_summary="", errors=[],
-        duration_secs=1.0, timestamp="2025-01-02T00:00:00Z",
-        artifacts_dir="/new/dir",
-    ))
-    found = mem.get_task("t1")
-    assert found is not None
-    assert found.goal == "new"
-    assert found.artifacts_dir == "/new/dir"
-
-
-def test_get_task_empty_id_returns_none(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    assert mem.get_task("") is None
-
-
-# ---------------------------------------------------------------------------
-# validate_task_history
-# ---------------------------------------------------------------------------
-
-
-def test_validate_task_history_oserror_returns_zero(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    tasks_path_mock = MagicMock(spec=Path)
-    tasks_path_mock.exists.return_value = True
-    tasks_path_mock.read_text.side_effect = OSError("permission denied")
-    mem._tasks_path = tasks_path_mock
-    assert mem.validate_task_history() == 0
-
-
-def test_validate_task_history_empty_file_returns_zero(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = "   \n   \n"
-    assert mem.validate_task_history() == 0
-
-
-def test_validate_task_history_skips_blank_lines(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    valid = json.dumps({
-        "task_id": "t1", "goal": "ok", "plan": [],
-        "outcome": "success", "result_summary": "", "errors": [],
-        "duration_secs": 1.0, "timestamp": "2025-01-01T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = valid + "\n\n   \n" + valid.replace("t1", "t2") + "\n"
-    assert mem.validate_task_history() == 2
-
-
-def test_validate_task_history_counts_only_valid_json(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    valid = json.dumps({
-        "task_id": "t1", "goal": "ok", "plan": [],
-        "outcome": "success", "result_summary": "", "errors": [],
-        "duration_secs": 1.0, "timestamp": "2025-01-01T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = valid + "\nNOT JSON\n" + valid.replace("t1", "t2") + "\n"
-    assert mem.validate_task_history() == 2
-
-
-def test_validate_task_history_file_not_exists_returns_zero(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    tasks_path = str(FAKE_DIR / "task_history.jsonl")
-    assert tasks_path not in mem_fs
-    assert mem.validate_task_history() == 0
-
-
-# ---------------------------------------------------------------------------
 # empty_memory
 # ---------------------------------------------------------------------------
 
@@ -1094,173 +910,6 @@ def test_key_findings_absent_in_old_jsonl(mem_fs: dict[str, str]) -> None:
     tasks = mem.get_recent_tasks()
     assert len(tasks) == 1
     assert tasks[0].key_findings is None
-
-
-# ---------------------------------------------------------------------------
-# _load_all_tasks edge cases
-# ---------------------------------------------------------------------------
-
-
-def test_load_all_tasks_missing_file(mem_fs: dict[str, str]) -> None:
-    """_load_all_tasks returns [] when the tasks file does not exist."""
-    mem = _make_memory(mem_fs)
-    assert mem._load_all_tasks() == []
-
-
-def test_load_all_tasks_blank_lines(mem_fs: dict[str, str]) -> None:
-    """_load_all_tasks skips blank lines embedded in the JSONL file."""
-    mem = _make_memory(mem_fs)
-    record = {
-        "task_id": "t1", "goal": "g", "plan": [],
-        "outcome": "success", "result_summary": "ok",
-        "errors": [], "duration_secs": 1.0, "timestamp": "2024-01-01",
-        "source": "external", "branch": None,
-    }
-    tasks_path = str(FAKE_DIR / "task_history.jsonl")
-    mem_fs[tasks_path] = "\n" + json.dumps(record) + "\n\n"
-
-    tasks = mem._load_all_tasks()
-    assert len(tasks) == 1
-    assert tasks[0].task_id == "t1"
-
-
-def test_load_all_tasks_preserves_record_with_malformed_plan_step(
-    mem_fs: dict[str, str], caplog: Any,
-) -> None:
-    """A single malformed plan step drops only that step, not the whole record.
-
-    ``_load_all_tasks`` is the "preserve every record" migration path, so one
-    bad step must not discard its parent task or its sibling valid steps.  The
-    middle record mixes a valid step with a step missing the required
-    ``description`` (``TypeError``) and a non-dict step (``AttributeError``);
-    both malformed steps are dropped with a per-step warning while all three
-    records survive in order.
-    """
-    import logging
-
-    mem = _make_memory(mem_fs)
-
-    def _record(task_id: str, plan: list[Any]) -> dict[str, Any]:
-        return {
-            "task_id": task_id, "goal": "g", "plan": plan,
-            "outcome": "success", "result_summary": "ok",
-            "errors": [], "duration_secs": 1.0, "timestamp": "2024-01-01",
-        }
-
-    first = _record("t1", [{"step_id": "a1", "description": "ok"}])
-    middle = _record("t2", [
-        {"step_id": "s1", "description": "ok"},  # valid, survives
-        {"step_id": "s2"},                        # missing description -> TypeError
-        "garbage",                                # not a mapping -> AttributeError
-    ])
-    last = _record("t3", [{"step_id": "c1", "description": "ok"}])
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = (
-        json.dumps(first) + "\n" + json.dumps(middle) + "\n" + json.dumps(last) + "\n"
-    )
-
-    with caplog.at_level(logging.WARNING):
-        tasks = mem._load_all_tasks()
-
-    # All three records preserved, in order — the middle one is not dropped.
-    assert [t.task_id for t in tasks] == ["t1", "t2", "t3"]
-    # Only the valid step survives in the middle record's plan.
-    assert [s.step_id for s in tasks[1].plan] == ["s1"]
-    # A per-step warning fired for the malformed steps (not a record-level drop).
-    assert any("malformed plan step" in r.message for r in caplog.records)
-    assert not any(
-        "corrupted task record" in r.message for r in caplog.records
-    )
-
-
-@pytest.mark.parametrize(
-    ("bad_plan", "warns"),
-    [
-        (5, True),       # truthy non-iterable int -> would raise `for s in 5`
-        (True, True),    # truthy non-iterable bool
-        ("garbage", True),  # str is iterable char-by-char but is not a step list
-        ({"a": 1}, True),   # dict iterates keys, none coerce to a step
-        (0, False),      # falsy non-list -> treated as absent, no warning
-        (False, False),  # falsy non-list
-        (None, False),   # absent plan
-    ],
-)
-def test_load_all_tasks_preserves_record_with_non_list_plan(
-    mem_fs: dict[str, str], caplog: Any, bad_plan: Any, warns: bool,
-) -> None:
-    """A non-list ``plan`` container preserves the record instead of dropping it.
-
-    The iteration in ``_coerce_plan_steps_lenient`` sits after an ``isinstance``
-    guard, so a truthy non-iterable plan (``5``/``True``) no longer raises a
-    ``TypeError`` that escapes to the record-level ``except`` and discards the
-    whole task (#223's silent loss, for the rarer container-level malformation).
-    Every non-list value yields an empty plan; truthy ones log a single
-    container-level warning, falsy ones are treated as an absent plan silently.
-    """
-    import logging
-
-    mem = _make_memory(mem_fs)
-    record = {
-        "task_id": "t1", "goal": "g", "plan": bad_plan,
-        "outcome": "success", "result_summary": "ok",
-        "errors": [], "duration_secs": 1.0, "timestamp": "2024-01-01",
-    }
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = json.dumps(record) + "\n"
-
-    with caplog.at_level(logging.WARNING):
-        tasks = mem._load_all_tasks()
-
-    # The record survives with an empty plan — never dropped.
-    assert [t.task_id for t in tasks] == ["t1"]
-    assert tasks[0].plan == []
-    # No record-level drop regardless of the container shape.
-    assert not any("corrupted task record" in r.message for r in caplog.records)
-    # Truthy non-list containers log exactly one container-level warning.
-    container_warnings = [
-        r for r in caplog.records if "non-list plan container" in r.message
-    ]
-    assert len(container_warnings) == (1 if warns else 0)
-
-
-def test_load_all_tasks_coerces_null_errors(mem_fs: dict[str, str]) -> None:
-    """A task row with a JSON-null ``errors`` loads with ``errors=[]``.
-
-    ``_load_all_tasks`` normalises a legacy ``errors: null`` on read (the
-    schema-on-read path proposal 106 relies on, no rewrite).
-    """
-    mem = _make_memory(mem_fs)
-    record = {
-        "task_id": "t1", "goal": "g", "plan": [],
-        "outcome": "success", "result_summary": "ok",
-        "errors": None, "duration_secs": 1.0, "timestamp": "2024-01-01",
-    }
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = json.dumps(record) + "\n"
-
-    [task] = mem._load_all_tasks()
-    assert task.task_id == "t1"
-    assert task.errors == []
-
-
-def test_load_all_tasks_skips_unparseable_line(
-    mem_fs: dict[str, str], caplog: Any,
-) -> None:
-    """An invalid-JSON task line is skipped with a warning; valid records survive."""
-    import logging
-
-    mem = _make_memory(mem_fs)
-    valid = {
-        "task_id": "t1", "goal": "g", "plan": [],
-        "outcome": "success", "result_summary": "ok",
-        "errors": [], "duration_secs": 1.0, "timestamp": "2024-01-01",
-    }
-    mem_fs[str(FAKE_DIR / "task_history.jsonl")] = (
-        "{not valid json\n" + json.dumps(valid) + "\n"
-    )
-
-    with caplog.at_level(logging.WARNING):
-        tasks = mem._load_all_tasks()
-
-    assert [t.task_id for t in tasks] == ["t1"]
-    assert any("corrupted task record" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -1434,35 +1083,32 @@ def _plan(
     )
 
 
+def test_mark_plan_obsolete_no_refused_param(mem_fs: dict[str, str]) -> None:
+    """mark_plan_obsolete dropped refused_at_submission; its only True caller is gone.
+
+    A refused mint is born obsolete through save_refused_plan, so
+    mark_plan_obsolete only retires an existing row and the leftover row
+    carries the plan's pre-existing (default-False) provenance.
+    """
+    import inspect
+
+    params = inspect.signature(Memory.mark_plan_obsolete).parameters
+    assert "refused_at_submission" not in params
+
+    memory = _make_memory(mem_fs)
+    memory.save_evolution_plan(_plan("p1", "T", "r"))
+    assert memory.mark_plan_obsolete("p1", "gone")
+    stored = memory.get_plan("p1")
+    assert stored is not None
+    assert stored.status == "obsolete"
+    assert stored.refused_at_submission is False
+
+
 # ---------------------------------------------------------------------------
 # Mechanical pending-plan cluster sweep — sweep_clustered_pending_plans
 # ---------------------------------------------------------------------------
 
 _LEVER_LEDGER = str(FAKE_DIR / "lever_attempts.jsonl")
-
-
-# ---------------------------------------------------------------------------
-# PublicationProposal
-# ---------------------------------------------------------------------------
-
-
-def _make_proposal(
-    *,
-    proposal_id: str = "p1",
-    task_id: str = "t1",
-    review_id: str = "r1",
-    publishable_files: list[str] | None = None,
-) -> PublicationProposal:
-    return PublicationProposal(
-        proposal_id=proposal_id,
-        task_id=task_id,
-        review_id=review_id,
-        proposed_name="nice-thing",
-        description="a thing",
-        proposed_readme=None,
-        publishable_files=publishable_files if publishable_files is not None else ["README.md"],
-        created_at="2026-04-23T00:00:00Z",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1602,132 +1248,6 @@ def test_get_cited_source_task_ids_returns_empty_set_when_no_plans_file(
     assert mem.get_cited_source_task_ids() == set()
 
 
-# ---------------------------------------------------------------------------
-# get_promotable_branches
-# ---------------------------------------------------------------------------
-
-
-def test_get_promotable_branches_filters_cited_tasks(
-    mem_fs: dict[str, str],
-) -> None:
-    """Tasks whose task_id appears as source_task_id in a plan are excluded."""
-    mem = _make_memory(mem_fs)
-    # Three successful tasks with branches.
-    for i in range(3):
-        mem.record_task(TaskRecord(
-            task_id=f"t{i}",
-            goal=f"Goal {i}",
-            plan=[],
-            outcome="success",
-            result_summary="ok",
-            errors=[],
-            duration_secs=1.0,
-            timestamp="2025-01-01T00:00:00Z",
-            branch=f"maestro/task/t{i}",
-        ))
-    # One plan cites t1 as its source_task_id.
-    plan = _sample_plan(plan_id="ep_promo")
-    plan.source_task_id = "t1"
-    mem.save_evolution_plan(plan)
-
-    result = mem.get_promotable_branches()
-    task_ids = [r["task_id"] for r in result]
-    assert "t0" in task_ids
-    assert "t2" in task_ids
-    assert "t1" not in task_ids
-    assert len(result) == 2
-
-
-def test_get_promotable_branches_empty_when_no_successful_branches(
-    mem_fs: dict[str, str],
-) -> None:
-    """No successful tasks with branches => empty list."""
-    mem = _make_memory(mem_fs)
-    # A failed task with a branch.
-    mem.record_task(TaskRecord(
-        task_id="t_fail",
-        goal="failed goal",
-        plan=[],
-        outcome="failure",
-        result_summary="fail",
-        errors=["oops"],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-        branch="maestro/task/t_fail",
-    ))
-    # A successful task without a branch.
-    mem.record_task(TaskRecord(
-        task_id="t_nobranch",
-        goal="no branch goal",
-        plan=[],
-        outcome="success",
-        result_summary="ok",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-    ))
-
-    assert mem.get_promotable_branches() == []
-
-
-def test_get_promotable_branches_respects_max_results(
-    mem_fs: dict[str, str],
-) -> None:
-    """max_results keeps the most recent qualifying branches, newest-first."""
-    mem = _make_memory(mem_fs)
-    for i in range(10):
-        mem.record_task(TaskRecord(
-            task_id=f"t{i}",
-            goal=f"Goal {i}",
-            plan=[],
-            outcome="success",
-            result_summary="ok",
-            errors=[],
-            duration_secs=1.0,
-            timestamp="2025-01-01T00:00:00Z",
-            branch=f"maestro/task/t{i}",
-        ))
-
-    result = mem.get_promotable_branches(max_results=3)
-    # t0..t9 were recorded in order; the cap must keep the three most
-    # recent branches (t9, t8, t7) in newest-first order, not the oldest.
-    assert [r["task_id"] for r in result] == ["t9", "t8", "t7"]
-
-
-def test_get_promotable_branches_excludes_tasks_without_branches(
-    mem_fs: dict[str, str],
-) -> None:
-    """Tasks without a branch field are never returned."""
-    mem = _make_memory(mem_fs)
-    mem.record_task(TaskRecord(
-        task_id="t_with",
-        goal="has branch",
-        plan=[],
-        outcome="success",
-        result_summary="ok",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-        branch="maestro/task/t_with",
-    ))
-    mem.record_task(TaskRecord(
-        task_id="t_without",
-        goal="no branch",
-        plan=[],
-        outcome="success",
-        result_summary="ok",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2025-01-01T00:00:00Z",
-    ))
-
-    result = mem.get_promotable_branches()
-    assert len(result) == 1
-    assert result[0]["task_id"] == "t_with"
-    assert result[0]["branch"] == "maestro/task/t_with"
-    assert result[0]["goal"] == "has branch"
-
-
 def test_plan_grounded_reads_round_trip_and_empty_distinct(
     mem_fs: dict[str, str],
 ) -> None:
@@ -1786,21 +1306,12 @@ def test_plan_content_hash_ignores_grounded_reads() -> None:
     assert compute_plan_content_hash(bare) == compute_plan_content_hash(read)
 
 
-def test_plan_reality_declarations_round_trip_and_coerce(
+def test_plan_legacy_problem_ref_key_dropped(
     mem_fs: dict[str, str],
 ) -> None:
-    """problem_ref / new_capability_names round-trip, legacy rows load None, and
-    malformed values coerce (proposal 136)."""
+    """A legacy row carrying problem_ref still loads, with the retired key
+    dropped (proposal 175 step; the field was deleted)."""
     mem = _make_memory(mem_fs)
-    declared = _plan("p1", "title", "rationale")
-    declared.problem_ref = "audit:rule_x"
-    declared.new_capability_names = ["new_fn"]
-    mem.save_evolution_plan(declared)
-    got = mem.get_plan("p1")
-    assert got is not None
-    assert got.problem_ref == "audit:rule_x"
-    assert got.new_capability_names == ["new_fn"]
-
     base = {
         "title": "t", "stage": "awakening", "category": "capability",
         "rationale": "r", "proposed_changes": [], "files_affected": [],
@@ -1808,25 +1319,17 @@ def test_plan_reality_declarations_round_trip_and_coerce(
         "created_at": "2025-01-01T00:00:00Z",
     }
     rows = [
-        {**base, "plan_id": "legacy"},
-        {**base, "plan_id": "bad", "problem_ref": 7,
-         "new_capability_names": ["ok", 3]},
-        {**base, "plan_id": "nonlist", "new_capability_names": "x"},
+        {**base, "plan_id": "legacy", "problem_ref": "audit:rule_x"},
+        {**base, "plan_id": "bad", "problem_ref": 7},
     ]
     mem_fs[str(FAKE_DIR / "evolution_plans.jsonl")] = "".join(
         json.dumps(r) + "\n" for r in rows
     )
     legacy = mem.get_plan("legacy")
     assert legacy is not None
-    assert legacy.problem_ref is None
-    assert legacy.new_capability_names is None
+    assert not hasattr(legacy, "problem_ref")
     bad = mem.get_plan("bad")
     assert bad is not None
-    assert bad.problem_ref is None
-    assert bad.new_capability_names == ["ok"]
-    nonlist = mem.get_plan("nonlist")
-    assert nonlist is not None
-    assert nonlist.new_capability_names is None
-
+    assert not hasattr(bad, "problem_ref")
 
 

@@ -24,10 +24,18 @@ _COMMANDS_DIR = Path(__file__).resolve().parent.parent / ".claude" / "commands"
 
 _PLAN_FAMILY_DOCS = (
     "plan.md",
-    "plan-proposal.md",
-    "bug-fix.md",
     "graduate-proposal.md",
 )
+
+#: Docs whose switch section delegates to ``scripts/sync-main.sh`` instead of
+#: restating the switch rules in prose.
+_DELEGATING_DOCS = (
+    "plan-proposal.md",
+    "bug-fix.md",
+    "update-proposals.md",
+)
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 
 
 def _switch_section(doc: str) -> str:
@@ -48,12 +56,6 @@ def _on_main_bullet(section: str) -> str:
     start = section.index("- `main`")
     end = section.index("- `HEAD`", start)
     return section[start:end]
-
-
-def _section_intro(section: str) -> str:
-    """Slice the section intro — the header/preamble up to the first `1. ` step."""
-    end = section.index("1. ")
-    return section[:end]
 
 
 @pytest.mark.parametrize("doc_name", _PLAN_FAMILY_DOCS)
@@ -87,6 +89,92 @@ def test_on_main_refreshes_local_main(doc_name: str) -> None:
     )
 
 
+@pytest.mark.parametrize("doc_name", _DELEGATING_DOCS)
+def test_delegating_docs_call_sync_main(doc_name: str) -> None:
+    doc = (_COMMANDS_DIR / doc_name).read_text(encoding="utf-8")
+    section = _switch_section(doc)
+    assert "scripts/sync-main.sh" in section
+    assert "git merge --ff-only origin/main" in section
+    assert "[--no-switch]" not in section
+
+
+@pytest.mark.parametrize("doc_name", _DELEGATING_DOCS)
+def test_dry_run_passed_only_by_commands_that_define_it(doc_name: str) -> None:
+    doc = (_COMMANDS_DIR / doc_name).read_text(encoding="utf-8")
+    section = _switch_section(doc)
+    if "- `--dry-run`" in doc:
+        assert "changes no git state" in section
+        assert "on-main refresh are both skipped" in section
+    else:
+        assert "--dry-run" not in section
+
+
+def _sync_main() -> str:
+    return (_SCRIPTS_DIR / "sync-main.sh").read_text(encoding="utf-8")
+
+
+def _code_lines(script: str) -> list[str]:
+    return [
+        line for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+@pytest.mark.parametrize(
+    "needle",
+    [
+        "git merge-base --is-ancestor HEAD",
+        "git merge --ff-only origin/main",
+        "git switch main",
+        "git status --porcelain",
+        "--optional-token git fetch origin main",
+        "set -uo pipefail",
+    ],
+)
+def test_sync_main_script_carries_the_switch_rules(needle: str) -> None:
+    assert needle in _sync_main()
+
+
+def test_sync_main_dry_run_exits_before_any_fetch() -> None:
+    script = _sync_main()
+    dry_run_guard = script.index('if [[ "$dry_run" -eq 1 ]]')
+    fetch = script.index("git fetch origin main")
+    assert dry_run_guard < fetch
+
+
+def test_sync_main_dry_run_tests_ancestry_against_origin_main() -> None:
+    """A dry run must predict a real run, which tests ancestry against origin/main."""
+    script = _sync_main()
+    dry = script[script.index('if [[ "$dry_run" -eq 1 ]]') : script.index("git fetch origin main")]
+    assert 'dry_base="origin/main"' in dry
+    assert 'git merge-base --is-ancestor HEAD "$dry_base"' in dry
+    assert "--is-ancestor HEAD main " not in dry
+
+
+def test_sync_main_never_resets_deletes_or_forces() -> None:
+    offenders = [
+        line
+        for line in _code_lines(_sync_main())
+        if "reset" in line or "branch -D" in line or "--force" in line
+    ]
+    assert offenders == []
+
+
+@pytest.mark.parametrize(
+    "needle",
+    ["flock", ".tmp.", "os.replace", "%Y-%m-%dT%H:%M:%SZ", ".corrupt.", "python3.14 -I -"],
+)
+def test_record_plan_pointer_script_pins(needle: str) -> None:
+    script = (_SCRIPTS_DIR / "record-plan-pointer.sh").read_text(encoding="utf-8")
+    assert needle in script
+
+
+@pytest.mark.parametrize("doc_name", ["plan-proposal.md", "bug-fix.md", "backlog.md"])
+def test_plan_writers_record_pointer_through_script(doc_name: str) -> None:
+    doc = (_COMMANDS_DIR / doc_name).read_text(encoding="utf-8")
+    assert 'scripts/record-plan-pointer.sh "<absolute plan path>"' in doc
+    assert "Use atomic read-modify-write" not in doc
+
+
 def test_bug_fix_dry_run_excludes_on_main_refresh() -> None:
     """`bug-fix.md`'s `--dry-run` carve-out must cover the on-`main` refresh.
 
@@ -98,7 +186,7 @@ def test_bug_fix_dry_run_excludes_on_main_refresh() -> None:
     switch and refresh — a no-op under `--dry-run`, mirroring `plan.md`.
     """
     doc = (_COMMANDS_DIR / "bug-fix.md").read_text(encoding="utf-8")
-    intro = _section_intro(_switch_section(doc))
+    intro = _switch_section(doc)
 
     assert "--dry-run" in intro, (
         "bug-fix.md: the switch-section intro must carry a `--dry-run` "

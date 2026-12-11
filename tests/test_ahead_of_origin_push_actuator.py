@@ -2,8 +2,8 @@
 
 The chosen-stand-down ahead-of-origin guard historically *detected* an owned
 branch ahead of origin (un-pushed commits by Maestro's own hand) and merely
-re-labeled the verdict ``[owned-push-available]`` plus a ``Finish PR #N``
-directive routed to a future LLM turn — which narrated "awaiting" again. These
+re-labeled the verdict ``[owned-push-available]`` for a future LLM turn — which
+narrated "awaiting" again. These
 tests pin the converted behavior: the detector is now an *actuator* that
 mechanically runs ``git push`` BEFORE any verdict string is composed, gated
 through the owned-branches oracle so a non-owned branch is never pushed. Every
@@ -114,7 +114,7 @@ async def test_successful_push_reobserves_and_drops_awaiting_label(
     """AC2: after a successful mechanical push, ``is_pr_settled`` is re-derived
     fetch-first (the per-iteration memo is dropped) and the resulting verdict is
     the honest delivered label — never the ``[owned-push-available]`` / awaiting
-    costume. No fire-or-close directive and no stand-down verdict are written."""
+    costume. No stand-down verdict is written."""
     agent = make_agent()
     branch = "maestro/evolve/ep301"
     _arm_owned_ahead_guard(agent, 301, branch)
@@ -144,9 +144,6 @@ async def test_successful_push_reobserves_and_drops_awaiting_label(
     assert Marker.OWNED_PUSH_AVAILABLE not in (record.key_findings or "")
     assert Marker.DELIVERED_AWAITING_MERGE in record.result_summary
     assert record.outcome == "partial"
-    # No fire-or-close directive — the fire already happened.
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
     # No stand-down verdict was minted.
     assert str(agent.config.memory_dir / "stand_down_verdicts.jsonl") not in mem_fs
 
@@ -180,12 +177,12 @@ async def test_successful_push_settled_head_stamps_landed(
 
 
 @pytest.mark.asyncio
-async def test_failed_push_retains_owned_push_partial_and_directive(
+async def test_failed_push_retains_owned_push_partial(
     make_agent, mem_fs,  # type: ignore[no-untyped-def]
 ) -> None:
     """AC3: a failed mechanical push retains the pre-existing loud
-    ``[owned-push-available]`` partial plus a fire-or-close directive naming the
-    branch — no stand-down verdict is minted."""
+    ``[owned-push-available]`` partial naming the branch, writes no self-model,
+    and mints no stand-down verdict."""
     agent = make_agent()
     branch = "maestro/evolve/ep303"
     _arm_owned_ahead_guard(agent, 303, branch)
@@ -205,10 +202,8 @@ async def test_failed_push_retains_owned_push_partial_and_directive(
     assert Marker.OWNED_PUSH_AVAILABLE in record.result_summary
     assert Marker.OWNED_PUSH_AVAILABLE in (record.key_findings or "")
     assert Marker.DELIVERED_AWAITING_MERGE not in record.result_summary
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert branch in model.next_task_directive
-    assert "#303" in model.next_task_directive
+    assert branch in record.result_summary
+    assert str(agent.config.memory_dir / "self_model.json") not in mem_fs
     # No stand-down verdict was minted.
     assert find_stand_down(303, "0" * 40, agent.stand_down_verdicts) is None
 
@@ -292,14 +287,13 @@ def test_push_owned_branch_pushes_confirmed_owned_branch(
 def test_record_owned_push_delivered_none_record_tolerated(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A ``None`` record is tolerated and no fire-or-close directive is written —
-    unlike the failure path, the fire (push) already happened."""
+    """A ``None`` record is tolerated and the self-model is never written."""
     agent = make_agent()
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
     agent._record_owned_push_delivered(
         500, "maestro/evolve/ep500", None, _merge_truth(500, settled=False),
     )
-    model = agent.consciousness.load_self_model()
-    assert not model.next_task_directive
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 def test_record_owned_push_delivered_populates_empty_fields(
@@ -351,8 +345,8 @@ def test_push_owned_branch_returns_failure_on_git_error(
 # ---------------------------------------------------------------------------
 # Wiring: the owned-branch push helper stamps 'pushed'/'delivered' from the
 # verifier boolean, never the push subprocess's raw return; a no-op push cannot
-# be stamped delivered and instead yields a ``[push-unconfirmed]`` partial that
-# fills only an *empty* ``next_task_directive``. Relocated unchanged from the
+# be stamped delivered and instead yields a ``[push-unconfirmed]`` partial.
+# Relocated unchanged from the
 # retired ``tests/test_owned_branch_oracle.py``.
 # ---------------------------------------------------------------------------
 
@@ -440,12 +434,14 @@ def test_fetch_remote_branch_ok_false_on_vcs_error(
     assert agent._fetch_remote_branch_ok("maestro/evolve/ep413") is False
 
 
-def test_record_push_unconfirmed_stamps_partial_marker_and_fills_empty_slot(
+def test_record_push_unconfirmed_stamps_partial_marker(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """(b/d) an unconfirmed push stamps a ``[push-unconfirmed]`` partial and fills
-    the *empty* directive slot with a fire-or-close directive naming the PR."""
+    """(b/d) an unconfirmed push stamps a ``[push-unconfirmed]`` partial naming
+    the PR and branch, with no self-model write."""
     agent = make_agent()
+    agent.consciousness.load_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
     record = TaskRecord(
         task_id="u1",
         goal="Remediate PR #420: address comments",
@@ -464,21 +460,17 @@ def test_record_push_unconfirmed_stamps_partial_marker_and_fills_empty_slot(
     assert record.outcome == "partial"
     assert record.result_summary.startswith(str(Marker.PUSH_UNCONFIRMED))
     assert (record.key_findings or "").startswith(str(Marker.PUSH_UNCONFIRMED))
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert "#420" in model.next_task_directive
-    assert "maestro/evolve/ep420" in model.next_task_directive
+    assert "#420" in record.result_summary
+    assert "maestro/evolve/ep420" in record.result_summary
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
 
 
-def test_record_push_unconfirmed_does_not_overwrite_preset_directive(
+def test_record_push_unconfirmed_appends_to_existing_fields(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """(d) a pre-set ``next_task_directive`` is never overwritten by the
-    unconfirmed-push handler — it fills only an empty slot."""
+    """(d) the unconfirmed-push note appends to already-populated fields."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "PRE-SET: do the important thing first"
-    agent.consciousness.save_self_model(model)
     record = TaskRecord(
         task_id="u2",
         goal="Remediate PR #421: address comments",
@@ -494,9 +486,7 @@ def test_record_push_unconfirmed_does_not_overwrite_preset_directive(
 
     agent._record_push_unconfirmed(421, "maestro/evolve/ep421", record)
 
-    # The pre-set directive survives; the note appends to non-empty fields.
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive == "PRE-SET: do the important thing first"
+    # The note appends to non-empty fields.
     assert record.result_summary.startswith("prior text ")
     assert str(Marker.PUSH_UNCONFIRMED) in record.result_summary
     assert str(Marker.PUSH_UNCONFIRMED) in (record.key_findings or "")
@@ -505,12 +495,11 @@ def test_record_push_unconfirmed_does_not_overwrite_preset_directive(
 def test_record_push_unconfirmed_tolerates_none_record(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A ``None`` record is tolerated; the empty directive slot is still filled."""
+    """A ``None`` record is tolerated and the self-model is never written."""
     agent = make_agent()
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
     agent._record_push_unconfirmed(422, "maestro/evolve/ep422", None)
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert "#422" in model.next_task_directive
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,33 @@ This command takes a unit of work, validates that every claim in it still holds 
 - `<slug>` — resolve to `~/.claude/plans/<slug>.md` (with or without the `.md` extension)
 - `<absolute-path>` — use that file as the plan
 
+## Lane mode
+
+Parallel overhaul lanes drive this command non-interactively, one lane per checkout. Lane mode is on when any of the flags below is present; without them the command behaves exactly as documented elsewhere. Every flag accepts both `--flag value` and `--flag=value`; any `--` token not documented by this command stops with `error=invalid_argument`. Strip the lane flags and their values from `$ARGUMENTS` before parsing positional arguments.
+
+- `--plan <abs-path>` — the plan file to use. Missing or empty → stop with `error=plan_not_found`. It suppresses the folder pointer and every global fallback.
+- `--no-session` — skip session-transcript recovery and every fallback that reads it; the plan file and the lane are the only context.
+- `--lane <json-file|key>` — the lane descriptor: a JSON file `{key, owned_files, invariant_lane, proposal, steps, bases}`, or a bare `key` whose descriptor fields come from the other flags.
+- `--owned <csv>` — the files this lane may change; overrides the descriptor's `owned_files`.
+- `--steps NNN.M[,NNN.M…]` — the in-scope proposal steps; overrides the descriptor's `steps`.
+- `--no-reconcile` — never write the proposal document or `docs/proposals/README.md`.
+
+Shared rules in lane mode:
+
+- **Read only what is in scope**: the in-scope steps and the owned files (plus what they import or are tested by, read narrowly).
+- **Large files are read as hunks.** A file over about 40 KB is never read in full: read the hunks you need ±60 lines plus the enclosing def/class.
+- **`NNN.M` dependencies resolve against the tree.** For a dependency on step `M` of proposal `NNN`, grep only that step's line in the proposal, then confirm its symbols in today's tree with the descriptor's `bases` merged in — work present on a base counts as landed, whatever its checkbox says.
+- **Never use the global newest plan.** There is no fallback to the most recently modified file in `~/.claude/plans/`.
+- **CLAUDE.md belongs to invariant lanes.** Edit `CLAUDE.md` only when an invariant changed **and** the lane is `invariant_lane: true`; otherwise report the needed line as `doc_debt: <line>` and leave the file alone. `docs/modules.md` rows stay required, as an alphabetical append-only edit.
+
+Specific to `/impl`:
+
+- `--plan` bypasses *Locate the work* (plan-file mode on that path, no pointer read).
+- Without `--plan`, the plan comes only from `~/.claude/plans/lane-<key>.md`; when that file is missing or empty, stop with `error=plan_not_found`. The folder pointer and the global most-recent fallback never run, and a positional integer (proposal mode) stops with `error=invalid_argument`.
+- Lane mode skips *Proposal mode*, *Auto-reconcile the proposal document*, the *Unique branch suffix*, *Refresh `main` before branching*, and *Create the implementation branch*: the lane's branch is already checked out and is used as-is. Guard first: if `git rev-parse --abbrev-ref HEAD` prints `main` or `HEAD` (detached), stop with `error=lane_on_main` — lane mode never implements onto `main` or a detached HEAD.
+- Positional arguments are parsed after the lane flags are stripped; with `--plan`, any remaining positional argument is ignored for plan resolution.
+- `--owned` is binding: refuse (stop and report `error=out_of_lane_edit` with the path) any edit to a file outside the list, except an alphabetical append-only row in `docs/modules.md`.
+
 ## Locate the work
 
 1. **Detect the mode.** Strip surrounding whitespace from `$ARGUMENTS`. If the result is a bare positive integer (digits only, optionally zero-padded — e.g. `58`, `058`), this is **Proposal mode**: skip the rest of this section and go to *Proposal mode* below, which resolves the proposal and selects the next step, then routes back into *Review the plan against today's tree* with that step as the unit of work. For every other argument shape (empty, `<slug>`, `<absolute-path>`) this is **plan-file mode** — continue with the steps below.
@@ -44,7 +71,7 @@ Run this section only when *Detect the mode* classified `$ARGUMENTS` as a propos
    - Zero matches → stop with `error=proposal_not_found`; suggest the user check `docs/proposals/README.md` for available numbers.
    - Multiple matches → stop with `error=ambiguous_proposal_match` and list the matches.
    - Read the matched file in full, including its metadata table (`Status`, `Affects`, `Depends on`) and any `What landed` / `What is missing` rows or sections.
-2. **Locate the step list.** Proposals lay out their work as an ordered checkbox list — `N. [x] **<Title>.** …` for shipped steps and `N. [ ] **<Title>.** …` for pending ones — usually grouped under `### Phase` headings, each step carrying `*Depends on:*` and `*Acceptance:*` sub-bullets (and sometimes a `*Status:*` note). If the proposal has **no** checkbox step list (e.g. a docs-only or narrative-only body), stop with `error=no_step_list` and tell the user this proposal is not step-structured — `/plan-proposal NNN` then `/impl` is the path for it.
+2. **Locate the step list.** Proposals lay out their work as an ordered checkbox list — `N. [x] **<Title>.** …` for shipped steps and `N. [ ] **<Title>.** …` for pending ones — usually grouped under `### Phase` headings, each step carrying `*Depends on:*` and `*Acceptance:*` sub-bullets (and sometimes a `*Status:*` note). If the proposal has **no** checkbox step list (e.g. a docs-only proposal, or a narrative-only body), stop with `error=no_step_list` and tell the user this proposal is not step-structured — `/plan-proposal NNN` then `/impl` is the path for it.
 3. **Select the next step.** Walk the step list in document order and pick the **first** step still marked `[ ]`. This is the unit of work. Then validate the pick:
    - **Burn-in proposals are human-gated.** A *deferred graduation step* is a graduation / cut-over / collapse / decommission step held behind a burn-in observation window — its prose reads "after … proven in production", "await the graduation PR", "observation gate before …", or it only flips a default to its shipped posture or deletes the retired logic a landed path superseded. Stop with `error=proposal_in_burn_in` when the metadata `Status` token *starts with* `burn-in` — the typed substates are `burn-in:ready` / `burn-in:observing` / `burn-in:graduated`, and matching on that prefix rather than on an exact bare `burn-in` is what keeps the refusal firing now that no doc carries the bare token — **or** when every remaining `[ ]` step is a deferred graduation step. Explain that the proposal's behaviour-code has fully landed; its remaining steps are deliberately held for a separate human-reviewed graduation PR gated on the burn-in evidence, so `/impl` does not implement them — the human decides when the window licenses the flag flip / logic deletion. (Do **not** run *Auto-reconcile* for this stop: the checkboxes are not stale, they are intentionally deferred.) But do **not** refuse the whole proposal on the *first* `[ ]` step alone: when the proposal is still `partial` and the selected first-`[ ]` step is a deferred graduation step while a **later** `[ ]` step still writes behaviour-code, that deferred step is not yet implementable — skip it and select the next `[ ]` step that is not a deferred graduation step (e.g. 117 orders a deferred flag-collapse ahead of unbuilt code, so `/impl 117` skips the deferred step and reaches the code), then re-run the validations below against the newly selected step.
    - **Dependencies satisfied.** Read the step's `*Depends on:*` list. Every cited prerequisite step must be marked `[x]`. If any dependency is still `[ ]`, the first-`[ ]` step is not actually next — stop with `error=step_dependency_unmet`, name the blocking step, and tell the user (the proposal's step order or checkbox state is inconsistent; resolve it before implementing).
@@ -101,7 +128,7 @@ This step is a critique pass. Every cited fact in the plan must still hold; ever
 5. **Config keys.** For every TOML key the plan adds, grep `maestro.toml`, `maestro/config.py`, and `maestro/toml_config.py`. If a key the plan introduces already exists, partly exists, or conflicts with a sibling, that is a blocker until the plan accounts for it.
 6. **Dependencies.** For any `Depends on` proposals or prerequisite work the plan calls out, confirm the prerequisite has shipped (read `docs/proposals/README.md` status, or grep for the prerequisite symbol). An unshipped dependency is a blocker.
 7. **Already implemented.** Look for evidence the plan's end state already exists (the new function, the new config key, the new file). If most of the plan is already in place, stop — there is nothing to implement. Tell the user; do not re-do work. In proposal mode this is the stale-checkbox case: the step is marked `[ ]` but its `*Acceptance:*` criteria are already met in the tree. Rather than re-implementing, run *Auto-reconcile the proposal document*: `/update-proposals NNN` flips the stale checkbox(es), and re-selection then advances to the genuine next `[ ]` step (renaming the auto-created branch to match). If no pending step remains after reconciliation, report `proposal_complete` and stop.
-8. **Architecture invariant compatibility.** Cross-check the plan against the invariants documented in `CLAUDE.md` (context bloat caps, `atomic_write` for JSON / append-only JSONL, identity prompt cap, dashboard thinness, stage model integrity, human-in-the-loop). If the plan would violate any invariant, that is a blocker until the plan accounts for it.
+8. **Architecture invariant compatibility.** Cross-check the plan against the invariants documented in `CLAUDE.md`: grep the CLAUDE.md invariant lines for this diff's nouns (module, function, file, and config-key names) and check each hit — the invariants are the spec, not a list restated here (e.g. context bloat caps, `atomic_write` for JSON / append-only JSONL, dashboard thinness, human-in-the-loop). If the plan would violate any invariant, that is a blocker until the plan accounts for it.
 
 ## Decide
 
@@ -136,27 +163,24 @@ Run this section **only once *Decide* has returned Go** — clean, or concerns t
 2. **Implement step by step.** For each step:
    - Use `Edit` / `Write` to apply the change. Reuse the existing patterns the plan named under `Reuse map` instead of reimplementing.
    - If the step introduces or changes behavior, add the matching tests in the same step. Tests must use `mem_fs`, mock all externals (subprocess, network, sleep), and never touch the real filesystem (per the testing principles in `CLAUDE.md`).
-   - If the step adds or removes a module, alters a CLI command, or changes a load-bearing design decision, update `CLAUDE.md` and `docs/modules.md` in the same step.
+   - If the step adds or removes a module, alters a CLI command, or changes a load-bearing design decision, in the same step: edit `CLAUDE.md` only when an invariant changed **and** (not in *Lane mode* **or** the lane is `invariant_lane: true`); otherwise report the needed line as `doc_debt: <line>` and leave `CLAUDE.md` untouched. `docs/modules.md` rows stay required whenever a module is added or removed — an alphabetical, append-only edit.
    - Order matters: keep steps so that an interrupted run leaves the tree in a working state. Do not stage a half-finished step at the end.
    - If a step turns out to be infeasible as written (drift the review missed, an assumption that does not hold once you start writing the code), stop and surface to the user. Do not improvise around the plan in a way that materially changes scope — bring the user back into the loop.
 3. **Self-review the working tree.** Run `git diff` once after every step lands, and check for: leftover debug code, `breakpoint()` / `pdb` calls, hard-coded paths, secrets, dead branches, tests that only exercise the happy path, missing error handling on new code paths.
 4. **Run the quality gates** that match the touched packages. Detect from the diff which packages were touched.
 
-   **Core (run if `maestro/` or `tests/` were touched):**
+   **Run gates through the gate semaphore, in the background.** The primary invocation is `${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh <scope>` from the checkout root (`<scope>` one or more of `maestro` / `sdk` / `browser`; its ruff and mypy already cover `maestro/ tests/ scripts/` and `maestro/ scripts/`). Start it with `run_in_background: true`, output redirected to a log in your scratch dir, and monitor that log until the run exits — no fixed `timeout`, and never end your turn while a gate run is pending. Exit 75 means every slot is busy: re-run the same command. Exit 125 (with a `gate-slot:` line on stderr) or 127 means the wrapper cannot run: report it, never bypass the wrapper. Any other exit code is the gated command's own result.
+
+   **Single-group manual equivalent** (for a targeted re-run of one stage; run it through the same `${GATE:-scripts/gate-slot.sh}` wrapper, in the background):
+
+   **Core (run if `maestro/`, `tests/` or `scripts/` were touched):**
    ```
-   python3.14 -m ruff check maestro/ tests/
-   python3.14 -m mypy maestro/
+   python3.14 -m ruff check maestro/ tests/ scripts/
+   python3.14 -m mypy maestro/ scripts/
    python3.14 -m maestro.cli gate-lease -- python3.14 -m pytest tests/ -v {worker_args}
    ```
 
    **Classify a failed core-suite run.** If the parallel core-suite run above fails, do not blindly re-run it — pipe its combined output to `python3.14 -m maestro.cli gate-classify --tool tests --returncode <rc>` (pass the run's exit status as `<rc>`), which prints one classification token. `FAILED` / `COLLECTION_ERROR` are an *answered* red: the run already enumerated the failures, so fix them rather than re-running. `COVERAGE` / `TIMEOUT` / `UNAVAILABLE` are resource artifacts — an OOM-killed xdist worker's lost coverage tripping `--cov-fail-under=100`, or a runner that was killed or could not start — so re-run the suite once through `python3.14 -m maestro.cli gate-lease` and let that result decide, rather than "fixing" a coverage drop that only appears under contention. This mirrors `scripts/quality-gates.sh gate_maestro`, which the agent may also invoke directly instead of the raw command. The `python3.14 -m maestro.cli` module form (rather than a bare `maestro`) mirrors that script's `maestro()` shell function so the CLI self-resolves to *this* checkout — a stale `~/.local/bin/maestro` from a sibling checkout would otherwise load its own config models against this checkout's `maestro.toml` and raise a spurious pydantic `extra_forbidden`.
-
-   **Review (run if `maestro_review/` or `tests/test_maestro_review/` were touched):**
-   ```
-   python3.14 -m ruff check maestro_review/ tests/test_maestro_review/
-   python3.14 -m mypy maestro_review/
-   python3.14 -m pytest tests/test_maestro_review/ -v --no-cov
-   ```
 
    **Browser (run if `maestro/dashboard/` or `tests/browser/` were touched):**
    ```
@@ -165,7 +189,6 @@ Run this section **only once *Decide* has returned Go** — clean, or concerns t
 
    Plus any plan-specific verification listed in the plan's `Verification` section. In proposal mode, treat the selected step's `*Acceptance:*` criteria as that verification — each criterion must be demonstrably met before the work is done.
 
-   **Run each of these in the foreground** with an explicit `Bash` `timeout` of `600000` (the 10-minute max) — never `run_in_background: true`. A backgrounded gate run is reaped when the turn yields, so the suite dies silently and the work stalls with nothing continued. Run the package groups as separate foreground calls so each fits the ceiling. If a run is ever backgrounded anyway, poll it with `BashOutput` until the shell exits before doing anything else, and never end your turn while a gate run is still pending.
 
 5. **Fix gate failures at the root cause.** Do not silence errors with `# noqa`, `# type: ignore`, pytest skips, or `Any` escape hatches unless there is a real, narrow reason and you tell the user. After each fix, re-run the failing gate plus any gates whose inputs changed. Repeat until every relevant gate passes. If the same gate fails three times on the same root cause, stop and surface to the user — do not keep guessing.
 

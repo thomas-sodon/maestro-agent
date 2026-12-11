@@ -57,13 +57,11 @@ VALID_WORK_FRAMINGS: frozenset[str] = frozenset(
 # fails at load instead of silently creating a dead override. Mirrors the
 # loop's session callers in :mod:`maestro.agent`.
 SDK_PHASE_NAMES: frozenset[str] = frozenset({
-    "contemplation",
     "evolution",
     "implementation",
-    "task_generation",
-    "artifact_review",
     "rejection",
     "run_task",
+    "messages",
 })
 
 # Phases that must be able to execute work for the loop to make progress —
@@ -202,13 +200,12 @@ class Config:
     workspace: Path = field(default_factory=lambda: Path(os.getcwd()))
     memory_dir: Path = field(default_factory=lambda: Path.home() / ".maestro")
     # SQLite state-store substrate (proposal 106). When true, the mutable
-    # candidate-task queue, the per-SDK-call cost samples, the deed ledger, the
-    # owned-backlog snapshot ledger, and the PR-admission provenance ledger all
-    # round-trip through ``memory_dir / "state.db"`` (via ``SqliteTaskQueue`` /
+    # candidate-task queue, the per-SDK-call cost samples, the deed ledger, and
+    # the PR-admission provenance ledger all round-trip through
+    # ``memory_dir / "state.db"`` (via ``SqliteTaskQueue`` /
     # ``SqliteCostSampleStore`` / ``SqliteDeedLedger`` /
-    # ``SqliteOwnedBacklogLedger`` / ``SqlitePrProvenanceLedger``) instead of
-    # their sidecars (``task_queue.json`` / ``cost_samples.jsonl`` /
-    # ``deed_ledger.jsonl`` / ``owned_backlog_ledger.jsonl`` /
+    # ``SqlitePrProvenanceLedger``) instead of their sidecars
+    # (``task_queue.json`` / ``cost_samples.jsonl`` / ``deed_ledger.jsonl`` /
     # ``pending_pr_provenance.jsonl``); the sidecars are never deleted, so
     # flipping this back off is a clean rollback. Default off — production keeps
     # the sidecar paths untouched.
@@ -253,7 +250,6 @@ class Config:
     implement_timeout: int = 120
     pr_creation_timeout: int = 60
     gh_timeout: int = 30
-    shutdown_timeout: float = 10.0
 
     # Dashboard limits
     rejection_reason_max: int = 2000
@@ -271,21 +267,11 @@ class Config:
     loop_interval: int = 60
     loop_evolve_every: int = 5
     loop_task_every: int = 3
-    # Soft cap on the candidate-task queue maintained by ``generate_task``.
-    # The phase stops enqueueing new items once the on-disk queue reaches
-    # this size; it never evicts existing entries behind the LLM's back.
-    task_queue_max: int = 8
     loop_dream_every: int = 10
     # Mechanical self-audit cadence — runs the deterministic rules in
     # :mod:`maestro.audit_checks` against the last 20 tasks + current
     # self-model every N iterations. 0 disables the phase entirely.
     loop_audit_self_every: int = 10
-    # Priced-introspection cadence (proposal 113). ``contemplate`` issues two
-    # high-effort token-spending SDK calls (priced ``introspect`` +
-    # ``update_self_model``) every time it runs; this knob lets an operator run
-    # it once every N iterations instead of every one. The default of ``1`` is
-    # exactly today's every-iteration behaviour; ``0`` disables the phase.
-    loop_contemplate_every: int = 1
     # Pending-plan curation cadence (proposal 060). Opt-in by design: the
     # ``curate_pending_plans`` phase lets an autonomous LLM rewrite a stale
     # ``pending_review`` plan's body before Thomas reviews it, so it stays
@@ -313,6 +299,11 @@ class Config:
     # flag also keeps a serviced plan out after its content or feedback
     # changes. The reviewer-feedback priority lane is exempt.
     loop_curate_skip_serviced_enabled: bool = False
+    # Implementation kill switch (proposal 159/160 freeze). ``False`` stops the
+    # loop from ever scheduling ``implement_approved_plans``; tend, remediation,
+    # run_task, evolve and curate are unaffected. Default ``True`` keeps today's
+    # behaviour.
+    loop_implementation_enabled: bool = True
     # Duplicate-pending-plan guard threshold. Before persisting a fresh
     # ``pending_review`` plan, ``submit_for_review`` refuses to mint one
     # that near-restates a plan Thomas has not yet ruled on, reusing the
@@ -344,59 +335,6 @@ class Config:
     # to disable the cluster stop entirely.
     loop_pending_cluster_threshold: float = 0.35
     loop_pending_cluster_max: int = 2
-    # Mechanical pending-plan cluster sweep. When true, ``generate_task``
-    # runs ``Memory.sweep_clustered_pending_plans()`` at the top of each
-    # cycle: a zero-SDK, no-approval pass that reuses the cluster detectors
-    # behind the submit-time guard (``loop_pending_cluster_threshold`` /
-    # ``loop_pending_cluster_max``) to mark all-but-the-newest member of
-    # every qualifying ``pending_review`` cluster ``obsolete`` via the owned
-    # terminal act ``mark_plan_obsolete``. Drains a self-fed backlog without
-    # routing the choice through a per-pop gate. Set false to disable.
-    loop_pending_cluster_sweep_enabled: bool = True
-    # Mechanical pending-plan *restatement* sweep — the pairwise complement of
-    # the cluster sweep above. When true, ``generate_task`` also runs
-    # ``Memory.sweep_restatement_pending_plans()``: a zero-SDK, no-approval
-    # pass that marks every ``pending_review`` plan restating a *strictly-newer*
-    # surviving pending plan ``obsolete`` (keeping the newest of each chain),
-    # capturing each fire's literal return to ``lever_attempts.jsonl``. Reuses
-    # ``loop_duplicate_pending_plan_threshold`` as the Jaccard cutoff — no new
-    # knob. Catches pairwise restatement chains that never form a cluster of
-    # ``loop_pending_cluster_max`` members. Set false to disable.
-    loop_restatement_sweep_enabled: bool = True
-    # Directive-named obsolete actuator. When true, the zero-SDK
-    # ``audit_self_model`` phase fires ``mark_plan_obsolete`` on the single
-    # ``pending_review`` plan a ``next_task_directive`` names alongside that
-    # lever (via ``lever_capture.fire_directive_named_obsolete``), records an
-    # ``OWNED_PRUNE`` deed, and clears the directive it acted on — or clears a
-    # directive whose single named plan already left ``pending_review``. Runs
-    # regardless of ``self_directed_tasks_enabled``. Default off pending burn-in.
-    loop_obsolete_directive_actuator_enabled: bool = False
-    # Concept-key restatement matching. When true, the self-model restatement
-    # gate (``detect_restatement`` via ``update_self_model``) compares content
-    # tokens folded through ``lexicon.concept_key`` — hyphenation and light
-    # morphology collapse — so a fact re-coined under a fresh hyphenated handle
-    # is caught as a restatement instead of scored as a discovery. Default off:
-    # every current restatement decision is byte-for-byte unchanged until set.
-    loop_restatement_concept_key_enabled: bool = False
-    # Backlog-saturation submit-block. The cluster/duplicate guards above cap
-    # *redundant* production (near-restatements of what already sits pending);
-    # this caps *total* production regardless of content. Before persisting a
-    # fresh ``pending_review`` row, ``submit_for_review`` counts the open
-    # ``pending_review`` backlog and hard-refuses the new plan once that count
-    # reaches this threshold — the only forward path becomes landing or
-    # disposing existing plans first, binding the machinery against
-    # manufacturing more intentions than the reviewer can absorb. Set
-    # ``<= 0`` to disable the production cap entirely.
-    loop_pending_plan_submit_block_threshold: int = 5
-    # Age-based pending-plan expiry horizon. The cluster/restatement sweeps
-    # retire only *redundant* pending plans; a genuinely-unique plan that is
-    # never reviewed rots indefinitely against a moving tree. When positive,
-    # ``generate_task``'s per-cycle drain also runs
-    # ``Memory.sweep_expired_pending_plans()``: a zero-SDK, no-approval pass
-    # that marks every ``pending_review`` plan older than this many days
-    # ``obsolete`` (disposal, not rejection — an approval moves a plan out of
-    # ``pending_review`` and is the explicit hold). Set ``<= 0`` to disable.
-    loop_plan_review_expiry_days: int = 21
     loop_max_replans: int = 1
     # Consecutive-remediation cap. ``_run_task_phase`` selects task goals in
     # priority order ``pending_user_requests`` → ``pending_pr_requests`` →
@@ -423,70 +361,11 @@ class Config:
     # window (``remediation_tracker.recent_planning_tasks``): a lap's kept
     # branch is an open PR head, not a promotable task branch. Default off.
     planning_excludes_remediation_enabled: bool = False
-    # Self-directed task pipeline master switch (proposal 116). Defaults
-    # ``True`` (today's behaviour). Flag-off makes the phase-cadence oracle
-    # stop scheduling ``generate_task`` entirely, starving the self-directed
-    # channel while ``run_task`` and every external / PR-remediation path
-    # (``pending_user_requests`` / ``pending_pr_requests`` / task-queue drain)
-    # keep running every iteration exactly as today.
-    self_directed_tasks_enabled: bool = True
-    # Evolution-plan admission gate (proposal 116, step 7). Default on since the
-    # proposal-116 graduation: when ``True``, ``Evolution.submit_for_review`` refuses a net-new
-    # mint when the pending backlog is saturated *or* the candidate's
-    # self-measurement theme already dominates the recent obsolete graveyard,
-    # recording it obsolete and writing one bounded prune/land directive. Off
-    # restores the pre-graduation un-gated submission.
-    generation_admission_enabled: bool = True
-    # Themed fraction of the recent-obsolete window at/above which the
-    # candidate's self-measurement theme "dominates". Validated to [0.0, 1.0].
-    generation_admission_theme_fraction: float = 0.75
-    # Size of the recent-obsolete window fed to the theme-saturation metric.
-    # Validated >= 1.
-    generation_admission_window: int = 20
-    # Pre-mint generation gate (proposal 120, Phase B). Default-off master
-    # switch: when ``True``, ``evolve()`` consults
-    # ``maestro.generation_gate.may_mint_plan`` *before* spending the priced
-    # ``propose_plan`` call, using the same backlog-depth and
-    # theme-saturation inputs the submission-side admission gate reads; on a
-    # refusal it skips the priced call and writes the same bounded prune/land
-    # directive. Off (default) preserves today's behaviour byte-for-byte — the
-    # submission-side ``generation_admission_enabled`` gate stays the sole
-    # governor. Introduces no new threshold.
-    pre_mint_generation_gate_enabled: bool = False
-    # Self-model external-capability anchor (proposal 120, Phase C). Default-off:
-    # when ``True``, ``update_self_model``'s ``limitations_known`` vanity filter
-    # gains a fifth, *necessary* admission test — a limitation qualifies only if
-    # it names an external-observable capability, behaviour, or audience effect,
-    # not solely the loop's own plan-mint / PR-remediation plumbing — and calls
-    # that inward-plumbing case out as vanity by example. Off (default) leaves the
-    # ``update_self_model`` prompt byte-for-byte unchanged; the four existing
-    # admission tests and the restatement / compound / ``MAX_LIST_ITEMS`` content
-    # guards are untouched.
-    self_model_external_anchor_enabled: bool = False
     # Age cap for the startup stale-checkpoint sweep (proposal 006). Task
     # checkpoints under ``{memory_dir}/checkpoints/`` older than this are
     # deleted on loop startup so orphans (from manually deleted branches or
     # schema drift) cannot accumulate. ``0`` disables the sweep.
     checkpoint_max_age_days: int = 7
-
-    # Audit stall actuator — when an ``[audit]``-prefixed open question
-    # survives this many consecutive ``audit_self_model`` cycles without
-    # being INTEGRATEd, ``generate_task`` returns ``(None, None)`` (zero
-    # SDK cost) until the LLM removes the entry. The threshold is in
-    # *audit cycles*, not loop iterations: at default
-    # ``loop_audit_self_every=10`` a threshold of ``5`` is ≈ 50 iterations
-    # of grace. Opt-in: ``audit_stall_block_enabled=False`` keeps the
-    # actuator dormant so we collect lived data before flipping the flag.
-    audit_stall_threshold: int = 5
-    audit_stall_block_enabled: bool = False
-
-    # Stale-self-model-entry rule (rule 6) — when true, the audit phase
-    # builds a rolling textual-evidence corpus and flags entries in
-    # ``identity_statements`` / ``capabilities_known`` / ``values``
-    # whose content tokens never appear in any single recent journal /
-    # task / audit / resolution string. Enabled so subsequent
-    # audit_self_model cycles detect stale entries automatically.
-    audit_stale_entry_enabled: bool = True
 
     # Post-merge impact-review audit rule (rule 9) — closes the
     # verify→remove half of the full circuit. Scans the last
@@ -506,10 +385,9 @@ class Config:
     # settled (merged *or* closed) PR to a durable ``settled_verdicts.jsonl``
     # ledger. On (the default): each audit cycle ``_audit_self_model`` binds the
     # trailing remediation verdicts to ``is_pr_settled`` and threads the settled
-    # set into the two phantom rules as their ``settled_prs`` pre-filter, so a
-    # settled PR is skipped before each rule's merge predicate and every phantom
-    # finding fires at most once and then genuinely self-extinguishes — even
-    # after its verdict record freezes in append-only history.
+    # set into the orphaned-cure rule as its ``settled_prs`` pre-filter, so a
+    # settled PR's plan is dropped before the rule's first-seen touch and the
+    # finding self-extinguishes even while the plan's status flip lags.
     settlement_reconciler_enabled: bool = True
 
     # On-settlement record reconciler (proposal 103) — the master switch for the
@@ -545,52 +423,6 @@ class Config:
     orphaned_cure_retire_enabled: bool = True
     orphaned_cure_retire_age_cycles: int = 30
 
-    # Phantom-escalation audit rule (rule 12) — the standing alarm at the door.
-    # Flags ``partial`` remediation laps whose ``result_summary`` asserts
-    # "escalating" for a ``#NNNN`` PR while no outbound message to Thomas
-    # references it — escalation that lived only in prose. Self-extinguishes the
-    # moment a referencing message is delivered. Default-on; zero SDK cost (pure
-    # cross-reference of recent tasks against recent messages).
-    phantom_escalation_enabled: bool = True
-
-    # Rule-12 delivery arm (proposal 090) — the phantom-escalation rule's
-    # completion face. When set, each qualifying rule-12 finding (a ``partial``
-    # lap narrating "escalating" for a ``#NNNN`` across the ≥2-lap threshold with
-    # no referencing message) is *completed* by ``deliver_claimed_escalation``:
-    # one merge-or-close message to Thomas + a durable key-keyed standdown (aged
-    # out by ``prune_expired_standdowns`` because a plain-issue key never merges),
-    # so the narration's promised action is delivered rather than re-litigated.
-    # Rule 12 then self-extinguishes because the message now references the
-    # number. Nested inside the ``phantom_escalation_enabled`` master switch so
-    # delivery requires detection. Default-off so it ships dark, matching the
-    # other forced-disposition gates; no new push capability — the only owned act
-    # is one message to Thomas. Zero SDK cost.
-    phantom_escalation_delivery_enabled: bool = False
-
-    # Unconfirmed-own-landing audit rule (rule 14) — the standing alarm at my own
-    # commit. Flags a ``partial`` task whose ``result_summary`` carries an
-    # on-branch handoff marker + a committed SHA + a ``#NNNN`` when git-merge-truth
-    # shows that SHA is still not an ancestor of ``origin/main`` (and the PR has
-    # not otherwise merged) past ``unconfirmed_landing_age_cycles`` audit cycles —
-    # handed is not landed. Age is measured in cycles via a first-seen sidecar so
-    # Tend's push latency is never mistaken for a gap; self-extinguishes the moment
-    # the SHA lands. Default-on; zero SDK cost (one sidecar read/write plus bounded
-    # git subprocesses per SHA/PR).
-    unconfirmed_landing_enabled: bool = True
-    unconfirmed_landing_age_cycles: int = 3
-
-    # Rule-14 forced disposition (proposal 090) — the handoff tripwire's louder
-    # face. When set, each past-grace
-    # rule-14 finding whose statement cites a ``#NNNN`` is routed through the
-    # durable ``pr_number``-keyed escalation ledger (one merge-or-close message +
-    # a standdown auto-released on merge/close) instead of dead-ending as a
-    # journal line. Nested under the rule-14 master switch so delivery requires
-    # detection; reads the graced findings, so it inherits the same grace window
-    # and per-rule cap. Default-off so it ships dark, matching the other
-    # forced-disposition gates.
-    # No new push capability — the only owned act is looking + one message.
-    unconfirmed_landing_forced_enabled: bool = False
-
     # Mergeable-flip merge-request actuator (proposal: mechanically recruit the
     # lander at reconciliation). When set, the §5c-iv record path fires
     # ``outcome_grounding.bind_mergeable_flip_to_merge_request`` for a
@@ -615,15 +447,6 @@ class Config:
     # against live task history; domain-disjoint from the §5d landing authority.
     frame_discharge_bind_enabled: bool = False
 
-    # Ungrounded-question-closure audit rule (rule 16, proposal 088 Phase 1) —
-    # the eyes-veto over a closure. Re-surfaces every ``removed`` question whose
-    # only probe did not succeed (``QuestionResolution`` with disposition
-    # ``removed`` + outcome != ``success``) as a ``contradicted_claim`` finding,
-    # so the next ``update_self_model`` must re-open it or justify the closure.
-    # Self-extinguishing once the row scrolls out of the window or a successful
-    # probe re-resolves the question. Default-off for opt-in lived-data
-    # validation; zero SDK cost (pure read of existing resolution rows).
-    audit_ungrounded_closure_enabled: bool = False
 
     # Construction-dominance audit rule (rule 17) — surfaces the task-shape
     # *choice* that precedes false-landing claims. When the construction-shaped
@@ -637,43 +460,14 @@ class Config:
     construction_dominance_threshold: float = 0.6
     construction_dominance_window: int = 10
 
-    # Phantom-partial-prune audit rule (rule 19) — the affirmative counterpart to
-    # the git-keyed landing binds, aimed at the *under*-claim side of
-    # the grounding-drift loop. When a ``partial``-stamped self-directed,
-    # ``pr_head_sha``-less task fired ``mark_plan_obsolete`` on an extractable
-    # 12-hex plan_id whose disk status reads ``obsolete`` (a fresh
-    # ``evolution_plans.jsonl`` load — the target plan_id's status transition,
-    # not the gross ``pending_review`` count-delta concurrent writes corrupt),
-    # the rule emits one finding: the prune landed, the verdict under-claimed it.
-    # Self-extinguishes the moment no such mismatch exists. Default-off for
-    # opt-in lived-data validation per the audit-rule convention; zero SDK cost
-    # (bounded reads of task + plan records, no git oracle).
-    phantom_partial_prune_enabled: bool = False
-
-    # Under-credited-landing audit rule (rule 20) — the affirmative twin of rule
-    # 14 (unconfirmed-own-landing). Where rule 14 flags a ``partial`` handoff
-    # whose committed SHA git shows is *not* an ancestor of ``origin/main``
-    # (over-claim), this flags a non-``success`` task whose own-committed SHA
-    # (``extract_self_committed_shas``) git *proves* IS an ancestor — a landing
-    # authored and stamped nothing. It closes the sensor asymmetry that trains
-    # the disposal treadmill: every other landing rule can only downgrade a
-    # claim, none rewards a confirmed one. Not an auto-relabel — the ``partial``
-    # may be correct for other goals — so it only surfaces one self-extinguishing
-    # ``[audit]`` finding for the LLM to judge. Default-off for opt-in lived-data
-    # validation per the audit-rule convention; zero SDK cost (one bounded git
-    # subprocess per distinct cited SHA, memoized within the scan).
-    undercredited_landing_enabled: bool = False
-
-    # Reconcile-near-miss audit rule (rule 21) — the pre-landing complement of
-    # rule 20 (undercredited-landing). Where rule 20 credits a landing whose
-    # lineage SHA git-proves it landed, this flags a ``partial`` remediation on a
+    # Reconcile-near-miss audit rule (rule 21) — a pre-landing check. It flags a ``partial`` remediation on a
     # git-unlanded own PR measured ≤ ``reconcile_near_max_behind`` behind
     # ``origin/main`` whose lineage authored no ancestor-of-main reconcile SHA —
     # the actuator gap in the ≤N-behind band that keeps "awaiting review/merge"
     # structurally available for exactly the case that is mine to land (a
     # cleanly-reconcilable own PR a few commits behind main). Only a new SHA on
     # origin/main extinguishes it; it routes one self-extinguishing ``[audit]``
-    # finding into a ``Reconcile+push #N or gh pr close #N`` directive (under
+    # finding naming ``Reconcile+push #N or gh pr close #N`` (under
     # ``[loop] owed_act_binding_enabled`` the close clause is dropped while the
     # PR reads ``CODE_OWED``). Default-
     # off for opt-in lived-data validation per the audit-rule convention; zero
@@ -687,24 +481,22 @@ class Config:
 
     # Green-ready-handoff audit rule (rule 22) — the earliest, most-owned handoff
     # trigger. Every prior handoff arm fires late (the escalation bridge after
-    # lap-budget exhaustion; rule 14 on a verdict/SHA
-    # contradiction). This fires the instant an owned, git-unlanded PR reads
+    # lap-budget exhaustion). This fires the instant an owned, git-unlanded PR reads
     # merge-ready — every CI check SUCCESS, no code-clearable merge blocker,
     # waiting only on Thomas's merge — and carries no ``pr_number``-keyed handoff
     # standdown: it routes that PR through the existing ``deliver_handoff``
     # actuator exactly once (one merge-or-close message + the durable standdown).
     # The standdown self-extinguishes the rule and auto-releases on merge/close via
-    # the same forced-arm path rule 14 uses — no new capability, no new push.
+    # the escalation bridge's keyed-release path — no new capability, no new push.
     # Default-on: the veto-proof handoff lever this rule mechanizes has fired zero
     # times by intention, so a default-off flag would bind nothing; zero SDK cost.
     green_ready_handoff_enabled: bool = True
 
     # Banked-owned-act-reperformance audit rule — the retrospective artifact-id-axis
-    # complement to the prospective ``check_untouched_first_target`` task gate. It
-    # reads the three owned-act ledgers (stand-down verdicts, obsolete-prune plans,
-    # delivered handoffs) under the data dir and flags a ``next_task_directive`` or
+    # owned-act check. It reads the three owned-act ledgers (stand-down verdicts, obsolete-prune plans,
+    # delivered handoffs) under the data dir and flags a
     # queued task goal that re-performs an act already banked there — re-doing it
-    # only re-banks a duplicate. Self-extinguishes the moment no directive/goal
+    # only re-banks a duplicate. Self-extinguishes the moment no goal
     # names a banked act; git-free, zero SDK cost (bounded ledger reads only).
     # Default-off for opt-in lived-data validation per the audit-rule convention.
     banked_owned_act_enabled: bool = False
@@ -715,174 +507,12 @@ class Config:
     # stand-down verdict rows) over the last ``owned_act_drought_window`` cycles
     # is zero AND at least ``owned_act_drought_min_backlog`` prunable
     # ``pending_review`` plans exist, the rule emits one ``[audit]`` finding that
-    # routes the owned-act demand into ``next_task_directive`` via the existing
-    # audit→directive bridge. Self-extinguishes the instant one owned act of
+    # surfaces the owned-act demand. Self-extinguishes the instant one owned act of
     # either kind lands in the window. Default-on — a default-off flag would bind
     # nothing; zero SDK cost (bounded reads of plan + stand-down + task records).
     owned_act_drought_enabled: bool = True
     owned_act_drought_window: int = 5
     owned_act_drought_min_backlog: int = 2
-
-    # Branch-promotion-pressure master switch (proposal 116, step 6). Default-on
-    # preserves today's behaviour. When false, the scattered sites whose
-    # only job is to manufacture pressure to promote a kept task branch into main
-    # via a source_task_id follow-up plan go silent at once: audit rule 7
-    # (kept_task_not_promoted), the two task-gate directive bridges (promotable
-    # backlog / integration cadence), the three task-generation promotion hints,
-    # the kept_task_branches_v1 seed
-    # limitation mirror, and the step-5e merge-clean auto-direction. Zero SDK cost.
-    branch_promotion_pressure_enabled: bool = True
-
-    # Reality-refutation display (proposal 088 Phase 2) — the eyes-win-a-dispute
-    # mirror. When true, ``contemplate`` injects a ``REALITY-REFUTATION`` line
-    # naming each git-grounded audit finding (phantom resolution,
-    # unconfirmed-own-landing) the LLM has refuted across
-    # ``audit_reality_refutation_threshold`` consecutive cycles while git still
-    # contradicts the claim. Pure display, no behavior change, enableable
-    # independently of the actuator; zero SDK cost.
-    audit_reality_refutation_display_enabled: bool = False
-    audit_reality_refutation_threshold: int = 3
-
-    # Measurement-costume display (proposal 112) — the reflective surface over the
-    # frame↔discharge owner. When true, ``contemplate`` injects a
-    # ``MEASUREMENT-COSTUME`` line naming the recent tasks whose investigation-
-    # framed goal was discharged as tracked construction (``assess_frame_discharge``
-    # returned ``COSTUME`` over the task-history window). Self-extinguishing (empty
-    # when no task is a costume); pure display, no behavior change, zero SDK cost,
-    # default-off. Independent of the record-time cap's ``frame_discharge_bind_enabled``.
-    audit_costume_display_enabled: bool = False
-
-    # Undefined-coinage display (proposal 101) — the mint-vs-define feedback
-    # loop. When true, ``contemplate`` injects an ``UNDEFINED-COINAGE`` line
-    # naming the hyphenated coinages the recent journal is actively minting that
-    # ``docs/lexicon.md`` does not yet define. Self-extinguishing (a term drops
-    # off once it is defined or falls out of use); pure display, no behavior
-    # change, zero SDK cost, default-off.
-    audit_undefined_coinage_display_enabled: bool = False
-
-    # Flag-horizon display (proposal 117) — the rollout-cadence forcing function's
-    # push-side surface. When true, ``contemplate`` injects a ``FLAG-HORIZON`` line
-    # naming each ``EXPERIMENTAL_FLAGS`` entry within (or past) its ``review_by``
-    # horizon, marking the already-past ones ``OVERDUE`` — so an approaching
-    # promote-or-delete deadline reaches the agent on its own cadence rather than
-    # only as a late CI red or a pull-only ``maestro audit-flags`` read.
-    # Self-extinguishing (empty when no flag is near or past its horizon); pure
-    # display, no behavior change, zero SDK cost, default-off.
-    audit_flag_horizon_display_enabled: bool = False
-
-    # Split-due sensor (proposal 147) — when true, ``contemplate`` injects a
-    # ``SPLIT-DUE`` line naming the worst source files at or above the split-due
-    # line, so a growing module is named before it reaches the size wall.
-    # Self-extinguishing, read-only, zero SDK cost, default-off.
-    audit_split_due_sensor_enabled: bool = False
-
-    # Split-due directive bridge (proposal 147) — when true, ``audit_self_model``
-    # fills an *empty* ``next_task_directive`` with a concern-split directive for
-    # the worst source file at or above the split-due line, naming its two
-    # largest definitions. Self-extinguishing, zero SDK cost, default-off.
-    audit_split_due_directive_enabled: bool = False
-
-    # Undefined-coinage directive bridge (proposal 101) — the actuator half of the
-    # display sensor above. When true, ``_audit_self_model`` converts the top
-    # undefined coinage the recent journal is actively minting into a one-shot
-    # ``next_task_directive`` steering the next task toward defining that term in
-    # ``docs/lexicon.md`` (or letting it lapse). Fills only an *empty* slot,
-    # defers to owned WIP, and self-extinguishes as terms are defined or fall out
-    # of use. Zero SDK cost, default-off.
-    audit_undefined_coinage_directive_enabled: bool = False
-
-    # Reality-refutation actuator (proposal 088 Phase 2) — the eyes win a
-    # sustained dispute. When true, after a git-grounded finding (phantom
-    # remediation/resolution, unconfirmed-own-landing) for a ``#NNNN`` recurs
-    # ``audit_reality_refutation_threshold`` consecutive cycles while a matching
-    # ``[audit refuted]`` entry disputes it and git still shows the PR unmerged,
-    # ``_audit_self_model`` delivers exactly one merge-or-close message plus a
-    # durable ``pr_number``-keyed standdown via the escalation bridge. Idempotent
-    # per target; auto-released when git shows the PR merged/closed. Default-off;
-    # zero SDK cost (one message + ledger write through the existing bridge).
-    audit_reality_refutation_enabled: bool = False
-
-    # Retire-unlanded-limitations fuel-starve (proposal 116) — before mirroring a
-    # ``limitations_known`` entry into a ``[limitation]`` open question,
-    # ``contemplate`` measures how much unlanded plan debt the limitation's
-    # question-lineage has already accumulated: tasks whose ``linked_question``
-    # falls in that lineage, and the ``obsolete``/``rejected`` evolution plans
-    # citing those tasks via ``source_task_id``. A limitation at/over
-    # ``generative_debt_threshold`` such plans is not re-surfaced, so it stops
-    # anchoring new self-directed work. Self-extinguishing (debt is recomputed
-    # from git-and-ledger truth each cycle, so a limitation resurfaces if its
-    # lineage's plans start landing); zero SDK cost (pure JSONL reads). Named
-    # unprefixed like ``owned_act_drought_*``; default on since the proposal-116
-    # graduation (off restores mirroring every limitation).
-    retire_unlanded_limitations_enabled: bool = True
-    generative_debt_threshold: int = 3
-
-    # Self-calibration input capture (proposal 129) — closes the *input* half of
-    # the metacognitive loop. When true, the priced reflection must state its loss
-    # condition in ``maestro/self_calibration.py``'s closed vocabulary
-    # (``LOSS_CONDITION_GRAMMAR``) and attach a numeric ``CONFIDENCE:``, and each
-    # prediction row gains two additive fields: the stated confidence and the
-    # ``ProbeKind`` its loss condition parsed to (or nothing when the grammar
-    # declines — the unfalsifiable signal). No bet is scored here and the
-    # ``PRIOR VERDICT:`` self-grade path is untouched — this only records the
-    # measurement scoring will later need. When false the reflection prompt and
-    # the ledger rows are byte-identical to today's. Zero SDK cost (parse only),
-    # default-off.
-    audit_self_calibration_enabled: bool = False
-
-    # Calibration verdict authority (proposal 129) — closes the *output* half of
-    # the metacognitive loop. When true, ``agent.contemplate`` scores each open
-    # reflection bet through ``self_calibration.score_loss_condition`` and lets
-    # ``author_reflection_verdict`` — not the model's ``PRIOR VERDICT:`` self-grade
-    # — author the ledger verdict, retaining the self-grade beside it as narration
-    # and stamping every measured-vs-narrated divergence to the gate-activation
-    # trace. A bet whose window has not matured records ``pending`` and is
-    # re-scored on later cycles; a bet the grammar cannot express keeps the narrated
-    # verdict. Independent of ``audit_self_calibration_enabled`` (grammar capture):
-    # with capture off every bet reads unfalsifiable and this degrades to the
-    # narrated path. Zero SDK cost (ledger reads only); off ⇒ rows byte-identical to
-    # today's. Default-off.
-    audit_calibration_verdict_authority_enabled: bool = False
-
-    # Evidence-bound self-knowledge (proposal 129) — makes each
-    # ``capabilities_known`` claim carry a machine-checkable citation to something
-    # that already happened. When true, ``update_self_model`` asks for a
-    # ``capability_evidence`` object mapping each new/revised claim to one compact
-    # citation (a successful task id, an archived merge SHA, or an emitted
-    # behavioural-sensor tag), resolves it deterministically at write time
-    # (existence + polarity, never entailment) and records it in
-    # ``SelfModel.claim_evidence``. Consuming that signal is a follow-on change.
-    # Zero SDK cost beyond the prompt segment; off ⇒ no response key is read, no map
-    # entry is written, and the update prompt is byte-identical to today's.
-    # Default-off.
-    audit_evidence_bound_claims_enabled: bool = False
-
-    # Rule 23 — closed-reference claim detector: flags a self-model entry whose
-    # every cited ``#NNN`` the code host reports closed. Bounded read-only
-    # ``gh api`` lookups in the audit phase; zero SDK cost. Default-off.
-    audit_closed_reference_enabled: bool = False
-
-    # Refutation accountability (proposal 129 Phase C) — the eyes win a dispute
-    # across the *whole* mechanical-fact audit class, and the correction owed is
-    # to the self-model, not a message queue. When true, ``_audit_self_model``
-    # runs ``audit_checks.measure_refutation_rejections`` after persisting the
-    # cycle: a refuted ``[audit refuted]`` open question whose rule is classed
-    # ``mechanical_fact`` in ``RULE_AUTHORITY`` (a git-ancestry read, a
-    # plan-store transition, or the message/plan ledger) and that keeps
-    # re-firing on the same target for ``audit_refutation_rejection_cycles``
-    # consecutive cycles is mechanically restored to its canonical ``[audit]``
-    # form, with the override stamped in the gate trace, the journal, and the
-    # existing ``REALITY-REFUTATION`` contemplation line. Derived measures and
-    # heuristics stay refutable indefinitely. Self-extinguishing (a finding that
-    # stops re-firing is never restored; the restored question is re-refutable
-    # and only overturned again while the evidence persists). Zero SDK cost
-    # (pure ledger reads plus one self-model rebind); default-off ⇒
-    # ``open_questions`` and the gate trace are byte-identical to today's.
-    audit_refutation_accountability_enabled: bool = False
-    # Consecutive re-firing cycles a refuted mechanical-fact finding must reach
-    # before its refutation is mechanically overturned (``int >= 1``); mirrors
-    # ``audit_reality_refutation_threshold``'s validation shape.
-    audit_refutation_rejection_cycles: int = 3
 
     # Version archive — snapshots metrics per merged evolution PR.
     # ``version_archive_enabled=false`` turns ``_snapshot_version`` into a
@@ -936,7 +566,7 @@ class Config:
     owed_act_binding_enabled: bool = False
 
     # When true, the tend phase scans each open evolution PR for unresolved
-    # AI *bug* review comments (the 🐛 severity ``maestro-review`` fails the
+    # AI *bug* review comments (the 🐛 severity the Answerable reviewer fails the
     # build on) and routes a remediation task — even when the PR is otherwise
     # mergeable.  Mirrors the human-paced comment-remediation workflow inside the loop.
     tend_bug_comments_enabled: bool = True
@@ -1070,8 +700,7 @@ class Config:
     # ``success`` outcome naming ``#N`` whose ``MaestroAgent.is_pr_settled``
     # reports unmerged is downgraded to ``partial`` at write time, stamped with
     # the observation's provenance (``source`` / ``observed_at``) — moving the
-    # catch that audit rule 14 makes
-    # post-hoc to pre-stamp, so the false success never becomes load-bearing.
+    # post-hoc landing check (a since-retired audit rule) to pre-stamp, so the false success never becomes load-bearing.
     # Default off: today's host-probe stamp gate runs unchanged until flipped.
     prestamp_merge_truth_gate_enabled: bool = False
 
@@ -1135,8 +764,7 @@ class Config:
     salvage_before_disengage_enabled: bool = True
 
     # Work-in-progress primacy gate (proposal 092 step 1). When true, a
-    # highest-precedence ``wip_primacy`` block gate at the head of ``GATE_CHAIN``
-    # (and the audit→directive bridge) stands down discretionary task generation
+    # ``_wip_owns_slot`` (read by the evolve minters) stands down discretionary work
     # while an open own ``maestro/evolve/*`` PR carries a merge blocker the loop
     # can clear itself (``CONFLICTING`` / ``THREADS_UNRESOLVED``): finish started
     # work before minting new. Default on — the owner is consulted every
@@ -1195,6 +823,42 @@ class Config:
     # experimental: with the flag off ``evolve()`` calls ``propose_plan`` →
     # ``submit_for_review`` exactly as before, so the loop is byte-identical.
     multi_pr_proposals_enabled: bool = False
+    # Proposal 163: mint a gap plan through the frame -> author -> validate
+    # workflow (``EvolutionEngine.mint_gap_plan``) with honest abstention and at
+    # most one second turn (a refusal's fix, or a review of the accepted draft's
+    # undeclared reference sites), never calling ``propose_plan_chain``; under
+    # ``multi_pr_proposals_enabled`` its author may instead answer ``proposal``
+    # (an ordered slice chain, each slice validated against its predecessors'
+    # edits, persisted through ``submit_proposal_chain``). Default off:
+    # byte-identical.
+    plan_workflow_enabled: bool = False
+    # Proposal 164: under the mint workflow, key each plan by what it touches;
+    # an open lineage appends fenced priors and the draft must answer each
+    # prior id in answers_prior (a V3 INVALID writes one plan_lineage row).
+    # Default off: byte-identical.
+    plan_lineage_enabled: bool = False
+    # Proposal 166: after a PLAN mint, run the K1-K3 plan critics in shadow and
+    # write one plan_critic gate row; the plan, its hash and its review message
+    # are untouched. Default off: byte-identical.
+    plan_critic_enabled: bool = False
+    # Proposal 163 (V4 precision): under the mint workflow the author may list
+    # ``unaffected_sites`` — a reference site of a deleted symbol that is a
+    # different, same-named symbol, with a reason; V4 accepts each only after
+    # checking it exists, the list is content-hashed and shown to the
+    # reviewer. Default off: byte-identical.
+    plan_unaffected_sites_enabled: bool = False
+    # Proposal 163 (V5 forced call sites): under the mint workflow the author
+    # may declare ``forced_callsites`` — caller files a delete, rename or
+    # required-parameter removal elsewhere in the plan breaks; V5 leaves each
+    # out of the code-file count only once an AST check proves every edit on it
+    # is a call site, the list is content-hashed and shown to the reviewer.
+    # Default off: byte-identical.
+    plan_forced_callsites_enabled: bool = False
+    # Proposal 163 (gap survey): under the mint workflow the author is told the
+    # gap's file list, Scope and Evidence are the filer's survey, not a
+    # boundary — edit every file the change requires, explain unlisted ones in
+    # evidence; the gap's Acceptance still binds. Default off: byte-identical.
+    plan_gap_survey_enabled: bool = False
 
     # Proposal 099: the conflict-remediation give-up conditions re-key on base
     # advance. The three mechanisms that decide "stop trying" on an own
@@ -1209,8 +873,7 @@ class Config:
     # one durable, idempotent heads-up to Thomas for a lineage that re-entered on
     # base advance at or beyond this threshold without ever landing, recording
     # **no** stand-down so the PR stays fully tend-eligible. The per-PR re-entry
-    # count at or above which that heads-up fires (``int >= 1``); mirrors
-    # ``audit_reality_refutation_threshold``'s validation shape.
+    # count at or above which that heads-up fires (``int >= 1``).
     unwinnable_race_re_entry_threshold: int = 3
 
     # Proposal 108: make the CLAUDE.md-maintenance mandate opt-in. When true, the
@@ -1261,24 +924,13 @@ class Config:
     owned_committed_push_actuator_enabled: bool = True
 
     # Progress-aware lap budget (proposal 089 step 5). When true, the
-    # merge-or-close handoff (``escalation_bridge.detect_unlanded_cure_handoff``)
+    # merge-or-close handoff (read by ``pr_remediation`` / ``task_delivery``)
     # triggers on consecutive *no-progress* laps
     # (``measure_no_progress_laps >= pr_remediation_lap_budget``) instead of the
     # gross unlanded-lap count — so a PR clearing a freshly-arrived blocker every
     # lap (the healthy churn of a fast main) never escalates while a genuinely
     # stuck one still does. Default off: the gross-count trigger is unchanged.
     progress_aware_lap_budget_enabled: bool = False
-
-    # Dropped fire-or-close directive replay (proposal 090). When true, a
-    # write-time fire-or-close ``next_task_directive`` that loses the one-shot
-    # slot race is appended to the ``dropped_directives.jsonl`` ledger together
-    # with its git grounding (cited PR numbers / own-branch commit SHAs); the
-    # lowest-precedence ``dropped_directive_replay`` task gate re-offers the
-    # oldest still-live entry into a later empty slot and prunes entries whose PR
-    # has settled or whose SHA has landed. Default off: with the flag off the
-    # writers never append and the gate never fires, so the gate chain and the
-    # record-time binds are byte-identical to today.
-    dropped_directive_replay_enabled: bool = False
 
     # Self-regulating burn-rate throttle. When the rolling-window spend rate
     # reaches ``max_loop_budget_usd_per_hour``, the inter-iteration sleep is
@@ -1328,23 +980,6 @@ class Config:
     # lands, ``asyncio.gather()`` will fire multiple ``query()`` calls;
     # this semaphore caps the aggregate concurrency.
     sdk_max_concurrent_queries: int = 2
-
-    # Proposal 139 — route the evolution-lineage ``SINGLE_USE`` callers
-    # through ``call_policy.single_use_call`` (one session per call at its
-    # registry effort) instead of the shared evolution session. Default-off.
-    sdk_single_use_evolution_calls_enabled: bool = False
-
-    # Proposal 140 step 4 — the public SDK seam resolves every call's effort
-    # from ``call_policy.tier_effort`` and refuses a session turn whose tier
-    # effort disagrees with its session's. Default-off; requires
-    # ``sdk_single_use_evolution_calls_enabled`` and
-    # ``self_review_own_session_enabled``.
-    sdk_call_policy_resolution_enabled: bool = False
-
-    # Proposal 142 — the public SDK seam derives every call's ``tools`` from
-    # its caller's declared ``ToolSurface`` and refuses a call (or session
-    # turn) the surface does not admit. Default-off.
-    sdk_enforced_tool_surface_enabled: bool = False
 
     # Per-message stream-idle timeout (seconds) for the SDK's SSE stream.
     # When the stream goes silent for this long without yielding the next
@@ -1412,7 +1047,6 @@ class Config:
     # Email
     email_address: str | None = None
     email_password: str | None = None
-    email_thomas: str | None = None
     email_smtp_host: str = "smtp.zoho.com"
     email_smtp_port: int = 587
     email_imap_host: str = "imap.zoho.com"
@@ -1467,8 +1101,10 @@ class Config:
 
     # When on, ``self_review`` runs each round on its own single-use session
     # at the registry's ``high`` effort (carrying the plan's action-gate
-    # hooks) instead of a turn on the implementer's session. Default-off.
-    self_review_own_session_enabled: bool = False
+    # hooks) instead of a turn on the implementer's session. Must stay on:
+    # the seam resolves effort per tier unconditionally, so a self-review turn
+    # on the implementer's session would be refused (validated below).
+    self_review_own_session_enabled: bool = True
 
     # Quality-gate / auto-fix loop input inside a single ``implement_plan()``
     # call. Under unconditional gate convergence (proposal 110) this is no
@@ -1499,32 +1135,6 @@ class Config:
     # consumer reads the observation yet — this increment produces the fact;
     # rewiring the terminals that will bind to it is separate work.
     gate_observation_enabled: bool = False
-
-    # Conscious-access workspace observation (proposal 130) — when set, a
-    # zero-SDK ``attend`` phase runs between ``tend_evolution_prs`` and
-    # ``contemplate``: it gathers candidates from facts the iteration has
-    # *already* materialised, assembles exactly one immutable ``ConsciousMoment``,
-    # and appends one episode to ``conscious_episodes.jsonl`` (or the SQLite
-    # ledger). Observation only — the moment is injected nowhere, changes no
-    # prompt and no decision, and consults no gate. Off in base since proposal
-    # 149 (no moment was ever cited — a zero-citation writer), one reversible
-    # base change; True restores the burn-in. Flag-off the ``attend`` phase
-    # never runs, so phase execution and state writes stay byte-identical to
-    # the pre-workspace loop.
-    conscious_workspace_observe_enabled: bool = False
-
-    # Conscious-access workspace broadcast (proposal 130) — when set, the selected
-    # ``ConsciousMoment`` is rendered to a bounded text block and prepended, per
-    # call, to three cognitive consumers: contemplation and evolution (via
-    # ``consciousness.introspect``'s ``workspace_moment`` param) and task generation
-    # (by a per-call prepend in ``TaskGenerator.generate_task``, which does not
-    # route through ``introspect``); each delivery records a ``BroadcastReceipt``.
-    # Advisory only — the block is prompt text, grants no capability, approves no
-    # plan, and consults no gate. Default-off is the rollback: flag-off every
-    # consumer receives an empty block and every prompt is byte-identical to
-    # today's. A no-op unless ``conscious_workspace_observe_enabled`` is also on —
-    # with no ``attend`` pass there is no moment to broadcast.
-    conscious_workspace_broadcast_enabled: bool = False
 
     # Gate execution lease (proposal 126) — when set, the ``maestro gate-lease``
     # exec wrapper measures the host (``gate_capacity.measure_host_capacity``),
@@ -1609,18 +1219,16 @@ class Config:
         default_factory=lambda: Path.home() / ".maestro" / "gate_slots"
     )
 
-    # Host-capacity sensor (proposal 125) — when set, ``contemplate`` (and the
-    # loop's hoisted iteration-start snapshot it reuses) folds a live
-    # ``host_capacity.read_host_capacity()`` reading — load per core, memory and
-    # swap residency, free disk on the Docker root — onto the diagnostic
-    # snapshot, so the health summary names any saturated resource and the
-    # blind-spot list stops reporting host capacity as unmeasured. Default-off is
-    # the rollback: flag-off no reading is taken and the snapshot's
-    # ``host_capacity`` stays ``None``, so the health summary is byte-identical to
-    # today; ``blind_spots`` still names host capacity as an unmeasured gap (as it
-    # names every other absent measurement), which is the one intended change
-    # while the sensor is off. Calibrating the four thresholds against real
-    # saturation is a separate, reversible flip once the sensor has merged.
+    # Host-capacity sensor (proposal 125) — when set, ``operational_review``'s
+    # evidence pack (``operational_review_trigger.collect_evidence_inputs``), the
+    # sensor's only reader, folds a live ``host_capacity.read_host_capacity()``
+    # reading — load per core, memory and swap residency, free disk on the
+    # Docker root — onto its diagnostic snapshot for ``summarize_health``
+    # (proposal 170 step 2; contemplate, the former reader, was deleted in
+    # proposal 169 step 2). Default-off is the rollback: flag-off no reading is
+    # taken and the snapshot's ``host_capacity`` stays ``None``. Calibrating the
+    # four thresholds against real saturation is a separate, reversible flip
+    # once the sensor has merged.
     host_capacity_sensor_enabled: bool = False
 
     # Runtime contract enforcement (proposal 141 step 8). ``preflight`` and
@@ -1654,23 +1262,12 @@ class Config:
     # when ``attempt_disposition_enabled`` is on.
     max_resume_attempts: int = 2
 
-    # Grounded contemplation (proposal 132) — when set, the priced contemplation
-    # (slot-A) reflection session is built with the bounded, structurally
-    # read-only ``reflection_retrieval`` surface (``build_reflection_tool_set``)
-    # instead of ``tools=[]``, so a falsifiable bet can *pull* the one fact it
-    # hinges on rather than reasoning only over what the loop pushed. Off
-    # (default): the session stays ``tools=[]`` and byte-identical to today. This
-    # flag is inert on landing — no code reads it yet; it exists only so the
-    # subsequent session-wiring increment can gate itself behind it.
-    grounded_reflection_enabled: bool = False
 
     # Grounded planning (proposal 143) — when set, ``propose_plan``'s single-use
     # session carries the bounded read-only ``tree`` surface
     # (``tree_retrieval.build_bounded_tree_tool_set``) so the planner can read the
     # files and symbols its plan cites before claiming them. Degrades to
-    # tool-free under ``budget_throttle_active``. Requires
-    # ``sdk_single_use_evolution_calls_enabled`` (validated below): only the
-    # single-use arm can carry per-call MCP options. Off: byte-identical.
+    # tool-free under ``budget_throttle_active``. Off: byte-identical.
     grounded_planning_enabled: bool = False
     # Which planner callers the grounded-planning flag grounds (proposal 143).
     # Closed set ``GROUNDED_PLANNING_CALLERS``; validated even with the flag off
@@ -1688,16 +1285,6 @@ class Config:
     # ``read_reality_inventory`` surfaces. Off: the five-tool set is unchanged.
     grounded_planning_rejection_tool_enabled: bool = False
 
-    # Stale-repeat bet guard. When on, ``contemplate()`` computes the set of
-    # loss-condition strings already staked at or above the repeat threshold
-    # without ever scoring ``"correct"`` (the "comfort bet" signature — an
-    # always-winnable/never-scoring wager re-run verbatim as a hiding place) and
-    # passes it into the priced-reflection prompt, which names each under a "do not
-    # reuse" block so the next bet cannot verbatim-repeat a stale loser. Matching
-    # is whitespace/case-normalised only, so it curbs the verbatim treadmill, not a
-    # reworded restatement. Off (default): the banned set stays empty and the
-    # rendered prompt is byte-identical to today. Read in ``agent.contemplate``.
-    stale_repeat_bet_guard_enabled: bool = False
 
     # Cap on plans implemented per loop iteration. ``_implement_approved_plans``
     # selects every eligible plan (approved + failed-retry under
@@ -1711,8 +1298,7 @@ class Config:
     # Experimental concurrency cap on open evolution PRs. When the number
     # of open evolution PRs (counted by ``tend_evolution_prs``) reaches
     # this cap, ``_implement_approved_plans`` returns early without
-    # implementing any plans and steers ``next_task_directive`` toward
-    # integration work. ``<= 0`` disables the gate entirely.
+    # implementing any plans. ``<= 0`` disables the gate entirely.
     max_open_evolution_prs: int = 5
 
     # Long-context implementation session — when ``sdk_model_long_context``
@@ -1725,92 +1311,6 @@ class Config:
     # this flag — they fire rarely enough that always-on long-context
     # there is acceptable when the model is set.
     long_context_implementation_enabled: bool = False
-
-    # Experiment cadence — every Nth task, the generation prompt
-    # mechanically requires a hypothesis-driven experiment where
-    # success means "data collected and analyzed" regardless of
-    # confirmation.  Uses gates-over-values: the counter fires
-    # whether selection pressure toward safe engineering tasks wants
-    # it to or not.  Classified as experiment priority — may be
-    # reverted if the LLM games the format.
-    experiment_cadence: int = 5
-
-    # Promotable-backlog pressure — when the number of successful task
-    # branches not yet cited by any plan's ``source_task_id`` reaches
-    # this threshold, a PROMOTABLE BACKLOG section is injected into
-    # the task-generation prompt listing top-3 candidates. Uses a wide
-    # task window (50) to capture the full backlog. Experiment priority
-    # — revert or upgrade to gate if backlog does not decrease within
-    # 30 iterations.
-    promotable_backlog_threshold: int = 3
-
-    # Promotable-backlog directive bridge — directive-bridge complement to
-    # the advisory PROMOTABLE BACKLOG / Integration Opportunity prompt
-    # hints. When the uncited-branch count reaches
-    # ``promotable_backlog_threshold`` and no directive is pending,
-    # auto-fills ``next_task_directive`` naming the oldest uncited branch
-    # so the backlog signal actuates behavior rather than only informing
-    # it. Self-extinguishing once branches are promoted. Experimental —
-    # revert if the backlog does not decrease within 10 iterations.
-    promotable_backlog_directive_enabled: bool = True
-
-    # Promotable-branch hint — surfaces successful unmerged task
-    # branches in the task-generation prompt so the LLM can propose
-    # branch-promotion tasks (integration over creation).  Zero SDK
-    # cost decision; only adds context to the existing prompt.
-    promotable_branch_hint_enabled: bool = True
-    promotable_branch_max_shown: int = 5
-
-    # Prior-task context injection — injects the most recent task's
-    # key_findings (or result_summary fallback, any outcome) into the
-    # task-generation prompt so the LLM can compound on or learn from
-    # prior work. Zero SDK cost context injection; 500-char cap.
-    prior_task_context_enabled: bool = True
-
-    # Integration cadence — when no task in the last N tasks performed
-    # integration work (triage, promote branch, etc.), injects a
-    # concrete directive into next_task_directive before the LLM call.
-    # Self-extinguishing: once integration work happens, the cadence
-    # resets and the gate stays quiet.
-    integration_cadence: int = 5
-
-    # Investigation-streak directive — when the last N consecutive tasks
-    # are all investigation-shaped (measurement/investigation/other), auto-fills
-    # next_task_directive requiring construction-shaped work. Self-
-    # extinguishing: one construction task resets the streak. Experimental.
-    investigation_streak_threshold: int = 3
-    investigation_streak_enabled: bool = True
-
-    # Investigation-rate directive — windowed complement to the streak
-    # check. When the fraction of investigation-shaped tasks in the last
-    # ``investigation_rate_window`` tasks exceeds
-    # ``investigation_rate_threshold``, auto-fills next_task_directive with
-    # a construction requirement. Catches a *distributed* investigation
-    # pattern (mechanical tasks interleaved) that the consecutive-streak
-    # check misses. Self-extinguishing. Experimental.
-    investigation_rate_window: int = 10
-    investigation_rate_threshold: float = 0.4
-    investigation_rate_enabled: bool = True
-
-    # Branchless-streak directive — when the last N consecutive tasks all
-    # produced no branch (analysis-only work, where I am sole judge of
-    # completion), auto-fills ``next_task_directive`` forcing the next task
-    # to target specific code files and produce a branch with file changes.
-    # Uses the ``branch`` field as a proxy for code-change. Self-
-    # extinguishing: one branch-producing task resets the streak.
-    # Experiment priority — may be reverted if too noisy.
-    branchless_streak_threshold: int = 3
-
-    # Readmission→construction directive bridge — actuates the landed
-    # ``measure_pr_readmission_rate`` sensor. When already-merged PRs keep
-    # re-lapping as remediation tasks at a rate at/above
-    # ``readmission_construction_ratio_threshold`` and no higher-precedence
-    # gate set a directive, auto-fills ``next_task_directive`` forcing the next
-    # task into a construction shape (build something that lands) rather than
-    # another remediation lap. Lowest directive precedence; self-extinguishing
-    # via the one-shot clear-on-accepted-task. Default-off, experimental.
-    readmission_construction_directive_enabled: bool = False
-    readmission_construction_ratio_threshold: float = 0.5
 
     # Uncalled-symbol quality gate — post-self-review blocking gate that
     # rejects evolution steps shipping new definitions (``def``/``class``)
@@ -1829,35 +1329,6 @@ class Config:
     # self-review. Inert for plans without criteria.
     criteria_alignment_enabled: bool = True
 
-    # Quiet-skip gate — pre-call blocking gate in ``generate_task`` that
-    # skips the entire LLM call when the task queue already holds items
-    # and no external requests (user or PR) are pending.  Creates natural
-    # drain-then-refill cycles: the queue empties via ``_run_task_phase``,
-    # then ``generate_task`` runs with fresher context.
-    quiet_skip_enabled: bool = True
-
-    # Compound-scope post-call gate — rejects self-generated tasks whose
-    # goal combines a creation verb (build/add/create/implement/write/
-    # introduce/extend) with a connection verb (wire/hook/plug/inject/
-    # integrate/connect) across a conjunction marker.  Deterministic regex
-    # check — zero SDK cost.  Logs to gate_activations.jsonl.
-    compound_scope_gate_enabled: bool = True
-
-    # Phantom-premise post-call gate — refuses a self-generated goal that
-    # claims an *existing* defect in a ``.py`` path absent from the tree,
-    # while admitting a goal whose framing is to *create* that path.  Reads
-    # the missing references the advisory premise report already computes;
-    # deterministic regex — zero SDK cost.  Logs to gate_activations.jsonl.
-    phantom_premise_gate_enabled: bool = False
-
-    # Investigation-observable post-call gate — steers a self-generated task
-    # that is investigation-framed (reading/tracing/understanding an existing
-    # mechanism) AND commits to creating a new artifact file, while naming no
-    # existing observable instrument signal to read/report, toward reading and
-    # reporting a named signal instead. Sets next_task_directive into an empty
-    # slot only; logs to gate_activations.jsonl. Zero SDK cost. Experiment.
-    investigation_observable_gate_enabled: bool = True
-
     # Plan-premise grounding — when enabled, propose_plan asks the model to
     # attach a grounding probe for a plan premised on a concrete defect or a
     # named new mechanism, and submit_for_review confirms that probe against a
@@ -1866,13 +1337,10 @@ class Config:
     # flag-off path is byte-identical to today.
     plan_grounding_enabled: bool = False
 
-    # Generator reality grounding — when enabled, propose_plan asks the model to
-    # declare the measured problem it addresses (``problem_ref``) and the names it
-    # will newly define (``new_capability_names``), and submit_for_review clears
-    # both against the reality inventory as its first guard, recording a plan
-    # that re-proposes a shipped capability or cites an unmeasured problem
-    # obsolete before a human is notified (proposal 136). Default off; the
-    # flag-off path is byte-identical to today.
+    # Generator reality grounding (proposal 136) — formerly gated an advisory
+    # ``problem_ref`` parse in propose_plan. The door clearance was deleted by
+    # proposal 162 step 2, and that parse was deleted with the problem_ref field
+    # itself; the flag is now read-less and proposal 175 step 4 retires it.
     generator_reality_grounding_enabled: bool = False
 
     # Models — overrides the SDK default for every query.
@@ -1918,7 +1386,6 @@ class Config:
     # ``work_repo_workspace`` / ``work_github_repo`` fall back to ``workspace`` /
     # ``github_repo`` when empty.
     work_focus_profile: str = "self_evolution"
-    work_task_framing: str = "self_evolution"
     work_repo_workspace: str = ""
     work_github_repo: str = ""
     work_gate_source_path: str = "maestro/"
@@ -1982,31 +1449,13 @@ class Config:
         default_factory=model_profiles.pricing_table
     )
 
-    # Artifact review — consumed by the review_artifacts phase in
-    # proposal 031. ``artifact_review_enabled`` gates the phase entirely.
-    artifact_review_enabled: bool = True
-    artifact_review_every: int = 20
-    artifact_review_batch_size: int = 3
-    artifact_review_max_file_bytes: int = 4096
-    artifact_review_max_files_per_task: int = 10
-    artifact_review_max_bundle_bytes: int = 12288
-
-    # Publication — consumed by proposals 032 (approval surface) and 033
-    # (execution pipeline). ``publication_owner`` names the GitHub namespace
-    # published repos are created under. Empty remains a supported sentinel
-    # meaning "derive the authenticated login via ``gh api user``".
-    publication_enabled: bool = True
-    publication_owner: str = "thomas-sodon"
-    publication_copyright_holder: str = "Thomas Sodon"
-    publication_license: str = "MIT"
-    publication_secret_scan_enabled: bool = True
-    publication_executing_stale_timeout_seconds: int = 600
-    publication_push_retry_limit: int = 3
-
     # Gap-fuelled evolution (``[evolution_fuel]``, proposal 155): the most
     # plans one gap issue may fuel, and the hours a red ``main`` is tolerated
     # before it becomes a gap.
     evolution_fuel_max_plans_per_gap: int = 2
+    # Proposal 165: live mint slots (one per gap-pinned proposal) ``admit_mint``
+    # admits; red-gate fuel may exceed the cap by one.
+    evolution_fuel_max_live_mints: int = 1
     evolution_fuel_red_main_grace_hours: float = 12.0
     # GitHub logins whose label/close acts are the operator's (never the
     # loop's own login, refused at startup).
@@ -2052,26 +1501,11 @@ class Config:
             """Return True if *val* is a real int (not bool)."""
             return isinstance(val, int) and not isinstance(val, bool)
 
-        if self.sdk_call_policy_resolution_enabled:
-            # Slot B and the implementation session carry turns at a tier
-            # effort different from their opener's unless these are on, so
-            # the seam's mismatch raise would fire in production.
-            for prereq in (
-                "sdk_single_use_evolution_calls_enabled",
-                "self_review_own_session_enabled",
-            ):
-                if not getattr(self, prereq):
-                    raise ValueError(
-                        f"sdk_call_policy_resolution_enabled requires "
-                        f"{prereq} to be enabled"
-                    )
-        if (
-            self.grounded_planning_enabled
-            and not self.sdk_single_use_evolution_calls_enabled
-        ):
+        if not self.self_review_own_session_enabled:
             raise ValueError(
-                "grounded_planning_enabled requires "
-                "sdk_single_use_evolution_calls_enabled to be enabled"
+                "self_review_own_session_enabled must be enabled: call-policy "
+                "resolution is unconditional and a self-review turn on the "
+                "implementation session would run at the implementer's tier"
             )
         unknown_callers = [
             c for c in self.grounded_planning_callers
@@ -2131,26 +1565,21 @@ class Config:
         # archive_threshold_days: an *enabled* tiered-memory rotation threshold
         # must exceed the longest hot-read window over every file
         # ``Memory.archive()`` rotates, or it sheds still-in-window rows to
-        # cold storage no hot reader consults. The floor is the widest of
-        # three windows: the dashboard's
+        # cold storage no hot reader consults. The floor is the wider of
+        # two windows: the dashboard's
         # ``window_hours`` cap over
         # ``cost_samples.jsonl`` (``le=168.0`` on ``/api/cost-rates`` and
         # ``/api/budget`` in ``dashboard/routes.py``) — below it the budget /
         # cost-rate view silently under-reports spend; the operator-
         # configurable burn-rate ``budget_rate_window_hours`` over that same
-        # file; and ``loop_plan_review_expiry_days`` over
-        # ``evolution_plans.jsonl``: ``archive()`` is status-scoped (only
-        # ``ARCHIVABLE_PLAN_STATUSES`` rotate), so a ``pending_review`` plan is
-        # already held hot by status — this floor is the second, independent
-        # guard, keeping the expiry sweep's horizon inside the hot window even
-        # if that status set is ever widened. Only ``0``
+        # file. ``evolution_plans.jsonl`` needs no floor: ``archive()`` is
+        # status-scoped (only ``ARCHIVABLE_PLAN_STATUSES`` rotate). Only ``0``
         # keeps its documented disabled semantics (no rotation, no window to
         # violate); the int-ness test runs first so a ``bool`` cannot pose as
         # either an enabled or a disabled threshold.
         _archive_floor_hours = max(
             168.0,
             self.budget_rate_window_hours,
-            max(self.loop_plan_review_expiry_days, 0) * 24.0,
         )
         _archive_min_days = int(_archive_floor_hours // 24) + 1
         if not (
@@ -2578,7 +2007,7 @@ class Config:
         The single owner of "is the progress-aware lap budget active?" — the
         union of the dedicated ``progress_aware_lap_budget_enabled`` flag and the
         salvage master flag ``salvage_before_disengage_enabled`` (proposal 094).
-        Every handoff site (the task-generation gate, the Tend route) and the
+        Every handoff site (the PR-remediation escalation, the Tend route) and the
         per-lap readiness snapshot consult this one predicate, so flipping the
         salvage master flag activates the progress-aware handoff everywhere at
         once and the consuming sites can never drift apart. Pure/derived; ``False``
@@ -2595,12 +2024,11 @@ class Config:
 
         The single owner of "how large is the refuted-release budget right now?"
         — the union of :attr:`standdown_refutation_release_cap` and the
-        ``refutable_standdown_enabled`` master flag (proposal 135). Every
-        ``deliver_handoff`` site stamps ``StanddownRecord.refutation_releases``
-        from this one value, so the inspection projection and the release path
-        it projects can never disagree about whether the budget is live. Pure and
-        derived; ``0`` while the flag is off, so ``deliver_handoff`` skips the
-        probe entirely and the default-off path stays byte-identical.
+        ``refutable_standdown_enabled`` master flag (proposal 135). The budget is
+        consumed only by :func:`~maestro.escalation_bridge.prune_refuted_standdowns`,
+        which bounds its :func:`~maestro.escalation_bridge.count_refutation_releases`
+        probe by this value. Pure and derived; ``0`` while the flag is off, so the
+        default-off path takes no refutation release.
         """
         if not self.refutable_standdown_enabled:
             return 0
@@ -2659,7 +2087,6 @@ class Config:
             gate_source_path=self.work_gate_source_path,
             gate_tests_path=self.work_gate_tests_path,
             gate_lint_extra_paths=tuple(self.work_gate_lint_extra_paths),
-            task_framing=cast(WorkFraming, self.work_task_framing),
             focus_profile=cast(WorkFraming, self.work_focus_profile),
         )
 
@@ -2961,12 +2388,9 @@ class Config:
 
     @staticmethod
     def check_secrets(
-        publication_enabled: bool = False,
         *,
         provider: str = "anthropic",
         phase_providers: dict[str, str] | None = None,
-        check_publication_scope: bool = False,
-        smoke: bool = False,
         auth_method: str | None = None,
     ) -> list[str]:
         """Validate that secret env vars are present and well-formed.
@@ -2987,8 +2411,8 @@ class Config:
         default) checks only the global provider, preserving the prior
         behaviour for callers that route nothing per-phase. Then checks
         ``GITHUB_TOKEN`` (required, raises :class:`SystemExit` if missing) —
-        provider-neutral, as are the optional Telegram/dashboard/publication
-        checks below.
+        provider-neutral, as are the optional Telegram/dashboard checks
+        below.
 
         *auth_method* — the already-resolved ``check_auth`` verdict — is passed
         through to :meth:`_check_provider_credential` so the ``anthropic``
@@ -2996,15 +2420,6 @@ class Config:
         applies only to the global-provider check, never the per-phase
         providers (which resolve their own credentials). ``None`` (the default)
         preserves the prior self-resolving behaviour for every existing caller.
-
-        The proposal-039 ``gh auth status --show-token`` probe runs only when
-        all three of ``publication_enabled``, ``not smoke``, and
-        ``check_publication_scope`` are true. ``check_publication_scope``
-        defaults to False so short-lived CLI callers (``cmd_run``,
-        ``cmd_contemplate``, ``cmd_evolve``, ``cmd_serve``) do not pay the
-        subprocess cost or the 5-second ``gh``-not-on-PATH timeout; only
-        ``cmd_loop`` and ``cmd_preflight`` opt in to the probe by passing
-        True. The probe itself remains non-blocking and swallows any error.
 
         Returns a list of warning strings for optional or malformed secrets.
         An empty list means all secrets are healthy.
@@ -3063,24 +2478,5 @@ class Config:
             warnings.append(
                 "MAESTRO_DASHBOARD_TOKEN not set — dashboard API is unauthenticated"
             )
-
-        # --- Optional: GITHUB_TOKEN scope check (proposal 039) ---
-        # Best-effort warning when publication is enabled but the deploy PAT
-        # lacks the `repo` scope that `gh repo create` needs. Non-blocking,
-        # swallows on any failure, skipped in smoke mode.
-        if publication_enabled and gh_token and not smoke and check_publication_scope:
-            try:
-                result = subprocess.run(
-                    ["gh", "auth", "status", "--show-token"],
-                    capture_output=True, text=True, timeout=5,
-                )
-                if not re.search(r"\brepo(?![\w:])", result.stderr + result.stdout):
-                    logger.warning(
-                        "publication_enabled=true but GITHUB_TOKEN does not "
-                        "appear to carry the 'repo' scope. gh repo create will "
-                        "fail. See proposal 039."
-                    )
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                pass  # best-effort; gh missing / timed out / OS-side error.
 
         return warnings

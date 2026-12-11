@@ -11,12 +11,8 @@ well under :data:`HARD_CEILING`, and is flagged at the earlier
 :data:`SPLIT_DUE` line so the cure — a concern split into
 ``<parent>_<concern>`` siblings — lands before the budget is reached.
 
-At runtime the split-due projection feeds three read-only consumers: the
-``SPLIT-DUE`` contemplation sensor (:func:`split_due_readback`, behind
-``[audit] split_due_sensor_enabled``), the split-due directive bridge
-(:func:`split_due_directive_readback`, behind
-``[audit] split_due_directive_enabled``), and the ``maestro source-budget`` CLI
-read, which adds a git-derived growth rate (:func:`estimate_growth_per_day`)
+At runtime the split-due projection feeds read-only consumers such as the
+``maestro source-budget`` CLI read, which adds a git-derived growth rate (:func:`estimate_growth_per_day`)
 and the AST profile (:func:`largest_definitions`) per file.
 """
 
@@ -58,11 +54,8 @@ SCANNED_DIRS = ("maestro", "tests")
 SPLIT_BUDGET = 384 * 1024
 SPLIT_DUE = 320 * 1024
 
-# Most files the SPLIT-DUE contemplation line names; the rest collapse into a
-# ``+K more`` suffix so the line stays bounded however many files qualify.
-SPLIT_DUE_NAME_CAP = 5
 
-# How many of a file's largest definitions the split directive names.
+# How many of a file's largest definitions a split-due reading names.
 SPLIT_DIRECTIVE_CLUSTERS = 2
 
 
@@ -153,39 +146,12 @@ def bytes_to_budget(size: int) -> int:
     return SPLIT_BUDGET - size
 
 
-def format_split_due_summary(
-    readings: list[SourceBudgetReading], cap: int = SPLIT_DUE_NAME_CAP,
-) -> str:
-    """One ``SPLIT-DUE:`` line over the first *cap* readings, ``""`` when none."""
-    if not readings:
-        return ""
-    entries = "; ".join(
-        f"{r.relative} ({r.band.value}, {r.size // 1024} KiB)"
-        for r in readings[:cap]
-    )
-    overflow = len(readings) - cap
-    suffix = f"; +{overflow} more" if overflow > 0 else ""
-    return f"SPLIT-DUE: {entries}{suffix}"
-
-
 def scan_target(config: Config) -> tuple[Path, tuple[str, ...]]:
     """The scan root and directories, resolved from the ``[work]`` gate atoms."""
     target = config.work_target()
     return target.repo_workspace, (
         target.gate_source_path.rstrip("/"),
         target.gate_tests_path.rstrip("/"),
-    )
-
-
-def split_due_readback(config: Config) -> str:
-    """The ``SPLIT-DUE`` contemplation line, or ``""`` with the sensor off.
-
-    Off, it returns before touching the filesystem. Zero SDK cost.
-    """
-    if not config.audit_split_due_sensor_enabled:
-        return ""
-    return format_split_due_summary(
-        split_due_readings(read_source_budget(*scan_target(config))),
     )
 
 
@@ -231,51 +197,6 @@ def largest_definitions(
 ) -> list[DefinitionSize]:
     """The *n* largest definitions of the file at *root* / *relative*."""
     return definition_sizes((root / relative).read_text(encoding="utf-8"))[:n]
-
-
-def split_due_directive(
-    reading: SourceBudgetReading, clusters: list[DefinitionSize],
-) -> str:
-    """The split-due directive text for *reading*, naming its largest *clusters*.
-
-    The cluster tail gets its own budget (``_DIRECTIVE_MAX_CHARS - len(prefix)``,
-    the ``finding_to_directive`` shape): each name is shortened to an equal
-    share so every cluster stays named instead of whole-directive truncation
-    cutting the tail mid-name and dropping the rest.
-    """
-    from maestro import audit_checks
-
-    text = (
-        f"Split {reading.relative} ({reading.size // 1024} KiB) into "
-        "<parent>_<concern> siblings"
-    )
-    if not clusters:
-        return text
-    text += "; largest definitions: "
-    sizes = [f" ({c.size // 1024} KiB)" for c in clusters]
-    fixed = len(text) + sum(len(s) for s in sizes) + 2 * (len(clusters) - 1)
-    share = max(1, (audit_checks._DIRECTIVE_MAX_CHARS - fixed) // len(clusters))
-    names = [
-        c.name if len(c.name) <= share else c.name[:max(0, share - 1)] + "\u2026"
-        for c in clusters
-    ]
-    return text + ", ".join(n + s for n, s in zip(names, sizes, strict=True))
-
-
-def split_due_directive_readback(config: Config) -> str | None:
-    """Directive for the worst split-due file, ``None`` when off or none qualify.
-
-    Off, it returns before touching the filesystem; ``None`` once no file sits
-    at or above :data:`SPLIT_DUE` is what makes the bridge self-extinguishing.
-    """
-    if not config.audit_split_due_directive_enabled:
-        return None
-    root, dirs = scan_target(config)
-    due = split_due_readings(read_source_budget(root, dirs))
-    if not due:
-        return None
-    top = due[0]
-    return split_due_directive(top, largest_definitions(root, top.relative))
 
 
 def estimate_growth_per_day(

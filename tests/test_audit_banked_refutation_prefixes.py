@@ -33,7 +33,7 @@ def test_banked_reperformance_fires_on_refutation_capped_message_id(
 ) -> None:
     """Proposal 135: the refutation release-cap terminal notice is a genuine
     durable merge-or-close escalation, so the banked reader recognises it and a
-    directive re-performing it fires. Guards the registration."""
+    queued goal re-performing it fires. Guards the registration."""
     capped_id = "standdown-refutation-capped-3112"
     _seed_banked_messages(mem_fs, [
         {"message_id": capped_id, "sender": "maestro",
@@ -41,7 +41,7 @@ def test_banked_reperformance_fires_on_refutation_capped_message_id(
     ])
     assert capped_id in audit_checks._banked_handoff_message_ids(_BANKED_DIR)
     findings = check_banked_owned_act_reperformance(
-        _BANKED_DIR, f"re-deliver {capped_id}", [], enabled=True,
+        _BANKED_DIR, [f"re-deliver {capped_id}"], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     )
     assert len(findings) == 1
@@ -67,6 +67,6 @@ def test_banked_reperformance_ignores_refutation_withdrawal_message_id(
         _BANKED_DIR,
     )
     assert check_banked_owned_act_reperformance(
-        _BANKED_DIR, f"re-deliver {withdrawal_id}", [], enabled=True,
+        _BANKED_DIR, [f"re-deliver {withdrawal_id}"], enabled=True,
         stand_down_backend=JsonlStandDownVerdictLedger(_BANKED_DIR),
     ) == []
