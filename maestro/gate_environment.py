@@ -82,7 +82,20 @@ GateRunnabilityKind = Literal["SOUND", "UNPROVISIONED", "UNCOLLECTABLE", "UNFIT"
 #: distribution exposes the shadow.
 _SIBLINGS: tuple[tuple[str, str], ...] = (
     ("maestro_sdk", "maestro_sdk.mcp_config"),
-    ("maestro_review", "maestro_review.review"),
+)
+
+#: Third-party packages the suite imports that the ``[dev]`` extra installs from a
+#: pinned git commit rather than a public index — today the external Answerable
+#: reviewer, whose producer-side constants ``tests/test_tend_bug_comments.py``
+#: imports to pin the loop's duplicated comment contract. Those imports sit
+#: inside test bodies, so a container that never received the package (an image
+#: built before it was added, a skipped or failed startup sync) still collects
+#: and then fails those tests: without this entry the probe would read that
+#: environment as ``SOUND`` and the red would be charged to the diff. Kept apart
+#: from :data:`_SIBLINGS` because these are not repo-root trees, so their repair
+#: is the dev-extra install, not a sibling's editable one.
+_PINNED_DEV_DEPENDENCIES: tuple[tuple[str, str], ...] = (
+    ("answerable", "answerable.review"),
 )
 
 #: Fraction of a granted deadline the measured p50 may reach before the suite is
@@ -205,12 +218,15 @@ def _resolves(
 
 
 def _repair(package: str) -> str:
-    """The editable-install line that repairs an unprovisioned *package*.
+    """The install line that repairs an unprovisioned *package*.
 
     One spelling of the remediation, so both ``UNPROVISIONED`` branches — and
     therefore every consumer that surfaces :attr:`GateRunnabilityVerdict.detail`
-    — name the same command. Pure.
+    — name the same command: a sibling's editable install, or the ``[dev]``
+    extra for a :data:`_PINNED_DEV_DEPENDENCIES` package. Pure.
     """
+    if package in {name for name, _ in _PINNED_DEV_DEPENDENCIES}:
+        return 'install the dev extra, which pins it: pip install -e ".[dev]"'
     return f'install the sibling: pip install -e "{package}/"'
 
 
@@ -219,17 +235,18 @@ def probe_provisioning(
     finder: Callable[[str], ModuleSpec | None] | None = None,
     measured_at: str = "",
 ) -> GateRunnabilityVerdict:
-    """Whether every first-party sibling package is really installed.
+    """Whether every first-party sibling and pinned dev dependency is really installed.
 
-    Returns ``UNPROVISIONED`` naming the first :data:`_SIBLINGS` pair whose package
+    Returns ``UNPROVISIONED`` naming the first :data:`_SIBLINGS` or
+    :data:`_PINNED_DEV_DEPENDENCIES` pair whose package
     or declared submodule does not resolve, and ``SOUND`` when all of them do. The
     fingerprint hashes the unresolved names, so a second sibling breaking moves it.
     Pure: *finder* is injected, no subprocess, no disk.
 
     Both ``UNPROVISIONED`` details close with the concrete repair — the editable
     install of the package that broke. The detail is the string every consumer
-    surfaces (the repair directive, the ask-once message, the recorded blocker,
-    the ``maestro preflight`` FAIL line), so spelling the remediation at the one
+    surfaces (the ask-once message, the recorded blocker, the
+    ``maestro preflight`` FAIL line), so spelling the remediation at the one
     place that knows *which* sibling is missing makes all of them actionable
     without any of them re-deriving it.
 
@@ -240,7 +257,7 @@ def probe_provisioning(
     still leaves it testable.
     """
     resolve = find_spec if finder is None else finder
-    for package, submodule in _SIBLINGS:
+    for package, submodule in (*_SIBLINGS, *_PINNED_DEV_DEPENDENCIES):
         if not _resolves(package, resolve):
             return GateRunnabilityVerdict(
                 kind="UNPROVISIONED",

@@ -3,7 +3,8 @@ Update proposal documents `$ARGUMENTS` for the Maestro project to reflect today'
 `$ARGUMENTS` selects scope:
 - *(empty)* — every open proposal under `docs/proposals/<category>/`
 - a positive integer (e.g. `030`) — that single proposal
-- a category name (`core`, `security`, `publication`, `audience`, `research`, `ux`, `technical-plan`, `operations`) — every proposal in that subfolder
+- a category name (any subfolder of `docs/proposals/`, per the README's category decision tree) — every proposal in that subfolder
+- `--family=<NNN>` — a proposal family: the umbrella `NNN` plus every child listed in its children table
 
 You modify proposal files and the README index in place. You do not edit code, tests, or config to make a proposal's claim match the codebase — drift flows one way, from code into the proposal. You do not commit, stage, push, run quality gates, or enter plan mode.
 
@@ -11,23 +12,19 @@ You modify proposal files and the README index in place. You do not edit code, t
 
 Land on a current tree **first** — before verifying any proposal. Verification reads the repo first-hand and mutates proposal files in place, so a leftover task branch that has already merged into `main`, or a local `main` trailing `origin/main`, would verify against stale code — it could flip a proposal to `shipped`, mark steps `[x]`, or rewrite a citation to match a symbol that no longer reflects `main`. Switch to `main`, but only when it is provably safe:
 
-1. Resolve the current branch: `git rev-parse --abbrev-ref HEAD`.
-   - `main` → already on `main`, so no switch is needed — but still refresh so verification reads the latest `main`, not a stale local one. On a clean tree (`git status --porcelain` empty), run the section's best-effort `scripts/with-env.sh git fetch origin main` and then `git merge --ff-only origin/main` to advance local `main` to the fetched tip before proceeding (the exit-0 refresh of step 4, minus the redundant `git switch main`; skip the fast-forward on the fetch-fallback path, where there is no fresher `origin/main` to advance to). If the tree is dirty, skip the refresh and proceed on the current `main`, leaving uncommitted changes untouched. If the fetch is unavailable (no `.env`/token, offline) or the `git merge --ff-only origin/main` fails (local `main` has diverged), warn that local `main` could not be advanced and proceed on the current local `main`.
-   - `HEAD` (detached) → no branch to evaluate; warn and proceed without switching.
-2. Dirty-tree guard. If `git status --porcelain` is non-empty, do **not** switch — uncommitted changes are left untouched. Warn that the switch was skipped because of local changes and proceed on the current branch.
-3. Refresh main (best-effort): `scripts/with-env.sh git fetch origin main` (the wrapper loads `.env`; if it or the token is absent, skip the fetch). On any failure, fall back to the local `main` ref.
-4. Fully-merged test. The branch is fully merged when every commit on it is already in main — `git merge-base --is-ancestor HEAD origin/main` (or `HEAD main` on the fetch fallback) exits 0.
-   - Exit 0 → `git switch main`, then fast-forward local `main` to the fetched tip with `git merge --ff-only origin/main` so verification reads the merged code, not a stale local `main` that the fetch never advanced (skip this fast-forward on the fetch-fallback path, where there is no fresher `origin/main` to advance to). On success, announce the switch (`Switched from <branch> (fully merged) to main`). If `git switch main` fails (e.g. `main` is already checked out in a sibling worktree, or local `main` is missing/invalid) or the `git merge --ff-only origin/main` fails (e.g. local `main` has diverged), warn that the switch could not complete and proceed on the current branch — exactly like the dirty-tree, fetch-failure, and unmerged-branch fallbacks above.
-   - Non-zero → the branch carries unmerged commits; leave it, warn that the branch has unmerged work, and proceed on the current branch.
+Run the shared switch helper, which owns the rules (resolve the branch, dirty-tree guard, best-effort fetch, the `git merge-base --is-ancestor HEAD origin/main` fully-merged test, then `git switch main` plus `git merge --ff-only origin/main`, or the fast-forward alone when already on a clean `main`):
 
-The switch never discards commits (it fires only when the branch adds nothing to main), never runs against a dirty tree, and is a plain checkout of `main` followed by a fast-forward to `origin/main` — no branch is created, no history rewritten.
+    scripts/sync-main.sh
+
+Pass the helper no flags. Announce the helper's one outcome line (`sync-main: switched | switched:stale | refreshed | stayed:<reason> | would:<action>`) and proceed on whatever branch it leaves checked out. A `switched:stale` means `main` is checked out but could not be fast-forwarded to `origin/main` (diverged): warn that triage runs on a stale `main`. A `stayed:<reason>` (dirty tree, detached HEAD, unmerged work, fetch failure, diverged `main`, a `git switch main` that failed because `main` is already checked out in a sibling worktree) is a warning, never a stop: the switch could not complete and proceed on the current branch. The helper always exits 0 (2 only on a usage error, which is a bug in this doc), never discards commits, never runs against a dirty tree, and never resets, deletes a branch, or forces — no branch is created, no history rewritten.
 
 ## Resolve scope
 
 1. If `$ARGUMENTS` is a positive integer, zero-pad to 3 digits and glob `docs/proposals/**/<NNN>-*.md`. Zero matches → stop with `error=proposal_not_found`. Multiple matches → stop with `error=ambiguous_proposal_match` and list the candidates.
-2. If `$ARGUMENTS` matches one of the nine category names, use every `NNN-*.md` in that subfolder.
-3. If `$ARGUMENTS` is empty, use every `NNN-*.md` under all nine `docs/proposals/<category>/` subfolders.
-4. Anything else → stop with `error=invalid_argument` and explain the expected forms.
+2. If `$ARGUMENTS` matches a category subfolder name, use every `NNN-*.md` in that subfolder.
+3. If `$ARGUMENTS` is `--family=<NNN>`, resolve the umbrella `NNN` as in step 1, then add every child proposal its children table names. A missing umbrella → `error=proposal_not_found`; an umbrella with no children table → `error=not_a_family`.
+4. If `$ARGUMENTS` is empty, use every `NNN-*.md` under every `docs/proposals/<category>/` subfolder.
+5. Anything else → stop with `error=invalid_argument` and explain the expected forms.
 
 ## What counts as drift
 
@@ -39,7 +36,7 @@ Each in-scope proposal is verified along five axes. Edit only what is drifted; l
 
 3. **Symbol drift.** A function, class, helper, or TOML key referenced by name has been renamed. Grep both old and new names; update to the current name. If only the old name exists *and* its location matches what the proposal describes, leave it (the rename is what's missing from the codebase, not the proposal).
 
-4. **Status drift.** Re-derive status from the code:
+4. **Status drift.** Re-derive status from the code — **except for a superseded doc**: when the README status is `superseded` or the doc carries a `> Superseded by NNN` banner, skip status derivation entirely (its successor owns the work; flipping it to `partial`/`shipped` would double-count) and check only path, line-number, and symbol drift.
    - Read every file in `Affects`. Confirm the structures the proposal says it will add/change (dataclasses, helpers, config keys, phases, CLI commands).
    - Grep for each named symbol and TOML key. Confirm whether it is present, partly present, or absent.
    - For a `proposed` proposal whose described work is fully present and called from the loop / a CLI / a test, status flips to `shipped`.
@@ -50,7 +47,7 @@ Each in-scope proposal is verified along five axes. Edit only what is drifted; l
    - For a `partial` or `burn-in` proposal where some slices have shifted between landed/missing buckets, rewrite the `What landed` / `What is missing` rows accordingly.
    - **Reconcile the Implementation-Plan step checkboxes.** Proposals that use the structured step list (`N. [ ]` / `N. [x]`, per proposal 059) carry per-step status markers that are part of status drift, not prose. For every step whose described work is now present in the tree, flip its marker `N. [ ]` → `N. [x]`; flip `[x]` → `[ ]` only when a step previously marked done has demonstrably been reverted out of the tree. Change the marker only — leave the step's prose verbatim. The metadata `Status` field, the `What landed` / `What is missing` rows, and these checkboxes must agree: a `partial` proposal has its landed steps `[x]` and its pending steps `[ ]`; a `burn-in` proposal has every behaviour-code step `[x]` and only its deferred graduation/decommission steps `[ ]`; a `shipped` proposal has every step `[x]`. This matters because `/impl NNN` selects the next unit of work by walking to the first `[ ]` step, so a stale `[ ]` on already-shipped work makes it try to re-implement completed work — and, for a `burn-in` proposal, `/impl` deliberately refuses those deferred `[ ]` steps (they are human-gated on the burn-in window), so mislabelling one `partial` would let it try to fire a graduation or deletion early.
 
-5. **Dependency drift.** For each entry in the `Depends on` row, read the dependency's current `Status` in the README. If a dependency has shipped, soften numbered steps in the proposal's `Implementation Plan` section that literally name the prerequisite (e.g. "after the prerequisite lands" → "build on the existing `<symbol>`"), and update or remove the `Depends on` row. This is the only sanctioned prose rewrite in this command — it is bounded to numbered `Implementation Plan` steps, never `Description`, `Relevant Findings`, `Testing Strategy`, motivation, end-state vision, or risk analysis (those remain governed by the framing in **What counts as drift** and the first entry of **What to skip**). If a dependency was renumbered or moved category, update the cross-reference.
+5. **Dependency drift.** For each entry in the `Depends on` row, read the dependency's current `Status` in the README. If a dependency has shipped, soften numbered steps in the proposal's `Implementation Plan` section that literally name the prerequisite (e.g. "after the prerequisite lands" → "build on the existing `<symbol>`"), and update or remove the `Depends on` row. This is the only sanctioned prose rewrite in this command — it is bounded to numbered `Implementation Plan` steps, never `Description`, `Relevant Findings`, `Testing Strategy`, motivation, end-state vision, or risk analysis (those remain governed by the framing in **What counts as drift** and the first entry of **What to skip**). If a dependency was renumbered or moved category, update the cross-reference. A **step-granular** dependency `NNN.M` (proposal `NNN`, step `M`) is satisfied by that one step, not the whole proposal: soften the dependent steps only when step `M` of proposal `NNN` is marked `[x]` (and its work is present in today's tree), regardless of `NNN`'s overall status; leave the `NNN.M` citation in place while that step is `[ ]`.
 
 ## Per-proposal workflow
 

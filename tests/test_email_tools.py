@@ -86,6 +86,20 @@ async def test_handle_send_with_reply_to() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_handle_send_refuses_plan_review_costume() -> None:
+    client = _make_mock_client()
+    result = await _handle_send(client, {
+        "to": "thomas@test.com",
+        "subject": "Evolution proposal for approval",
+        "body": "WHY: a\nCHANGE: b",
+    })
+
+    assert result["is_error"] is True
+    assert "notify_plan_for_review" in result["text"]
+    client.send.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # email_inbox handler
 # ---------------------------------------------------------------------------

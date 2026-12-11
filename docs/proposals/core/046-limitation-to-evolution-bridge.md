@@ -3,11 +3,14 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | LOW (zero new SDK cost, zero schema change, zero new config flag) |
-| **Status** | shipped |
+| **Status** | superseded |
+| **Superseded by** | [169](169-retirements-w-r.md) — r2 #4739 deleted `surface_limitations_as_questions` and the `update_self_model` closure prompt; only `MAX_LIMITATION_OPEN_QUESTIONS` and `_enforce_open_questions_caps` survive |
 | **Affects** | `maestro/consciousness.py`, `maestro/agent.py` (`contemplate`), `CLAUDE.md`, `docs/self-evolution.md` |
 | **Depends on** | 044 (shipped) — establishes the pattern; PR #1616 (vanity filter) — guarantees only growth-frameable limitations reach this surface |
 
 ## Description
+
+> **Superseded by [169](169-retirements-w-r.md).** r2 #4739 deleted `surface_limitations_as_questions` and the `update_self_model` closure prompt; only `MAX_LIMITATION_OPEN_QUESTIONS` and `_enforce_open_questions_caps` survive. The file is retained for history; do not implement its remaining steps.
 
 > Status updated to shipped on 2026-04-27 by /update-proposals — see [README.md](../README.md#shipped) for the landing record.
 

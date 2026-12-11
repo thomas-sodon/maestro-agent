@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 
@@ -23,7 +23,8 @@ from maestro import sdk
 from maestro.providers import registry
 from maestro.providers.anthropic import AnthropicProvider
 from maestro.providers.base import Capabilities, Provider
-from maestro.sdk import QueryResult
+from maestro.sdk import QueryOptions, QueryResult
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +58,7 @@ class _FakeProvider:
         structured_output=False,
         usage_metering=False,
         streaming=False,
+        setting_sources=False,
     )
 
     async def query(self, *args: object, **kwargs: object) -> object:
@@ -241,12 +243,13 @@ class TestSdkDelegation:
                 system="sys",
                 complete_on=_complete,
                 stream_idle_timeout_seconds=4.0,
-            )
+            options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "q-result"
+        assert provider.query.await_args.kwargs["options"].caller == SEAM_CALLER
         provider.query.assert_awaited_once_with(
             "hello",
-            options=None,
+            options=ANY,
             system="sys",
             complete_on=_complete,
             stream_idle_timeout_seconds=4.0,
@@ -261,14 +264,16 @@ class TestSdkDelegation:
                 "init",
                 system="sys",
                 resume_session_id="sess-1",
-            )
+            options=QueryOptions(caller=SEAM_CALLER))
 
         # No ``phase`` → the seam resolves through ``get_phase_provider(None)``,
         # which falls back to the (patched) active provider.
         assert result is provider.create_session.return_value
+        opened_with = provider.create_session.await_args.kwargs["options"]
+        assert opened_with.caller == SEAM_CALLER
         provider.create_session.assert_awaited_once_with(
             "init",
-            options=None,
+            options=ANY,
             system="sys",
             resume_session_id="sess-1",
         )
@@ -279,13 +284,14 @@ class TestSdkDelegation:
     @pytest.mark.asyncio
     async def test_query_on_session_routes_to_active_provider(self) -> None:
         provider = self._mock_provider()
-        session = object()
+        # Policy-tagged but provider-untagged: the active provider runs.
+        session = SimpleNamespace()
 
         with patch.object(registry, "get_active_provider", return_value=provider):
             result = await sdk.query_on_session(
-                session,
+                tag_session(session),
                 "follow-up",
-                caller="phase",
+                caller=SEAM_CALLER,
                 stream_idle_timeout_seconds=2.0,
             )
 
@@ -293,7 +299,7 @@ class TestSdkDelegation:
         provider.query_on_session.assert_awaited_once_with(
             session,
             "follow-up",
-            caller="phase",
+            caller=SEAM_CALLER,
             complete_on=None,
             stream_idle_timeout_seconds=2.0,
             bypass_warning_throttle=False,
@@ -329,7 +335,7 @@ class TestDefaultProviderNoRecursion:
         # No patch on get_active_provider: the inert default AnthropicProvider runs.
         assert isinstance(registry.get_active_provider(), AnthropicProvider)
         with patch.object(sdk, "_query_impl", AsyncMock(return_value=QueryResult(response="r"))) as impl:
-            assert (await sdk.query("hi")).response == "r"
+            assert (await sdk.query("hi", options=QueryOptions(caller=SEAM_CALLER))).response == "r"
         impl.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -340,16 +346,16 @@ class TestDefaultProviderNoRecursion:
         with patch.object(
             sdk, "_create_session_impl", AsyncMock(return_value=sentinel),
         ) as impl:
-            assert await sdk.create_session("init") is sentinel
+            assert await sdk.create_session("init", options=QueryOptions(caller=SEAM_CALLER)) is sentinel
         impl.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_query_on_session_reaches_impl_once(self) -> None:
-        session = object()
+        session = SimpleNamespace()
         with patch.object(
             sdk, "_query_on_session_impl", AsyncMock(return_value=QueryResult(response="qos")),
         ) as impl:
-            assert (await sdk.query_on_session(session, "follow-up")).response == "qos"
+            assert (await sdk.query_on_session(tag_session(session), "follow-up", caller=SEAM_CALLER)).response == "qos"
         impl.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -453,7 +459,7 @@ class TestSdkPhaseRouting:
         registry.register("fake", lambda: phase_provider)
         registry.configure_phase_providers({"contemplation": "fake"})
 
-        session = await sdk.create_session("init", phase="contemplation")
+        session = await sdk.create_session("init", phase="contemplation", options=QueryOptions(caller=SEAM_CALLER))
 
         phase_provider.create_session.assert_awaited_once()
         # The returned session carries the phase provider's tag.
@@ -467,7 +473,7 @@ class TestSdkPhaseRouting:
         registry.configure_phase_providers({"contemplation": "fake"})
 
         with patch.object(registry, "get_active_provider", return_value=active):
-            session = await sdk.create_session("init", phase="evolution")
+            session = await sdk.create_session("init", phase="evolution", options=QueryOptions(caller=SEAM_CALLER))
 
         active.create_session.assert_awaited_once()
         phase_provider.create_session.assert_not_called()
@@ -479,7 +485,7 @@ class TestSdkPhaseRouting:
         registry.register("fake", lambda: phase_provider)
         registry.configure_phase_providers({"evolution": "fake"})
 
-        result = await sdk.query("hi", phase="evolution")
+        result = await sdk.query("hi", phase="evolution", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "q"
         phase_provider.query.assert_awaited_once()
@@ -494,7 +500,7 @@ class TestSdkPhaseRouting:
 
         with patch.object(registry, "get_active_provider", return_value=active):
             result = await sdk.query_on_session(
-                session, "follow-up", caller="contemplation",
+                tag_session(session), "follow-up", caller=SEAM_CALLER,
             )
 
         assert result.response == "qos"
@@ -515,11 +521,11 @@ class TestSdkPhaseRouting:
 
     @pytest.mark.asyncio
     async def test_untagged_session_falls_back_to_active(self) -> None:
-        # ``object()`` has no tag (and no ``__dict__``) → the active provider runs.
+        # Policy-tagged, but no provider tag → the active provider runs.
         active = self._taggable_provider()
-        session = object()
+        session = SimpleNamespace()
 
         with patch.object(registry, "get_active_provider", return_value=active):
-            await sdk.query_on_session(session, "follow-up")
+            await sdk.query_on_session(tag_session(session), "follow-up", caller=SEAM_CALLER)
 
         active.query_on_session.assert_awaited_once()

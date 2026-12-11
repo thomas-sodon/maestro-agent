@@ -661,10 +661,10 @@ async def test_no_login_route_when_auth_disabled(mem_fs: dict[str, str]) -> None
         ("POST", "/api/quotes/q-x/reject"),
     ],
 )
-async def test_publication_endpoints_require_auth(
+async def test_retired_endpoints_require_auth(
     mem_fs: dict[str, str], method: str, path: str,
 ) -> None:
-    """Publication and artifact-review endpoints must return 401 unauthenticated."""
+    """Retired endpoints must return 401 unauthenticated."""
     app = _make_app(mem_fs, token=SECRET)
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test",

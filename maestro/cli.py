@@ -21,25 +21,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 from maestro import gate_environment
 from maestro.config import Config
-from maestro.conscious_workspace import (
-    ConsciousEpisodeBackend,
-    JsonlConsciousEpisodeLedger,
-)
-from maestro.consciousness import Consciousness, SelfModel, claim_key
-from maestro.consciousness_eval import (
-    CausalReachReading,
-    LimitedAccessReading,
-    ReceiptedBroadcastReading,
-    RecurrenceReading,
-    SchemaAgreementReading,
-    TemporalContinuityReading,
-    evaluate_causal_reach,
-    evaluate_limited_access,
-    evaluate_receipted_broadcast,
-    evaluate_recurrence,
-    evaluate_schema_agreement,
-    evaluate_temporal_continuity,
-)
+from maestro.consciousness import Consciousness
 from maestro.contributions import ContributionTracker
 from maestro.cost_tracking import CostSampleBackend, JsonlCostSampleStore
 from maestro.deed_ledger import DeedLedgerBackend, JsonlDeedLedger
@@ -53,6 +35,7 @@ from maestro.executor import Executor
 from maestro.fileutil import atomic_write
 from maestro.issues import IssueTracker
 from maestro.journal import Journal
+from maestro.loop_state import LoopStateStore, carry_legacy_loop_state
 from maestro.memory import (
     AuditHistoryBackend,
     JsonlAuditHistoryLedger,
@@ -79,17 +62,13 @@ from maestro.providers.capability_gate import (
 from maestro.providers.cli_paced_gate import GATE_SUBCOMMAND, run_gate_bash_hook
 from maestro.providers.registry import configure_phase_providers, configure_provider
 from maestro.search import EphemeralJournalSearch, JournalSearchBackend
-from maestro.self_calibration import CONSCIOUSNESS_CRITERIA, ConsciousnessCriterion
 from maestro.state_store import (
     SqliteAuditHistoryLedger,
-    SqliteConsciousEpisodeLedger,
     SqliteCostSampleStore,
     SqliteDeedLedger,
     SqliteEscalationLedger,
     SqliteGateActivationLedger,
     SqliteJournalSearchIndex,
-    SqlitePredictionLedger,
-    SqlitePremiseLedger,
     SqlitePRLedger,
     SqliteQuestionResolutionLedger,
     SqliteRejectionHistoryLedger,
@@ -105,15 +84,11 @@ if TYPE_CHECKING:
     from maestro.audit_checks import (
         GateActivationBackend,
     )
-    from maestro.audit_checks_calibration import (
-        PredictionBackend,
-        PremiseBackend,
-        SelfCalibrationReading,
-    )
     from maestro.audit_checks_settlement import (
         SettledVerdictsBackend,
     )
     from maestro.caller_spend import SpendReading
+    from maestro.cost_tracking import RunLabelSpend
     from maestro.email import EmailClient
     from maestro.inproc_mcp import InprocTool
     from maestro.lexicon import LexiconEntry
@@ -137,7 +112,6 @@ def _build_agent_tools(
     issues_page_size: int | None = None,
     log_path: Path | None = None,
     memory_dir: Path | None = None,
-    conscious_episodes: ConsciousEpisodeBackend | None = None,
 ) -> dict[str, Any]:
     """Assemble the introspection tool registry consumed by the executor.
 
@@ -173,14 +147,65 @@ def _build_agent_tools(
 
     registry: dict[str, Any] = {
         "journal": journal_tools(journal),
-        "self_awareness": self_awareness_tools(
-            consciousness, conscious_episodes,
-        ),
+        "self_awareness": self_awareness_tools(consciousness),
         "memory": memory_handlers,
         "issues": issues_tools(issue_tracker, page_size=issues_page_size),
         "diagnostics": diagnostics_tools(log_path, memory_dir),
     }
     return {"registry": registry}
+
+
+def configure_sdk_runtime(
+    config: Config, *, cost_backend: CostSampleBackend | None = None,
+) -> None:
+    """Install every SDK runtime seam from *config* (the one shared owner).
+
+    ``main`` calls it for the SDK-running subcommands; the opt-in live suite
+    calls it with a budgeted *cost_backend*. Imports stay lazy so tests that
+    patch ``maestro.sdk.configure_*`` keep intercepting.
+    """
+    from maestro.sdk import (
+        configure_cost_tracking,
+        configure_sdk_concurrency,
+        configure_sdk_fallback_model,
+        configure_sdk_logging,
+        configure_sdk_model,
+        configure_sdk_pricing,
+        configure_sdk_stream_idle_timeout,
+        configure_sdk_task_budget,
+        configure_sdk_transcripts,
+        configure_sdk_warning_throttle,
+        configure_tool_surface_config,
+    )
+    from maestro.search import assert_fts5_available
+    configure_sdk_logging(config.sdk_log_dir)
+    configure_sdk_transcripts(
+        config.structured_transcripts_enabled,
+        config.transcript_content_max,
+    )
+    configure_sdk_model(config.sdk_model)
+    configure_tool_surface_config(config)
+    configure_sdk_fallback_model(config.sdk_fallback_model or None)
+    configure_sdk_task_budget(config.sdk_task_budget_tokens)
+    configure_sdk_pricing(config.sdk_pricing)
+    configure_cost_tracking(
+        cost_backend if cost_backend is not None else _build_cost_sample_backend(config),
+        auth_method=Config.detect_billing_auth(),
+    )
+    assert_fts5_available()
+    configure_sdk_warning_throttle(
+        base_seconds=config.sdk_warning_throttle_base_seconds,
+        hysteresis=config.sdk_warning_throttle_hysteresis,
+        hold_threshold=config.sdk_warning_hold_threshold,
+        hold_probe_interval=config.sdk_warning_hold_probe_interval,
+        hold_min_utilization=config.sdk_warning_hold_min_utilization,
+    )
+    configure_sdk_concurrency(config.sdk_max_concurrent_queries)
+    configure_sdk_stream_idle_timeout(
+        config.sdk_stream_idle_timeout_seconds
+        if config.sdk_stream_idle_timeout_seconds > 0
+        else None,
+    )
 
 
 def _build_cost_sample_backend(config: Config) -> CostSampleBackend:
@@ -212,41 +237,6 @@ def _build_deed_ledger_backend(config: Config) -> DeedLedgerBackend:
             legacy_jsonl_dir=config.memory_dir,
         )
     return JsonlDeedLedger(config.memory_dir)
-
-
-def _build_conscious_episode_backend(config: Config) -> ConsciousEpisodeBackend:
-    """Construct the conscious-episode backend per ``[paths] sqlite_state_enabled``.
-
-    The default JSONL store (``conscious_episodes.jsonl``) unless the flag is on,
-    in which case a :class:`SqliteConsciousEpisodeLedger` over a fresh ``state.db``
-    connection (short-lived per CLI process), seeded once from the legacy JSONL so
-    the read-only self-inspection tools see the same accumulated trace the loop
-    writes. The JSONL constructor performs no I/O, so building this backend stays
-    safe under ``mem_fs``. Mirrors :func:`_build_deed_ledger_backend` (proposal
-    130 / 106).
-    """
-    if config.sqlite_state_enabled:
-        return SqliteConsciousEpisodeLedger(
-            StateStore(config.memory_dir / "state.db"),
-            legacy_jsonl_dir=config.memory_dir,
-        )
-    return JsonlConsciousEpisodeLedger(config.memory_dir)
-
-
-def _build_loop_conscious_episode_backend(
-    config: Config,
-) -> ConsciousEpisodeBackend | None:
-    """The loop's conscious-episode backend, withheld while observation is off.
-
-    With ``conscious_workspace_observe_enabled`` off no moment is written, so the
-    loop's ``read_conscious_*`` tools get no backend and answer with their inert
-    branch rather than presenting a stale historical moment as current attention
-    (proposal 149). Operator reads (``consciousness-report``, ``mcp-serve``) keep
-    :func:`_build_conscious_episode_backend`.
-    """
-    if not config.conscious_workspace_observe_enabled:
-        return None
-    return _build_conscious_episode_backend(config)
 
 
 def _build_audit_history_backend(config: Config) -> AuditHistoryBackend:
@@ -392,48 +382,6 @@ def _build_gate_activation_backend(config: Config) -> GateActivationBackend:
     return JsonlGateActivationLedger(config.memory_dir)
 
 
-def _build_prediction_backend(config: Config) -> PredictionBackend:
-    """Construct the prediction backend per ``[paths] sqlite_state_enabled``.
-
-    The default JSONL store (``predictions.jsonl``) unless the flag is on, in
-    which case a :class:`SqlitePredictionLedger` over a fresh ``state.db``
-    connection (short-lived per CLI process), seeded once from the legacy JSONL so
-    the CLI diagnostics read the same all-time trace the loop writes. Mirrors
-    :func:`_build_gate_activation_backend` (proposal 106).
-    """
-    from maestro.audit_checks_calibration import (
-        JsonlPredictionLedger,
-    )
-
-    if config.sqlite_state_enabled:
-        return SqlitePredictionLedger(
-            StateStore(config.memory_dir / "state.db"),
-            legacy_jsonl_dir=config.memory_dir,
-        )
-    return JsonlPredictionLedger(config.memory_dir)
-
-
-def _build_premise_backend(config: Config) -> PremiseBackend:
-    """Construct the premise backend per ``[paths] sqlite_state_enabled``.
-
-    The default JSONL store (``premise_observations.jsonl``) unless the flag is
-    on, in which case a :class:`SqlitePremiseLedger` over a fresh ``state.db``
-    connection (short-lived per CLI process), seeded once from the legacy JSONL
-    so ``measure-premise-accuracy`` reads the same all-time trace the loop writes.
-    Mirrors :func:`_build_gate_activation_backend` (issue #2304).
-    """
-    from maestro.audit_checks_calibration import (
-        JsonlPremiseLedger,
-    )
-
-    if config.sqlite_state_enabled:
-        return SqlitePremiseLedger(
-            StateStore(config.memory_dir / "state.db"),
-            legacy_jsonl_dir=config.memory_dir,
-        )
-    return JsonlPremiseLedger(config.memory_dir)
-
-
 def _build_stand_down_verdict_backend(config: Config) -> StandDownVerdictBackend:
     """Construct the stand-down-verdict backend per ``[paths] sqlite_state_enabled``.
 
@@ -461,7 +409,8 @@ def _build_settled_verdicts_backend(config: Config) -> SettledVerdictsBackend:
     connection (short-lived per CLI process), seeded once from the legacy JSONL so
     the CLI reads the same merged/closed settlement history the loop writes —
     under the flag the JSONL is a frozen legacy seed, so a raw JSONL read would
-    undercount merged PRs. Mirrors :func:`_build_prediction_backend` (proposal 106).
+    undercount merged PRs. Mirrors :func:`_build_stand_down_verdict_backend`
+    (proposal 106).
     """
     from maestro.audit_checks_settlement import (
         JsonlSettledVerdictsLedger,
@@ -506,7 +455,6 @@ def _build_mcp_serve_registry(config: Config) -> dict[str, list[InprocTool]]:
         issues_page_size=config.github_issues_page_size,
         log_path=config.app_log_path,
         memory_dir=config.memory_dir,
-        conscious_episodes=_build_conscious_episode_backend(config),
     )
     registry: dict[str, list[InprocTool]] = tools["registry"]
     return registry
@@ -604,8 +552,6 @@ def _refuse_own_operator_login(config: Config, code_host: CodeHost) -> None:
 def _build_agent(
     config: Config,
     *,
-    smoke: bool = False,
-    check_publication_scope: bool = False,
     warn_if_null: bool = False,
 ) -> MaestroAgent:
     """Construct the agent with all dependencies."""
@@ -631,11 +577,8 @@ def _build_agent(
     provider = config.resolved_sdk_provider()
     auth_method = _resolve_cli_auth_method(provider)
     secret_warnings = config.check_secrets(
-        publication_enabled=config.publication_enabled,
         provider=provider,
         phase_providers=config.sdk_phase_providers,
-        check_publication_scope=check_publication_scope,
-        smoke=smoke,
         auth_method=auth_method,
     )
     logger.info("Authentication: %s", Config.auth_label(auth_method, provider=provider))
@@ -647,8 +590,7 @@ def _build_agent(
     # records, and ``record_version`` merged-plan rows route through ``state.db``
     # when ``[paths] sqlite_state_enabled`` is on. Read-only CLI sites that do
     # read a flag-routed ledger (such as ``reality-inventory``,
-    # ``measure-rejection-classes``, ``list-versions``,
-    # ``consciousness-report``) inject or route through
+    # ``plan-validity``, ``list-versions``) inject or route through
     # the matching ``_build_*_backend``; the other read-only CLI / ``_mcp-serve``
     # ``Memory`` sites stay on the JSONL default, and the migration
     # ``Memory`` stays JSONL too because it is a JSONL-to-JSONL schema rewrite
@@ -661,12 +603,9 @@ def _build_agent(
         question_resolutions=_build_question_resolution_backend(config),
         version_archive=_build_version_archive_backend(config),
     )
-    consciousness = Consciousness(
-        config.memory_dir,
-        self_calibration_enabled=config.audit_self_calibration_enabled,
-    )
+    consciousness = Consciousness(config.memory_dir)
     # Loop-owning ``Journal``: inject the flag-selected search backend so the
-    # contemplation-phase ranker routes through the persistent ``state.db``
+    # journal search ranker routes through the persistent ``state.db``
     # index under ``[paths] sqlite_state_enabled``, retiring the per-call FTS5
     # rebuild on the one unbounded corpus. The read-only CLI / ``_mcp-serve``
     # ``Journal`` sites stay on the ephemeral default (proposal 106).
@@ -686,7 +625,7 @@ def _build_agent(
     elif warn_if_null:
         # Only the loop pairs this warning with a startup notification, so it
         # is the sole caller that passes warn_if_null=True. Non-loop commands
-        # (run/contemplate/evolve/serve) still get a working NullNotifier — the
+        # (run/evolve/serve) still get a working NullNotifier — the
         # warning is irrelevant noise for them (#204). The separate
         # check_secrets() Telegram audit still surfaces for every command.
         logger.warning(
@@ -764,7 +703,6 @@ def _build_agent(
         issues_page_size=config.github_issues_page_size,
         log_path=config.app_log_path,
         memory_dir=config.memory_dir,
-        conscious_episodes=_build_loop_conscious_episode_backend(config),
     )
     executor_long_context_model = (
         config.sdk_model_long_context
@@ -821,34 +759,16 @@ def _build_agent(
         vcs=vcs,
         email_client=email_client,
         issues=issues,
-        agent_tools=agent_tools,
     )
-
-
-#: Third-party HTTP client loggers held at WARNING. ``httpx`` logs every request
-#: URL at INFO, and a Telegram Bot API URL carries the bot token in its path, so
-#: leaving them at the root level would write the token into the app log.
-_QUIET_HTTP_LOGGERS: tuple[str, ...] = ("httpx", "httpcore")
-
-
-def quiet_http_client_loggers() -> None:
-    """Raise the HTTP client loggers to WARNING so request URLs never reach a log."""
-    for name in _QUIET_HTTP_LOGGERS:
-        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 # Subcommands that reach the provider, so ``main()`` gives them the SDK model
 # pin, cost tracking, concurrency cap and file logging before dispatch.
-# ``workspace-counterfactual`` joins the loop-running commands because it is the
-# one read-only subcommand that reaches the provider (proposal 130): without
-# this membership its trials would run with no model pin and no cost tracking,
-# so they would neither use the operator's configured model nor be metered like
-# every other call. ``resume-task`` belongs here because it re-enters
-# ``agent.run()``. Every ``_build_agent`` caller must be listed
+# ``resume-task`` belongs here because it re-enters ``agent.run()``. Every
+# ``_build_agent`` caller must be listed
 # (``tests/test_cli.py::test_every_build_agent_handler_gets_sdk_configuration``).
 _SDK_RUNNING_COMMANDS: frozenset[str] = frozenset({
-    "run", "resume-task", "contemplate", "evolve", "loop", "serve",
-    "workspace-counterfactual",
+    "run", "resume-task", "evolve", "loop", "serve", "operational-review",
 })
 
 
@@ -876,13 +796,6 @@ def cmd_resume_task(args: argparse.Namespace, config: Config) -> None:
     print(f"Summary: {(record.result_summary or '')[:300]}")
 
 
-def cmd_contemplate(args: argparse.Namespace, config: Config) -> None:
-    agent = _build_agent(config)
-    reflection = asyncio.run(agent.contemplate())
-    print("--- Maestro's Reflection ---")
-    print(reflection)
-
-
 def cmd_evolve(args: argparse.Namespace, config: Config) -> None:
     agent = _build_agent(config)
     asyncio.run(agent.evolve())
@@ -899,8 +812,9 @@ def cmd_status(args: argparse.Namespace, config: Config) -> None:
         print(f"Auth: {config.auth_label()}")
     except SystemExit:
         print("Auth: not configured")
-    print(f"Evolutions: {model.evolution_count}")
-    print(f"Alive since: {model.awakened_at}")
+    loop_state = LoopStateStore(config.memory_dir).load()
+    print(f"Evolutions: {loop_state.evolution_count}")
+    print(f"Alive since: {loop_state.awakened_at}")
     if model.identity_statements:
         print("\nIdentity:")
         for s in model.identity_statements:
@@ -1151,616 +1065,6 @@ def cmd_measure_gate_triggers(args: argparse.Namespace, config: Config) -> None:
         print(f"  {gate}: {count}")
 
 
-def cmd_measure_premise_accuracy(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Report premise accuracy from the flag-selected premise ledger (#2304).
-
-    Reads through :func:`_build_premise_backend`: under ``[paths]
-    sqlite_state_enabled`` the observations come from ``state.db``, else from
-    the ``premise_observations.jsonl`` sidecar.
-
-    The leading indicator's read surface: what fraction of accepted tasks that
-    referenced a ``.py`` path referenced one that actually exists on disk, plus
-    the recent premise-miss task IDs. Advisory — nothing is injected or dropped.
-    """
-    from maestro.audit_checks_calibration import (
-        measure_premise_accuracy,
-    )
-
-    config.ensure_dirs()
-    last = args.last
-    n = last if last and last > 0 else 100
-
-    report = measure_premise_accuracy(_build_premise_backend(config), n=n)
-
-    if report.total_measured == 0:
-        print(f"No premise observations to measure (last {n} records).")
-        return
-
-    print(f"Premise Accuracy Report (last {n} records)")
-    print("=" * 40)
-    print(f"Measured tasks:   {report.total_measured}")
-    print(f"Premise hits:     {report.hits}")
-    print(f"Premise accuracy: {report.accuracy:.1%}")
-
-    if report.recent_misses:
-        print()
-        print("Recent premise-miss task IDs:")
-        for tid in report.recent_misses:
-            print(f"  - {tid}")
-
-
-def _measure_claim_grounding(self_model: SelfModel) -> dict[str, int]:
-    """Count how each live ``capabilities_known`` claim's cited evidence resolves.
-
-    Pure, table-testable read over an already-loaded *self_model* — the same
-    fold :func:`~maestro.audit_checks.check_unbound_capability_claim` performs:
-    each string capability is keyed through :func:`~maestro.consciousness.claim_key`
-    and the persisted ``status`` in ``SelfModel.claim_evidence`` is read back
-    (never re-resolved — existence and polarity only, never entailment). Every
-    claim lands in exactly one bucket, so ``resolved + wrong_polarity +
-    unresolvable + absent == total`` always: a claim with a ``"resolved"`` /
-    ``"wrong_polarity"`` / ``"unresolvable"`` status counts there, and a claim
-    whose citation names a non-existent anchor (``"absent"``), carries an
-    unrecognised status, or was never cited at all folds into ``absent`` — the
-    "no resolving evidence" bucket. With ``[audit] evidence_bound_claims_enabled``
-    off the map is empty, so every claim reads ``absent``, honestly reflecting
-    that no claim is evidence-bound yet.
-    """
-    counts = {
-        "total": 0,
-        "resolved": 0,
-        "wrong_polarity": 0,
-        "unresolvable": 0,
-        "absent": 0,
-    }
-    for capability in self_model.capabilities_known:
-        if not isinstance(capability, str):
-            continue
-        counts["total"] += 1
-        record = self_model.claim_evidence.get(claim_key(capability))
-        status = record.get("status", "") if isinstance(record, dict) else ""
-        if status in ("resolved", "wrong_polarity", "unresolvable"):
-            counts[status] += 1
-        else:
-            # An "absent" status, an unrecognised status, or no citation at all:
-            # the claim carries no resolving evidence.
-            counts["absent"] += 1
-    return counts
-
-
-def _consciousness_reading(
-    criterion: ConsciousnessCriterion,
-    grounding: dict[str, int],
-    calibration: SelfCalibrationReading,
-    conversion: dict[str, object],
-    limited_access: LimitedAccessReading,
-    receipted_broadcast: ReceiptedBroadcastReading,
-    recurrence: RecurrenceReading,
-    schema_agreement: SchemaAgreementReading,
-    temporal_continuity: TemporalContinuityReading,
-    causal_reach: CausalReachReading,
-) -> tuple[str, dict[str, object] | None]:
-    """Bind one criterion to its ``(status, reading)`` pair — the report's core map.
-
-    Pure and deterministic given the already-computed measured inputs. ``status``
-    is one of ``available`` (the structural identity-availability constant),
-    ``not_implemented`` (a deferred indicator, which never approximates the reading
-    from another row — no registry entry is deferred today, but the branch stays
-    for a future one), ``no_data`` (the criterion's ledger is empty), or
-    ``measured``. ``reading`` is a structured object for the ``--json`` payload, or
-    ``None`` for a ``no_data`` / ``not_implemented`` row. The two workspace
-    readings carry their independent :data:`~maestro.consciousness_eval.WorkspaceVerdict`.
-    """
-    if not criterion.implemented:
-        return "not_implemented", None
-    if criterion.key == "identity_availability":
-        # Structural constant: the self-model reaches every model call via
-        # Consciousness.get_identity_prompt (injected as the system slab).
-        return "available", {"available": True}
-    if criterion.key == "limited_capacity_selection":
-        if limited_access.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": limited_access.verdict,
-            "episodes": limited_access.episodes,
-            "competition_episodes": limited_access.competition_episodes,
-            "admitted": limited_access.admitted,
-            "excluded": limited_access.excluded,
-            "violations": limited_access.violations,
-        }
-    if criterion.key == "receipted_broadcast":
-        if receipted_broadcast.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": receipted_broadcast.verdict,
-            "episodes": receipted_broadcast.episodes,
-            "receipted_episodes": receipted_broadcast.receipted_episodes,
-            "receipts": receipted_broadcast.receipts,
-            "consumers_covered": receipted_broadcast.consumers_covered,
-            "violations": receipted_broadcast.violations,
-        }
-    if criterion.key == "recurrence":
-        if recurrence.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": recurrence.verdict,
-            "episodes": recurrence.episodes,
-            "recurrence_episodes": recurrence.recurrence_episodes,
-            "lineage_items": recurrence.lineage_items,
-            "violations": recurrence.violations,
-        }
-    if criterion.key == "attention_schema_agreement":
-        if schema_agreement.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": schema_agreement.verdict,
-            "episodes": schema_agreement.episodes,
-            "agreeing_episodes": schema_agreement.agreeing_episodes,
-            "violations": schema_agreement.violations,
-        }
-    if criterion.key == "temporal_continuity":
-        if temporal_continuity.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": temporal_continuity.verdict,
-            "episodes": temporal_continuity.episodes,
-            "linked_episodes": temporal_continuity.linked_episodes,
-            "gap_episodes": temporal_continuity.gap_episodes,
-            "genesis_episodes": temporal_continuity.genesis_episodes,
-            "violations": temporal_continuity.violations,
-        }
-    if criterion.key == "causal_reach":
-        if causal_reach.episodes == 0:
-            return "no_data", None
-        return "measured", {
-            "verdict": causal_reach.verdict,
-            "episodes": causal_reach.episodes,
-            "reaching_episodes": causal_reach.reaching_episodes,
-            "cited_tasks": causal_reach.cited_tasks,
-            "cited_plans": causal_reach.cited_plans,
-            "violations": causal_reach.violations,
-        }
-    if criterion.key == "perceptual_grounding":
-        total = grounding["total"]
-        if total == 0:
-            return "no_data", None
-        return "measured", {
-            "total_claims": total,
-            "resolved": grounding["resolved"],
-            "wrong_polarity": grounding["wrong_polarity"],
-            "unresolvable": grounding["unresolvable"],
-            "absent": grounding["absent"],
-            "resolved_share": grounding["resolved"] / total,
-        }
-    if criterion.key == "metacognitive_calibration":
-        if calibration.stamped_total == 0:
-            return "no_data", None
-        return "measured", {
-            "stamped_total": calibration.stamped_total,
-            "resolved": calibration.resolved,
-            "hit_rate": calibration.hit_rate,
-            "agreement_rate": calibration.agreement_rate,
-            "brier_score": calibration.brier_score,
-            "narrated": calibration.narrated,
-            "pending": calibration.pending,
-            "unresolved": calibration.unresolved,
-        }
-    # narration_actuation_conversion is the only remaining implemented key; any
-    # other implemented key means CONSCIOUSNESS_CRITERIA grew a row without a
-    # reading here — fail loud rather than silently rendering it as narration
-    # data. The membership test pins the registry, so this guard is unreachable.
-    if criterion.key != "narration_actuation_conversion":  # pragma: no cover
-        raise ValueError(f"unhandled consciousness criterion key: {criterion.key!r}")
-    if conversion["detections"] == 0:
-        return "no_data", None
-    return "measured", {
-        "detections": conversion["detections"],
-        "actuations": conversion["actuations"],
-        "dropped": conversion["dropped"],
-        "settled": conversion["settled"],
-    }
-
-
-def _format_consciousness_reading(key: str, reading: dict[str, object]) -> str:
-    """Render one criterion's measured *reading* as a single human line.
-
-    Called only for a row whose reading is present (``available`` or
-    ``measured``); ``no_data`` / ``not_implemented`` rows are rendered by the
-    handler without a reading. The share/rate/Brier values are floats placed by
-    :func:`_consciousness_reading`, so the ``%``/``f`` format specs are safe.
-    """
-    if key == "identity_availability":
-        return "available — self-model injected into every model call"
-    if key == "limited_capacity_selection":
-        return (
-            f"{reading['verdict']}: {reading['competition_episodes']}/"
-            f"{reading['episodes']} episodes with competition; "
-            f"{reading['admitted']} admitted / {reading['excluded']} excluded; "
-            f"{reading['violations']} cap/hash violations"
-        )
-    if key == "receipted_broadcast":
-        return (
-            f"{reading['verdict']}: {reading['receipted_episodes']}/"
-            f"{reading['episodes']} episodes broadcast; {reading['receipts']} "
-            f"receipts over {reading['consumers_covered']} authorized consumers; "
-            f"{reading['violations']} integrity violations"
-        )
-    if key == "recurrence":
-        return (
-            f"{reading['verdict']}: {reading['recurrence_episodes']}/"
-            f"{reading['episodes']} episodes with recurrence; "
-            f"{reading['lineage_items']} lineage-bearing items; "
-            f"{reading['violations']} provenance violations"
-        )
-    if key == "attention_schema_agreement":
-        return (
-            f"{reading['verdict']}: {reading['agreeing_episodes']}/"
-            f"{reading['episodes']} episodes agree with the selection trace; "
-            f"{reading['violations']} schema violations"
-        )
-    if key == "temporal_continuity":
-        return (
-            f"{reading['verdict']}: {reading['linked_episodes']} linked / "
-            f"{reading['gap_episodes']} gap / {reading['genesis_episodes']} "
-            f"genesis of {reading['episodes']} episodes; "
-            f"{reading['violations']} continuity violations"
-        )
-    if key == "causal_reach":
-        return (
-            f"{reading['verdict']}: {reading['reaching_episodes']}/"
-            f"{reading['episodes']} episodes reached a decision; "
-            f"{reading['cited_tasks']} tasks / {reading['cited_plans']} plans "
-            f"cited; {reading['violations']} unbacked-citation violations"
-        )
-    if key == "perceptual_grounding":
-        return (
-            f"evidence-bound (resolved) share: {reading['resolved']}/"
-            f"{reading['total_claims']} ({reading['resolved_share']:.1%}); "
-            f"wrong-polarity: {reading['wrong_polarity']}"
-        )
-    if key == "metacognitive_calibration":
-        return (
-            f"stamped bets: {reading['stamped_total']}; hit-rate "
-            f"{reading['hit_rate']:.1%}; self-vs-measured agreement "
-            f"{reading['agreement_rate']:.1%}; Brier {reading['brier_score']:.3f}; "
-            f"narrated {reading['narrated']}, pending {reading['pending']}, "
-            f"unresolved {reading['unresolved']}"
-        )
-    # narration_actuation_conversion is the only remaining measured key; any
-    # other key means the registry grew a reading this renderer does not handle —
-    # fail loud. The membership test pins the registry, so this is unreachable.
-    if key != "narration_actuation_conversion":  # pragma: no cover
-        raise ValueError(f"unhandled consciousness criterion key: {key!r}")
-    return (
-        f"{reading['detections']} detections -> {reading['actuations']} "
-        f"actuations ({reading['dropped']} dropped) -> {reading['settled']} settled"
-    )
-
-
-def cmd_consciousness_report(args: argparse.Namespace, config: Config) -> None:
-    """Render ``consciousness-report`` — one measured reading per functional
-    property of consciousness (read-only, offline).
-
-    Reads every criterion in :data:`~maestro.self_calibration.CONSCIOUSNESS_CRITERIA`
-    back against the local ledgers Maestro already writes and states, per property,
-    where it actually stands: *identity availability* (the structural constant that
-    the self-model reaches every model call), *perceptual grounding*
-    (``capabilities_known`` claims folded through their persisted
-    ``claim_evidence`` status — existence and polarity, never entailment),
-    *metacognitive calibration* (the priced-reflection track record via
-    :func:`~maestro.audit_checks_calibration.measure_self_calibration`), and
-    *narration→actuation conversion* (via
-    :func:`~maestro.audit_checks_calibration.measure_narration_conversion`). The five
-    global-workspace indicators — limited-capacity moment selection, receipted
-    broadcast, recurrence, attention-schema agreement, and temporal continuity —
-    render measured readings folded from the conscious-episode ledger by
-    :mod:`maestro.consciousness_eval` (``no data`` when that ledger is empty),
-    rather than letting the identity slab stand in for them.
-
-    The header states it measures functional (engineerable) properties only and
-    makes **no phenomenal claim**. The command reaches no SDK, push, or merge
-    seam: the settlement inputs the conversion row needs come from the local
-    settled-verdict (merged-PR set) and version-archive (archived commit SHAs)
-    ledgers via offline oracles — read through
-    :func:`_build_settled_verdicts_backend` / :func:`_build_version_archive_backend`,
-    so they come from ``state.db`` under ``[paths] sqlite_state_enabled`` and from
-    the ``settled_verdicts.jsonl`` / ``version_archive.jsonl`` sidecars otherwise —
-    never a live ``git`` / ``gh`` merge check, and it constructs no code host at
-    all. Pure read: nothing
-    is written or injected. ``--json`` emits a structured object; the default
-    render is human text with a scope label per row and an explicit ``no data``
-    when a ledger is empty.
-    """
-    from maestro.audit_checks_calibration import (
-        measure_narration_conversion,
-        measure_self_calibration,
-    )
-
-    config.ensure_dirs()
-
-    # Perceptual grounding — capability claims vs. their persisted evidence.
-    model = Consciousness(config.memory_dir).load_self_model()
-    grounding = _measure_claim_grounding(model)
-
-    # Metacognitive calibration — the priced-reflection track record.
-    calibration = measure_self_calibration(_build_prediction_backend(config))
-
-    # Narration→actuation conversion — settlement read from LOCAL ledgers only.
-    # Both oracles read on-disk ledgers, never a git/gh merge check, so the
-    # command reaches no push/merge seam. Compute the merged-PR set and the
-    # archived-SHA list once, then close over them (the SHA oracle is a prefix
-    # match against archived commit SHAs, mirroring resolve_claim_citation).
-    merged_prs = _build_settled_verdicts_backend(config).merged_settled_prs()
-    archived_shas = [
-        record.commit_sha
-        for record in _build_version_archive_backend(config).load_all()
-        if record.commit_sha
-    ]
-
-    def _is_sha_landed(sha: str) -> bool:
-        prefix = sha.lower()
-        return any(
-            archived.lower().startswith(prefix) for archived in archived_shas
-        )
-
-    conversion = measure_narration_conversion(
-        _build_gate_activation_backend(config),
-        is_pr_merged=lambda pr: pr in merged_prs,
-        is_sha_landed=_is_sha_landed,
-    )
-
-    # Global-workspace indicators — folded offline from the conscious-episode
-    # ledger (JSONL default, SQLite behind [paths] sqlite_state_enabled). Pure
-    # structural reads: no prose, no host, no gate.
-    episodes = _build_conscious_episode_backend(config).read_all()
-    limited_access = evaluate_limited_access(episodes)
-    receipted_broadcast = evaluate_receipted_broadcast(episodes)
-    recurrence = evaluate_recurrence(episodes)
-    schema_agreement = evaluate_schema_agreement(episodes)
-    temporal_continuity = evaluate_temporal_continuity(episodes)
-    causal_reach = evaluate_causal_reach(episodes)
-
-    computed: list[tuple[ConsciousnessCriterion, str, dict[str, object] | None]] = [
-        (criterion, *_consciousness_reading(
-            criterion, grounding, calibration, conversion,
-            limited_access, receipted_broadcast,
-            recurrence, schema_agreement, temporal_continuity, causal_reach,
-        ))
-        for criterion in CONSCIOUSNESS_CRITERIA
-    ]
-
-    disclaimer = (
-        "Measures functional (engineerable) properties only; makes no phenomenal "
-        "(subjective-experience) claim."
-    )
-
-    if args.json:
-        print(json_mod.dumps({
-            "disclaimer": disclaimer,
-            "criteria": [
-                {
-                    "key": criterion.key,
-                    "label": criterion.label,
-                    "measures": criterion.measures,
-                    "implemented": criterion.implemented,
-                    "status": status,
-                    "reading": reading,
-                }
-                for criterion, status, reading in computed
-            ],
-        }, indent=2))
-        return
-
-    print("Consciousness — Operational Awareness Report")
-    print("=" * 44)
-    print(disclaimer)
-    print()
-    for criterion, status, reading in computed:
-        print(f"[{status}] {criterion.label}")
-        print(f"    measures: {criterion.measures}")
-        if reading is None:
-            detail = (
-                "not_implemented (deferred global-workspace indicator)"
-                if status == "not_implemented"
-                else "no data"
-            )
-            print(f"    {detail}")
-        else:
-            print(f"    {_format_consciousness_reading(criterion.key, reading)}")
-        print()
-
-
-def cmd_workspace_counterfactual(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Run the interventional-sensitivity probe over the conscious-access
-    workspace (proposal 130).
-
-    For each scenario in :data:`~maestro.counterfactual_probe.COUNTERFACTUAL_SCENARIOS`
-    this issues a matched pair of tool-less model calls — one over a rendered
-    :class:`~maestro.conscious_workspace.ConsciousMoment` that admits the
-    decisive item, one over the same moment with exactly that item ablated — and
-    reports the raw decision class each side returned plus whether the ablated
-    condition falsely cited an item it never saw. The label is *interventional
-    sensitivity*: whether workspace content moves a decision. It is **not** a
-    phenomenal claim, and it does not lift the causal-reach indicator's
-    ``architectural`` cap — folding these results into ``consciousness-report`` is
-    separate, deliberately later work, so that command's offline no-SDK guarantee
-    stays untouched.
-
-    This is the one CLI subcommand that reaches the provider, and it does so only
-    through the session-attached seam (``create_session`` / ``query_on_session``
-    / ``disconnect_session``) with ``tools=[]``. Credentials are resolved the
-    agent-free way ``cmd_preflight`` does — deliberately **not** via
-    ``_build_agent``, which constructs the code host, VCS and executor seams this
-    command must not have. It mutates no state: no episode or decision ledger is
-    written, no decision it elicits is executed, and it always exits ``0`` — a
-    negative result is the finding, not a CLI failure. Its provider calls are
-    metered like every other one, so the app log, the SDK transcript sidecar and
-    the cost-telemetry row are written; an unmetered billed call would be the
-    worse outcome.
-
-    ``--repeats`` is clamped to ``[1, MAX_REPEATS]``: each repeat bills two
-    provider calls per scenario, so an unbounded operator value is a cost hazard.
-    A clamp is announced on stderr, keeping ``--json``'s stdout parseable.
-    """
-    from maestro.counterfactual_probe import (
-        COUNTERFACTUAL_SCENARIOS,
-        MAX_REPEATS,
-        render_report,
-        report_payload,
-        run_pack,
-    )
-
-    scenarios = COUNTERFACTUAL_SCENARIOS
-    if args.scenario:
-        scenarios = tuple(
-            s for s in COUNTERFACTUAL_SCENARIOS if s.scenario_id == args.scenario
-        )
-        if not scenarios:
-            known = ", ".join(s.scenario_id for s in COUNTERFACTUAL_SCENARIOS)
-            print(f"Unknown scenario {args.scenario!r}. Known scenarios: {known}")
-            return
-
-    # Credential precondition, agent-free (the cmd_preflight shape): resolve the
-    # auth method once, then let check_secrets() raise SystemExit on a missing
-    # credential rather than failing inside the first provider call.
-    provider = config.resolved_sdk_provider()
-    secret_warnings = config.check_secrets(
-        publication_enabled=config.publication_enabled,
-        provider=provider,
-        phase_providers=config.sdk_phase_providers,
-        auth_method=_resolve_cli_auth_method(provider),
-    )
-    # Surfaced the way cmd_preflight surfaces them — on stderr so --json's
-    # stdout stays parseable. Dropping them would hide a real misconfiguration
-    # behind a command that is about to spend the operator's money.
-    for warning in secret_warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    repeats = min(MAX_REPEATS, max(1, args.repeats))
-    if repeats != args.repeats:
-        print(
-            f"--repeats clamped to {repeats} (allowed 1-{MAX_REPEATS}; each "
-            f"repeat bills two provider calls per scenario)",
-            file=sys.stderr,
-        )
-
-    report = asyncio.run(run_pack(
-        now=datetime.now(UTC).isoformat(),
-        repeats=repeats,
-        scenarios=scenarios,
-    ))
-
-    if args.json:
-        print(json_mod.dumps(report_payload(report), indent=2))
-        return
-    print(render_report(report))
-
-
-def cmd_measure_dead_on_arrival_mints(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Report dead-on-arrival plan mints (proposal 120).
-
-    How many recently-created evolution plans were obsoleted at the submission
-    door — the generation-admission gate or the backlog submit-block — after the
-    priced ``propose_plan`` call already ran, broken down by
-    mint channel — plus every door refusal split by reason (saturation /
-    grounding / restatement, proposal 136; value, proposal 144; flag-graduation).
-    The report prints whenever any door refusal falls in the window. Read-only over ``evolution_plans.jsonl``; nothing is written or
-    injected. ``--last`` bounds the most-recent window (default: all plans).
-    """
-    from maestro.audit_checks import measure_dead_on_arrival_mints
-
-    config.ensure_dirs()
-    memory = Memory(config.memory_dir)
-    last = args.last
-    n = last if last and last > 0 else 0
-
-    report = measure_dead_on_arrival_mints(memory.get_all_plans(), n=n)
-
-    if args.json:
-        print(json_mod.dumps(report, indent=2))
-        return
-
-    total: int = report["total"]  # type: ignore[assignment]
-    dead_on_arrival: int = report["dead_on_arrival"]  # type: ignore[assignment]
-    fraction: float = report["doa_fraction"]  # type: ignore[assignment]
-    by_channel: dict[str, int] = report["by_channel"]  # type: ignore[assignment]
-    by_reason: dict[str, int] = report["by_reason"]  # type: ignore[assignment]
-    content_dead: int = report["content_dead"]  # type: ignore[assignment]
-    content_fraction: float = report["content_fraction"]  # type: ignore[assignment]
-
-    if not by_reason:
-        print(f"No dead-on-arrival plan mints (window total: {total}).")
-        return
-
-    print("Dead-on-Arrival Plan Mints")
-    print("=" * 40)
-    print("Dead on arrival = obsoleted at the backlog-saturation / admission gate.")
-    print(f"Window plans:     {total}")
-    print(f"Dead on arrival:  {dead_on_arrival}")
-    print(f"DOA fraction:     {fraction:.1%}")
-    print()
-    if by_channel:
-        print("By mint channel:")
-        for channel, count in sorted(by_channel.items()):
-            print(f"  {channel}: {count}")
-        print()
-    print("By refusal reason (every door refusal):")
-    for reason, count in sorted(by_reason.items()):
-        print(f"  {reason}: {count}")
-    print(f"Content deaths (grounding + restatement): {content_dead} "
-          f"({content_fraction:.1%})")
-
-
-def cmd_measure_rejection_classes(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Report human rejections in the grounding-failure classes (proposal 136).
-
-    Counts recent rejections whose reason reads already-shipped, false-premise,
-    or not-needed — a coarse lexical proxy over ``rejection_history`` read
-    through the backend ``[paths] sqlite_state_enabled`` selects. Read-only;
-    ``--last`` bounds the most-recent window (default: all rejections).
-    """
-    from maestro.audit_checks import measure_rejection_classes
-
-    config.ensure_dirs()
-    last = args.last
-    n = last if last and last > 0 else 0
-    # Read the whole oldest-first ledger through the selected backend and let
-    # the measure window it — ``Memory.get_recent_rejections`` maps n <= 0 to
-    # an empty list, not "all".
-    records = _build_rejection_history_backend(config).load_all()
-
-    report = measure_rejection_classes(records, n=n)
-
-    if args.json:
-        print(json_mod.dumps(report, indent=2))
-        return
-
-    total: int = report["total"]  # type: ignore[assignment]
-    if total == 0:
-        print("No rejections recorded.")
-        return
-    by_class: dict[str, int] = report["by_class"]  # type: ignore[assignment]
-    any_class: int = report["any_grounding_class"]  # type: ignore[assignment]
-    fraction: float = report["any_grounding_fraction"]  # type: ignore[assignment]
-
-    print("Rejection Classes")
-    print("=" * 40)
-    print("Coarse lexical proxy; classes overlap (rejections are compound).")
-    print(f"Window rejections: {total}")
-    for name, count in by_class.items():
-        print(f"  {name}: {count}")
-    print(f"Any grounding class: {any_class} ({fraction:.1%})")
-    print(f"Tree-checkable: {report['tree_checkable']}")
-
-
 def _iso_date_arg(value: str) -> str:
     """argparse ``type`` for ``YYYY-MM-DD``; a bad date is a usage error."""
     try:
@@ -1771,60 +1075,160 @@ def _iso_date_arg(value: str) -> str:
         ) from exc
 
 
-def cmd_measure_planning_grounding(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Report the tree-checkable share of human rejections (proposal 143).
+#: Cold sibling ``Memory.archive`` rotates finished plan rows into.
+_COLD_PLANS_FILENAME = "evolution_plans.jsonl.archive.jsonl"
 
-    How many decided plans a human rejected for a reason a single read of the
-    tree would have settled, plus the planner's read coverage over
-    ``grounded_reads``. Read-only over ``evolution_plans.jsonl``; nothing is
-    written. ``--since`` bounds the window by ``created_at``.
+
+def _warn_cold_plans(config: Config) -> None:
+    """Warn on stderr that rotated (cold) plans are not in this read.
+
+    ``plan-validity`` and ``plan-eval`` read only the hot plan ledger, the
+    same contract as every hot path; once ``[loop] archive_threshold_days``
+    has rotated plans to cold, older plans (and their figures) drop out.
     """
-    from maestro.audit_checks import (
-        PLANNING_REFUSAL_TAGS,
-        measure_planning_grounding,
+    if (config.memory_dir / _COLD_PLANS_FILENAME).exists():
+        print(
+            f"warning: {_COLD_PLANS_FILENAME} exists; archived (cold) plans "
+            "are not included in this report",
+            file=sys.stderr,
+        )
+
+
+def cmd_plan_validity(args: argparse.Namespace, config: Config) -> None:
+    """Report every plan-validity figure in one read (proposal 160).
+
+    Accept rate (Wilson 80%), plan premise accuracy, re-mint rate, $ per
+    accepted plan, refresh calls and decision counts, plus the folded
+    dead-on-arrival, rejection-class and planning-grounding sections. Reads the plan ledger and the plan status history, and the
+    rejection history and cost-sample backends — state.db under [paths]
+    sqlite_state_enabled. Read-only; ``--since`` bounds the window.
+    """
+    from maestro.planning.plan_status_history import (
+        PLAN_STATUS_HISTORY_FILENAME,
+        load_plan_status_history,
+    )
+    from maestro.planning.plan_validity_report import (
+        build_plan_validity_report,
+        render_report,
+        report_payload,
     )
 
     config.ensure_dirs()
+    _warn_cold_plans(config)
     memory = Memory(config.memory_dir)
-    report = measure_planning_grounding(memory.get_all_plans(), since=args.since)
-
+    plans = memory.get_all_plans()
+    window_start = args.since or min(
+        (p.created_at for p in plans if _parse_iso(p.created_at) is not None),
+        default=None,
+    )
+    hours = _hours_since(window_start)
+    report = build_plan_validity_report(
+        plans=plans,
+        rejections=_build_rejection_history_backend(config).load_all(),
+        cost_samples=(
+            _build_cost_sample_backend(config).samples_in_window(hours)
+            if hours > 0 else []
+        ),
+        history=load_plan_status_history(
+            config.memory_dir / PLAN_STATUS_HISTORY_FILENAME,
+        ),
+        since=args.since,
+    )
     if args.json:
-        print(json_mod.dumps(report, indent=2))
+        print(json_mod.dumps(report_payload(report), indent=2))
         return
+    print(render_report(report))
 
-    decided: int = report["decided"]  # type: ignore[assignment]
-    rejected: int = report["rejected"]  # type: ignore[assignment]
-    tree_checkable: int = report["tree_checkable"]  # type: ignore[assignment]
-    fraction: float = report["tree_checkable_fraction"]  # type: ignore[assignment]
-    coverage = report["read_coverage"]
 
-    print("Planning Grounding")
-    print("=" * 40)
-    if args.since:
-        print(f"Since:                 {args.since}")
-    print(f"Decided plans:         {decided}")
-    print(f"Rejected:              {rejected}")
-    print(f"Tree-checkable:        {tree_checkable} ({fraction:.1%} of rejected)")
-    print(f"Door refusals:         {report['door_refusals']}")
-    by_tag: dict[str, int] = report["refusals_by_tag"]  # type: ignore[assignment]
-    door_tags = [t for t in PLANNING_REFUSAL_TAGS if t.startswith("ungrounded:")]
-    other_tags = [t for t in PLANNING_REFUSAL_TAGS if t not in door_tags]
-    for tag in door_tags:
-        if by_tag[tag]:
-            print(f"  {tag + ':':<21}{by_tag[tag]}")
-    if any(by_tag[tag] for tag in other_tags):
-        print("Other grounding refusals:")
-        for tag in other_tags:
-            if by_tag[tag]:
-                print(f"  {tag + ':':<21}{by_tag[tag]}")
-    print(f"Plans with reads:      {report['with_reads']}")
-    print(f"No reads recorded:     {report['no_reads_recorded']}")
-    if isinstance(coverage, float):
-        print(f"Read coverage:         {coverage:.1%}")
-    else:
-        print("Read coverage:         no reads recorded")
+def _parse_iso(value: str | None) -> datetime | None:
+    """Parse an ISO date or timestamp; ``None`` when unset or unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _hours_since(start: str | None) -> float:
+    """Hours from the ISO *start* (date or timestamp) to now; ``0.0`` if unset."""
+    parsed = _parse_iso(start)
+    if parsed is None:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - parsed).total_seconds() / 3600) + 24.0
+
+
+#: Most recent messages ``plan-eval`` scans for pre-deploy ``ref=`` notices
+#: (the ``mint_sha`` source). ``get_recent`` still loads the whole file; the
+#: bound only drops older notices, so plans whose notice falls outside it read
+#: as unpinned for ``files-exist`` (visible only in the unpinned count).
+_PLAN_EVAL_MESSAGE_SCAN = 20000
+
+
+def cmd_plan_eval(args: argparse.Namespace, config: Config) -> None:
+    """Replay a deterministic plan validator offline (proposal 160).
+
+    Labels the plan ledger, pins each plan's tree at its deployed sha via
+    ``git archive``, cuts the plan, rejection-history (state.db under [paths]
+    sqlite_state_enabled) and status-history ledgers at the cut-off, and reports
+    Wilson 80% intervals over the tune and held-out splits, or the
+    September-on ``baseline`` split. The cut-off defaults to ``reviewed_at``.
+    ``--record``
+    appends one ``replay_result`` row per split; nothing else is written, and
+    no SDK, push, merge or host seam is reached.
+    """
+    import tempfile
+
+    from maestro.planning.plan_corpus import build_labelled_corpus
+    from maestro.planning.plan_replay import (
+        GitArchiveTreeSource,
+        record_replay_result,
+        render_replay,
+        replay,
+        replay_payload,
+    )
+    from maestro.planning.plan_status_history import (
+        PLAN_STATUS_HISTORY_FILENAME,
+        load_plan_status_history,
+    )
+
+    config.ensure_dirs()
+    _warn_cold_plans(config)
+    plans = Memory(config.memory_dir).get_all_plans()
+    messages = MessageStore(config.memory_dir).get_recent(_PLAN_EVAL_MESSAGE_SCAN)
+    corpus = build_labelled_corpus(plans, messages)
+    rejections = _build_rejection_history_backend(config).load_all()
+    history = load_plan_status_history(
+        config.memory_dir / PLAN_STATUS_HISTORY_FILENAME,
+    )
+    splits = ["tune", "heldout"] if args.split == "both" else [args.split]
+    with tempfile.TemporaryDirectory(prefix="maestro-plan-eval-") as scratch:
+        source = GitArchiveTreeSource(
+            repo=config.work_target().repo_workspace, scratch_root=Path(scratch),
+        )
+        reports = [
+            replay(
+                args.validator, corpus, split=split, tree_source=source,
+                plans=plans, rejections=rejections, history=history,
+                cutoff_mode=args.cutoff,
+            )
+            for split in splits
+        ]
+        if args.record:
+            head = source.head_sha()
+            recorded_at = datetime.now(UTC).isoformat()
+            for report in reports:
+                record_replay_result(
+                    config.memory_dir / "replay_results.jsonl", report,
+                    validator=args.validator, split=report.split,
+                    workspace_head_sha=head, recorded_at=recorded_at,
+                )
+    if args.json:
+        print(json_mod.dumps([replay_payload(r) for r in reports], indent=2))
+        return
+    print("\n\n".join(render_replay(r) for r in reports))
 
 
 def cmd_runtime_contract(args: argparse.Namespace, config: Config) -> int:
@@ -1880,10 +1284,8 @@ def cmd_source_budget(args: argparse.Namespace, config: Config) -> None:
     Worst band first, with each file's bytes to :data:`SPLIT_BUDGET` (negative
     once over it) and a git-derived growth rate when one is available, scanned
     under the ``[work]`` gate path atoms; ``--json`` rows also carry each
-    file's ``largest_definitions`` (the AST profile the split-due directive
-    names). Ignores
-    ``[audit] split_due_sensor_enabled`` on purpose: a pull-only read is always
-    available. Read-only and offline: writes nothing, reaches no SDK seam.
+    file's ``largest_definitions`` (the AST profile of each
+    split-due file). Read-only and offline: writes nothing, reaches no SDK seam.
     """
     from dataclasses import asdict
 
@@ -2184,79 +1586,16 @@ def cmd_audit_flags(args: argparse.Namespace, config: Config) -> None:
         )
 
 
-def cmd_measure_fork_authorship(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Measure fork-authorship breakdown from the flag-selected prediction ledger.
-
-    Reads through :func:`_build_prediction_backend`: under ``[paths]
-    sqlite_state_enabled`` the rows come from ``state.db``, else from the
-    ``predictions.jsonl`` sidecar.
-
-    Counts only reflection self-prediction rows (``source == "reflection"``) —
-    the rows that carry a ``loss_condition`` and so are real *forks*. Verdict
-    scoring rows and task-outcome prediction rows are excluded; otherwise they
-    have no loss condition and inflate the ``unknown`` breakdown. Each fork's
-    loss condition is classified as self-authored, externally-grounded, or
-    unknown (see :mod:`maestro.fork_authorship`) and the breakdown is printed.
-    A high externally-grounded ratio is the live kind — forks I could have lost.
-    """
-    from maestro.audit_checks_calibration import (
-        REFLECTION_PREDICTION_SOURCE,
-    )
-    from maestro.fork_authorship import (
-        format_fork_authorship_summary,
-        measure_fork_authorship,
-    )
-
-    config.ensure_dirs()
-    # Only reflection self-predictions are forks: they carry a loss_condition.
-    # Reflection-verdict scoring rows and task-outcome prediction rows have no
-    # loss condition and would otherwise inflate the 'unknown' breakdown. Read the
-    # flag-selected backend so the JSONL / ``state.db`` trace is read the same way
-    # the loop writes it.
-    rows = [
-        row
-        for row in _build_prediction_backend(config).read_all()
-        if row.get("source") == REFLECTION_PREDICTION_SOURCE
-    ]
-    stats = measure_fork_authorship(rows)
-    print(format_fork_authorship_summary(stats))
-
-
-def cmd_list_gates(args: argparse.Namespace, config: Config) -> None:
-    """Print the ``generate_task`` pre-call gate chain in precedence order.
-
-    Reads :func:`maestro.task_gates.gate_order` — the single source of
-    the gate taxonomy (proposal 069); blocking gates short-circuit the
-    SDK call, directive bridges fill the empty ``next_task_directive``
-    slot first-writer-wins.
-    """
-    from maestro.task_gates import content_gate_order, gate_order
-
-    print("Task-generation gate chain (precedence order)")
-    print("=" * 46)
-    for position, (name, kind) in enumerate(gate_order(), start=1):
-        print(f"  {position:2d}. {name:<30} {kind}")
-    print()
-    print(
-        "Post-call content gates (applied by _vet_goal_content at the enqueue "
-        f"and edit sites): {', '.join(content_gate_order())}."
-    )
-
-
 def cmd_lexicon(args: argparse.Namespace, config: Config) -> None:
     """Print Maestro's coined-term lexicon (``docs/lexicon.md``) or a view of it.
 
     A read-only surface over the checked-in definitional source of truth
-    (proposal 101). Four mutually-exclusive views, all exiting ``0``:
+    (proposal 101). Three mutually-exclusive views, all exiting ``0``:
 
     - default / ``--list`` — resolve the doc relative to :attr:`Config.workspace`
       (the ``config.workspace / "docs" / ...`` pattern), parse it via
       :func:`maestro.lexicon.load_lexicon`, and print one aligned line per coined
       term. A missing or table-less file prints an empty-lexicon notice.
-    - ``--undefined`` — list the high-frequency journal coinages the lexicon does
-      not yet define (:func:`_lexicon_print_undefined`).
     - ``--lint`` — report ``CLAUDE.md`` variant spellings the lexicon canonicalises
       (:func:`_lexicon_print_lint`).
     - ``--tag-map`` — render the behavioral-sensor tag map from the lexicon's
@@ -2268,9 +1607,6 @@ def cmd_lexicon(args: argparse.Namespace, config: Config) -> None:
     """
     from maestro.lexicon import load_lexicon
 
-    if getattr(args, "undefined", False):
-        _lexicon_print_undefined(config)
-        return
     if getattr(args, "lint", False):
         _lexicon_print_lint(config)
         return
@@ -2300,42 +1636,6 @@ def _lexicon_print_table(entries: tuple[LexiconEntry, ...]) -> None:
             f"[names: {entry.names} | anchor: {entry.anchor} "
             f"| variants: {variants} | minted: {entry.minted}]"
         )
-
-
-def _lexicon_print_undefined(config: Config) -> None:
-    """Print the high-frequency journal coinages absent from ``docs/lexicon.md``.
-
-    Reuses proposal 101's zero-SDK undefined-coinage sensor over the recent
-    journal tail: subtracts every defined spelling, then lists what clears the
-    frequency floor highest-frequency-first (ties broken alphabetically, matching
-    :func:`maestro.audit_checks.format_undefined_coinage_summary`). A missing
-    lexicon guards to an empty defined set (like the table view); a missing
-    journal reads as an empty tail; an empty result prints a notice.
-    """
-    from maestro.audit_checks import (
-        _UNDEFINED_COINAGE_JOURNAL_WINDOW,
-        measure_undefined_coinages,
-    )
-    from maestro.lexicon import all_spellings, load_lexicon
-
-    path = config.workspace / "docs" / "lexicon.md"
-    defined = all_spellings(load_lexicon(path)) if path.exists() else frozenset()
-    texts = [
-        entry.content
-        for entry in Journal(config.memory_dir).read_recent(
-            _UNDEFINED_COINAGE_JOURNAL_WINDOW,
-        )
-    ]
-    counts = measure_undefined_coinages(texts, lexicon_terms=defined)
-
-    header = "Undefined journal coinages (absent from docs/lexicon.md)"
-    print(header)
-    print("=" * len(header))
-    if not counts:
-        print("  (no undefined coinages above the frequency floor)")
-        return
-    for term, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
-        print(f"  {term:<28} {count}")
 
 
 def _lexicon_print_lint(config: Config) -> None:
@@ -2398,10 +1698,9 @@ def cmd_gate_check(args: argparse.Namespace, config: Config) -> None:
     stderr, stdout carries only that single JSON line, so ``maestro gate-check
     --json | jq`` parses cleanly. The aggregate exit code is unchanged.
 
-    With ``--full`` the run also covers the two standalone sibling packages
-    (``maestro_review/`` and ``maestro_sdk/``), mirroring CI's
-    ``package-quality`` job, so a local green cannot pass while a sibling
-    package is red. Both surfaces below iterate ``exit_codes``, so the
+    With ``--full`` the run also covers the standalone sibling package
+    (``maestro_sdk/``), mirroring CI's ``package-quality`` job, so a local
+    green cannot pass while the sibling package is red. Both surfaces below iterate ``exit_codes``, so the
     breakdown and the JSON payload widen with no further branch.
 
     Under ``[loop] gate_environment_oracle_enabled`` (proposal 133) the run is
@@ -2808,17 +2107,29 @@ def cmd_cost_report(args: argparse.Namespace, config: Config) -> None:
     leaving the default text-table path untouched. With ``--by-caller`` the
     trailing window's spend per caller (overall and per loop iteration) is
     appended — a ``caller_spend`` key in JSON, a ``Top callers`` block in text —
-    read through :func:`maestro.caller_spend.read_window_spend`.
+    read through :func:`maestro.caller_spend.read_window_spend`. With
+    ``--by-run-label`` the window's cost samples are grouped by workflow run
+    label (a ``run_label_spend`` key in JSON, a ``Spend by run label`` block in
+    text) via :func:`maestro.cost_tracking.aggregate_by_run_label`.
     """
     config.ensure_dirs()
     days = args.days if args.days and args.days > 0 else 7
     reading = _read_caller_spend(config, days) if args.by_caller else None
+    run_label_days = _run_label_window_days(config, days)
+    run_labels = (
+        _read_run_label_spend(config, run_label_days)
+        if args.by_run_label else None
+    )
     if args.json:
         from maestro.cost_tracking import generate_cost_report_data
 
         data = generate_cost_report_data(config.usage_log_path, days=days)
         if reading is not None:
             data["caller_spend"] = reading.to_dict()
+        if run_labels is not None:
+            data["run_label_spend"] = [dataclasses.asdict(r) for r in run_labels]
+            data["run_label_window_days"] = run_label_days
+            data["run_label_requested_window_days"] = days
         print(json_mod.dumps(data, indent=2, sort_keys=True))
         return
 
@@ -2828,6 +2139,47 @@ def cmd_cost_report(args: argparse.Namespace, config: Config) -> None:
     print(report)
     if reading is not None:
         _print_caller_spend(reading)
+    if run_labels is not None:
+        _print_run_label_spend(run_labels, run_label_days, days)
+
+
+def _run_label_window_days(config: Config, days: int) -> int:
+    """Clamp *days* to the hot window, as ``--by-caller`` does.
+
+    Rows older than ``archive_threshold_days`` live in cold storage, which no
+    hot read reaches, so a wider window would silently undercount.
+    """
+    from maestro.caller_spend import effective_window_days
+
+    return effective_window_days(days, config.archive_threshold_days)
+
+
+def _read_run_label_spend(config: Config, days: int) -> list[RunLabelSpend]:
+    from maestro.cost_tracking import aggregate_by_run_label
+
+    samples = _build_cost_sample_backend(config).samples_in_window(days * 24)
+    return aggregate_by_run_label(samples)
+
+
+def _print_run_label_spend(
+    rows: list[RunLabelSpend], days: int, requested_days: int,
+) -> None:
+    print(f"\nSpend by run label — last {days} days")
+    if days < requested_days:
+        print(
+            f"  (clamped from {requested_days} days: older rows are "
+            f"archived past archive_threshold_days={days})"
+        )
+    if not rows:
+        print("  No calls in the window.")
+        return
+    for row in rows:
+        print(
+            f"  {row.run_label}: ${row.cost_usd:.4f} over {row.calls} calls, "
+            f"cold writes {row.cold_writes}, floor-applied "
+            f"{row.floor_applied_calls}, cache writes 5m "
+            f"{row.cache_creation_5m_tokens} / 1h {row.cache_creation_1h_tokens}"
+        )
 
 
 #: Callers the ``cost-report --by-caller`` text output lists, one line each.
@@ -3095,35 +2447,6 @@ def cmd_measure_confirmed_landings(
             print(f"  - {t.task_id}: {goal}")
 
 
-def cmd_measure_phantom_landings(
-    args: argparse.Namespace, config: Config,
-) -> None:
-    """Measure the phantom-landing divergence rate from the shadow ledger."""
-    from maestro.audit_checks_phantom import (
-        measure_phantom_landing_rate,
-    )
-
-    config.ensure_dirs()
-
-    last = args.last
-    n = last if last and last > 0 else 100
-
-    result = measure_phantom_landing_rate(
-        _build_gate_activation_backend(config), n=n,
-    )
-    total: int = result["total"]  # type: ignore[assignment]
-    diverged: int = result["diverged"]  # type: ignore[assignment]
-    agree: int = result["agree"]  # type: ignore[assignment]
-    divergence_rate: float = result["divergence_rate"]  # type: ignore[assignment]
-
-    print(f"Phantom-Landing Divergence Report (last {n} records)")
-    print("=" * 40)
-    print(f"Shadow records:     {total}")
-    print(f"Diverged:           {diverged}")
-    print(f"Agreed:             {agree}")
-    print(f"Divergence rate:    {divergence_rate:.1%}")
-
-
 def cmd_measure_plan_mill(args: argparse.Namespace, config: Config) -> None:
     """Measure how self-referential and unproductive the plan generator is.
 
@@ -3187,9 +2510,7 @@ def cmd_pr_laps(args: argparse.Namespace, config: Config) -> None:
     """Show per-PR remediation lap counts and active handoff standdowns.
 
     Read-only diagnostic (proposal 080 step 4). Uses the git-merge-truth oracle
-    so it runs offline — the loop's known-state block uses the host-first oracle
-    — and a PR at >= budget/2 laps surfaces here and in the PR-LAPS line of
-    ``format_known_state_summary``.
+    so it runs offline, and a PR at >= budget/2 laps surfaces here.
     """
     from maestro.remediation_tracker import (
         _UNLANDED_REMEDIATION_CYCLES,
@@ -3389,6 +2710,66 @@ def cmd_list_proposals(args: argparse.Namespace, config: Config) -> None:
             )
 
 
+def cmd_operational_review(args: argparse.Namespace, config: Config) -> None:
+    """Run ``operational_review`` now and print the posted message id.
+
+    A thin adapter over
+    :func:`~maestro.loop.operational_review_trigger.run_cli_review`: the same
+    credential precheck as ``preflight`` (warnings to stderr), refused with
+    exit 1 under the loop's budget throttle or inside 24h of the last run.
+    Never builds the agent or an executor.
+    """
+    from maestro.dashboard.routes import read_loop_runtime
+    from maestro.journal import Journal
+    from maestro.loop.operational_review_trigger import Refusal, run_cli_review
+    from maestro.messaging import MessageStore
+
+    provider = config.resolved_sdk_provider()
+    warnings = config.check_secrets(
+        provider=provider,
+        phase_providers=config.sdk_phase_providers,
+        auth_method=_resolve_cli_auth_method(provider),
+    )
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    config.ensure_dirs()
+
+    def throttled() -> bool:
+        return read_loop_runtime(config).budget_throttle_active
+
+    result = asyncio.run(run_cli_review(
+        config,
+        throttled=throttled,
+        memory=Memory(
+            config.memory_dir,
+            audit_history=_build_audit_history_backend(config),
+            rejection_history=_build_rejection_history_backend(config),
+            version_archive=_build_version_archive_backend(config),
+        ),
+        cost_samples=_build_cost_sample_backend(config),
+        gate_activations=_build_gate_activation_backend(config),
+        deed_backend=_build_deed_ledger_backend(config),
+        settled_backend=_build_settled_verdicts_backend(config),
+        message_store=MessageStore(config.memory_dir),
+        journal=Journal(config.memory_dir),
+    ))
+    if isinstance(result, Refusal):
+        print(f"operational review refused: {result.reason}", file=sys.stderr)
+        sys.exit(1)
+    halt = result.halt.value if result.halt is not None else None
+    if args.json:
+        print(json_mod.dumps({
+            "message_id": result.message_id,
+            "kept": len(result.kept),
+            "dropped": len(result.dropped),
+            "halt": halt,
+        }))
+        return
+    print(f"posted {result.message_id}: kept {len(result.kept)}, dropped {len(result.dropped)}")
+    if halt is not None:
+        print(f"run halted: {halt}")
+
+
 def cmd_pr_owed_act(args: argparse.Namespace, config: Config) -> None:
     """Render ``pr-owed-act`` — one owed-act verdict per open own PR (read-only).
 
@@ -3441,7 +2822,7 @@ def cmd_pr_owed_act(args: argparse.Namespace, config: Config) -> None:
     ``mergeable`` field refine to ``CONFLICTING`` (``code-owed``), and a pending
     rollup no longer blocks an unresolved review thread from promoting.
     """
-    from maestro import pr_facts, pr_owed_act
+    from maestro import pr_owed_act
     from maestro.audit_checks_settlement import (
         load_settled_prs,
     )
@@ -3465,205 +2846,23 @@ def cmd_pr_owed_act(args: argparse.Namespace, config: Config) -> None:
     settled = load_settled_prs(_build_settled_verdicts_backend(config))
     try:
         # Strict: a failed listing must not read as "no open own PRs" (#4387).
-        states = code_host.get_open_evolution_pr_states(
-            "maestro/evolve/", strict=True,
+        rows = pr_owed_act.read_open_pr_owed_acts(
+            code_host, vcs, settled,
+            tend_catch_up=config.tend_main_merge_enabled,
+            count_threads=count_eligible_threads_fail_safe,
         )
     except VCSError as exc:
         print(f"could not list open own PRs: {exc}")
         sys.exit(1)
     printed = 0
-    for head_ref, state in sorted(states.items(), key=lambda kv: kv[1].number):
-        if state.number in settled:
-            # A settled PR is owed nothing; skip before any per-PR read so it
-            # costs zero fetches (mirrors classify_pr_owed_act's short-circuit)
-            # — the staleness probe below never runs for it.
-            continue
-        conclusion = code_host.get_pr_check_conclusion(state.number)
-        # Measure how far the head trails ``origin/main`` from local git rather
-        # than trusting the host ``mergeStateStatus`` proxy, which reports
-        # ``BEHIND`` only under up-to-date-branch protection; a behind-but-clean
-        # PR must route to the Tend catch-up state (under the merge-queue model
-        # ``derive_owed_act_blocker`` resolves behind-ness away, #4307).
-        staleness = pr_facts.observe_pr_staleness(
-            head_ref,
-            commits_behind_fn=lambda b: vcs.commits_ahead_behind(
-                f"origin/{b}", "origin/main",
-            )[1],
-            merge_clean_fn=lambda b: not vcs.merge_tree_conflicts(
-                "origin/main", f"origin/{b}",
-            ),
-            base_sha_fn=lambda: vcs.rev_parse("origin/main"),
-        )
-        # The same pure derivation the tend walk feeds, so the two faces agree:
-        # a pending rollup no longer blocks thread promotion, and the measured
-        # merge-tree reading / host ``mergeable`` refine to CONFLICTING.
-        blocker = pr_owed_act.derive_owed_act_blocker(
-            commits_behind=staleness.commits_behind,
-            check_conclusion=conclusion,
-            merge_state_status=state.merge_state_status,
-            mergeable=state.mergeable,
-            cleanly_mergeable=staleness.cleanly_mergeable,
-            tend_catch_up=config.tend_main_merge_enabled,
-        )
-        # An unresolved AI review thread on my own PR is owned, code-clearable
-        # work, not a handoff/external gate — the loop's fix-routing selector
-        # (excludes resolved/outdated/already-answered) is the count that
-        # promotes an approval/clean blocker to THREADS_UNRESOLVED, so a
-        # thread-blocked green PR reports CODE_OWED, not HANDOFF_READY.
-        unresolved_threads = count_eligible_threads_fail_safe(
-            code_host, state.number,
-        )
-        act = pr_owed_act.classify_pr_owed_act(
-            state.number,
-            blocker=blocker,
-            check_runs=pr_owed_act.check_runs_from_conclusion(conclusion),
-            settled_pr_numbers=settled,
-            unresolved_threads=unresolved_threads,
-        )
-        # Settled PRs — the sole case where classify returns None — are already
-        # skipped above, so every reached PR yields a concrete act.
-        assert act is not None
+    for number, head_ref, act in rows:
         printed += 1
         print(
-            f"#{state.number} {act.value}: "
+            f"#{number} {act.value}: "
             f"{pr_owed_act.describe_owed_act(act)} [{head_ref}]",
         )
     if printed == 0:
         print("no open own PRs with an owed act")
-
-
-def cmd_list_limitations(args: argparse.Namespace, config: Config) -> None:
-    """Render ``list-limitations`` — known limitations with mirror status (read-only).
-
-    Lists every ``SelfModel.limitations_known`` entry alongside whether it has a
-    mirrored ``[limitation]`` ``open_questions`` row — the synthetic question
-    surfaced by :meth:`Consciousness.surface_limitations_as_questions`. The
-    mirror-presence test rebuilds the same 160-char-capped ``[limitation] …``
-    candidate key that surfacing path uses and matches it (case/whitespace-
-    insensitive) against ``open_questions`` via :func:`match_open_question`, so
-    ``mirrored``/``unmirrored`` here agrees with what the loop would surface.
-    Pure read; no state write, no SDK cost.
-    """
-    from maestro.consciousness import match_open_question
-
-    config.ensure_dirs()
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-
-    entries: list[tuple[str, str | None]] = []
-    for entry in model.limitations_known:
-        if not isinstance(entry, str):
-            continue
-        text = entry.strip()
-        if not text:
-            continue
-        # Mirror the surfacing path's key build exactly (160-char cap under the
-        # 200-char per-item ceiling) so presence here matches what would surface.
-        candidate = f"[limitation] {text[:160]}"
-        mirror = match_open_question(candidate, model.open_questions)
-        entries.append((entry, mirror))
-
-    if args.json:
-        print(json_mod.dumps(
-            [
-                {
-                    "limitation": entry,
-                    "mirrored": mirror is not None,
-                    "open_question": mirror,
-                }
-                for entry, mirror in entries
-            ],
-            indent=2,
-        ))
-        return
-
-    print("Known limitations — mirrored [limitation] open-question status")
-    print("=" * 40)
-    if not entries:
-        print("No limitations recorded.")
-        return
-    for entry, mirror in entries:
-        flag = "mirrored" if mirror is not None else "unmirrored"
-        print(f"  [{flag}] {entry}")
-        if mirror is not None:
-            print(f"      -> {mirror}")
-
-
-def cmd_reviews(args: argparse.Namespace, config: Config) -> None:
-    """Tail ``artifact_reviews.jsonl`` with optional verdict filtering."""
-    config.ensure_dirs()
-    memory = Memory(config.memory_dir)
-
-    count = args.count if args.count is not None else 20
-    if args.verdict:
-        # Filter first, then tail — ``get_artifact_reviews(n)`` would truncate
-        # before the filter and drop rows that match further back.
-        all_reviews = memory._load_all_reviews()
-        all_reviews = [r for r in all_reviews if r.verdict == args.verdict]
-        reviews = all_reviews[-count:] if count > 0 else []
-    else:
-        reviews = memory.get_artifact_reviews(n=count if count > 0 else 0)
-
-    if args.json:
-        print(json_mod.dumps([dataclasses.asdict(r) for r in reviews], indent=2))
-        return
-
-    if not reviews:
-        print("No artifact reviews.")
-        return
-
-    for r in reviews:
-        ts = r.timestamp.split("T")[0] if r.timestamp else "unknown"
-        title = r.title[:80] + ("…" if len(r.title) > 80 else "")
-        print(f"[{ts} | {r.verdict} | {r.task_id} | {title}]")
-        if r.reasoning:
-            reasoning = r.reasoning[:80] + ("…" if len(r.reasoning) > 80 else "")
-            print(f"  {reasoning}")
-        print()
-
-
-def cmd_publications(args: argparse.Namespace, config: Config) -> None:
-    """Tail ``publication_proposals.jsonl`` with optional status filtering."""
-    config.ensure_dirs()
-    memory = Memory(config.memory_dir)
-
-    count = args.count if args.count is not None else 20
-    status_filter = args.status if args.status else None
-    proposals = memory.get_publication_proposals(
-        status_filter=status_filter,  # type: ignore[arg-type]
-    )
-    if count > 0:
-        proposals = proposals[-count:]
-    elif count == 0:
-        proposals = []
-
-    if args.json:
-        print(json_mod.dumps(
-            [dataclasses.asdict(p) for p in proposals], indent=2,
-        ))
-        return
-
-    if not proposals:
-        print("No publication proposals.")
-        return
-
-    for p in proposals:
-        ts = p.created_at.split("T")[0] if p.created_at else "unknown"
-        name = p.proposed_name[:40]
-        print(f"[{ts} | {p.status} | {p.proposal_id} | {name}]")
-        if p.description:
-            desc = p.description[:80] + (
-                "…" if len(p.description) > 80 else ""
-            )
-            print(f"  {desc}")
-        if p.rejection_reason:
-            reason = p.rejection_reason[:80] + (
-                "…" if len(p.rejection_reason) > 80 else ""
-            )
-            print(f"  rejection: {reason}")
-        if p.published_url:
-            print(f"  url: {p.published_url}")
-        print()
 
 
 def cmd_docs(args: argparse.Namespace, config: Config) -> None:
@@ -3749,10 +2948,8 @@ def cmd_preflight(_args: argparse.Namespace, config: Config) -> None:
         provider = config.resolved_sdk_provider()
         auth_method = _resolve_cli_auth_method(provider)
         secret_warnings = config.check_secrets(
-            publication_enabled=config.publication_enabled,
             provider=provider,
             phase_providers=config.sdk_phase_providers,
-            check_publication_scope=True,
             auth_method=auth_method,
         )
         auth = config.auth_label(auth_method, provider=provider)
@@ -3797,11 +2994,19 @@ def cmd_preflight(_args: argparse.Namespace, config: Config) -> None:
     # 4. State files — load each, report status
     consciousness = Consciousness(config.memory_dir)
     try:
-        model = consciousness.load_self_model()
-        checks.append(("self_model", f"evolutions={model.evolution_count}"))
+        consciousness.load_self_model()
+        checks.append(("self_model", "ok"))
     except Exception as exc:
         checks.append(("self_model", f"ERROR: {exc}"))
         print(f"FAIL: Cannot load self model: {exc}")
+        sys.exit(1)
+
+    try:
+        loop_state = LoopStateStore(config.memory_dir).load()
+        checks.append(("loop_state", f"evolutions={loop_state.evolution_count}"))
+    except (OSError, ValueError) as exc:  # unreadable, or corrupt / non-object JSON
+        checks.append(("loop_state", f"ERROR: {exc}"))
+        print(f"FAIL: Cannot load loop state: {exc}")
         sys.exit(1)
 
     journal = Journal(config.memory_dir)
@@ -3840,7 +3045,7 @@ def cmd_preflight(_args: argparse.Namespace, config: Config) -> None:
         print(f"FAIL: Module import error: {exc}")
         sys.exit(1)
 
-    # 5b. Sibling packages — maestro_sdk / maestro_review are excluded from
+    # 5b. Sibling packages — maestro_sdk is excluded from
     # maestro's own distribution (pyproject.toml packages.find exclude) and
     # installed separately (Dockerfile base stage + CI). Under
     # PYTHONPATH=/workspace the sibling src-layout dir resolves as a half-empty
@@ -3889,6 +3094,26 @@ def cmd_preflight(_args: argparse.Namespace, config: Config) -> None:
         print(f"  {name}: {status}")
 
 
+# ``maestro loop --smoke`` exit code when the smoke ended inconclusive because
+# the account was rate-limited (EX_TEMPFAIL): the new build is untested, which
+# is neither pass nor fail. ``scripts/safe-deploy.sh`` keys its exit-5 deferral
+# on this code *and* the marker below (``SMOKE_INCONCLUSIVE_RC``).
+SMOKE_INCONCLUSIVE_EXIT_CODE = 75
+
+
+def format_smoke_inconclusive_marker(resets_at: int | None) -> str:
+    """Return the machine-readable stdout line for an inconclusive smoke.
+
+    Parsed by ``scripts/deploy_retry.py``'s ``parse_smoke_marker``; the two
+    are pinned together by ``tests/test_deploy_retry.py``.
+    """
+    reset = str(resets_at) if resets_at is not None else "unknown"
+    return (
+        "MAESTRO_SMOKE_OUTCOME=inconclusive reason=rate_limited "
+        f"resets_at={reset}"
+    )
+
+
 def cmd_loop(args: argparse.Namespace, config: Config) -> None:
     # Touch the Docker healthcheck heartbeat file as the very first thing
     # the ``loop`` command does — before any of the heavy ``_build_agent``
@@ -3904,12 +3129,10 @@ def cmd_loop(args: argparse.Namespace, config: Config) -> None:
     # exist (e.g. on a fresh local install) the write fails silently, then
     # ``_build_agent`` creates the dir via ``config.ensure_dirs()`` and the
     # initial write from ``run_loop`` itself lands moments later.
-    from maestro.agent import write_heartbeat
+    from maestro.agent import SmokeRateLimited, write_heartbeat
     write_heartbeat(config.memory_dir)
     smoke = getattr(args, "smoke", False)
-    agent = _build_agent(
-        config, smoke=smoke, check_publication_scope=True, warn_if_null=True,
-    )
+    agent = _build_agent(config, warn_if_null=True)
     interval = args.interval if args.interval is not None else config.loop_interval
     evolve_every = args.evolve_every if args.evolve_every is not None else config.loop_evolve_every
     task_every = args.task_every if args.task_every is not None else config.loop_task_every
@@ -3919,7 +3142,6 @@ def cmd_loop(args: argparse.Namespace, config: Config) -> None:
         audit_self_every_arg if audit_self_every_arg is not None
         else config.loop_audit_self_every
     )
-    contemplate_every = config.loop_contemplate_every
     curate_every = config.loop_curate_every
     curate_enabled = config.loop_curate_enabled
     if smoke:
@@ -3930,7 +3152,6 @@ def cmd_loop(args: argparse.Namespace, config: Config) -> None:
             f"evolve_every={evolve_every}, task_every={task_every}, "
             f"dream_every={dream_every}, "
             f"audit_self_every={audit_self_every}, "
-            f"contemplate_every={contemplate_every}, "
             f"curate_every={curate_every} (enabled={curate_enabled}))"
         )
     print("Press Ctrl+C to stop gracefully.")
@@ -3941,12 +3162,15 @@ def cmd_loop(args: argparse.Namespace, config: Config) -> None:
         task_every=task_every,
         dream_every=dream_every,
         audit_self_every=audit_self_every,
-        contemplate_every=contemplate_every,
         curate_every=curate_every,
         curate_enabled=curate_enabled,
         smoke=smoke,
     ))
     print("Maestro stopped.")
+    rate_limited = agent.smoke_rate_limited
+    if smoke and isinstance(rate_limited, SmokeRateLimited):
+        print(format_smoke_inconclusive_marker(rate_limited.resets_at), flush=True)
+        sys.exit(SMOKE_INCONCLUSIVE_EXIT_CODE)
 
 
 def _read_pid(pid_file: Path) -> int | None:
@@ -4372,6 +3596,13 @@ def cmd_self_model(args: argparse.Namespace, config: Config) -> None:
         if args.dry_run:
             print("Dry run — self_model.json was not modified.")
             return
+        # The save below drops any legacy queue/counter keys still on disk, so
+        # carry them into ``loop_state.json`` first (a no-op once carried).
+        try:
+            carry_legacy_loop_state(config.memory_dir)
+        except ValueError as exc:
+            print(f"Cannot import — the on-disk state is corrupt: {exc}")
+            sys.exit(1)
         consciousness.import_self_model(parsed)
         print("Imported self-model — caps applied and written.")
 
@@ -4380,10 +3611,22 @@ def cmd_self_model(args: argparse.Namespace, config: Config) -> None:
         sys.exit(1)
 
 
+# The Telegram Bot API URL embeds the bot token, and httpx/httpcore log every
+# request URL at INFO (DEBUG for httpcore). Pin them to WARNING so the token
+# never reaches the logs; errors still raise httpx.HTTPError and log.
+_TOKEN_BEARING_HTTP_LOGGERS = ("httpx", "httpcore")
+
+
+def _quiet_token_bearing_http_loggers() -> None:
+    """Pin the token-bearing HTTP client loggers to WARNING."""
+    for name in _TOKEN_BEARING_HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="maestro",
-        description="Maestro — archived autonomous engineering agent",
+        description="Maestro — a human-gated engineering agent",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command")
@@ -4398,9 +3641,6 @@ def main() -> None:
         "resume-task", help="Resume a checkpointed task by id",
     )
     p_resume.add_argument("task_id")
-
-    # contemplate
-    sub.add_parser("contemplate", help="Pure introspection")
 
     # evolve
     sub.add_parser("evolve", help="Trigger evolution cycle")
@@ -4470,99 +3710,56 @@ def main() -> None:
         help="Limit to the N most recent records (default: 100)",
     )
 
-    # measure-premise-accuracy
-    p_premise = sub.add_parser(
-        "measure-premise-accuracy",
-        help="Measure task-generation file-reference (premise) accuracy from "
-             "the premise ledger (state.db under [paths] sqlite_state_enabled, "
-             "else premise_observations.jsonl)",
+    # plan-validity
+    p_plan_validity = sub.add_parser(
+        "plan-validity",
+        help="One objective plan-validity read: accept rate, plan premise "
+             "accuracy, re-mint rate, $ per accepted plan, refresh calls and "
+             "decisions over the plan ledger and the rejection history and "
+             "cost-sample backends (state.db under [paths] "
+             "sqlite_state_enabled; read-only)",
     )
-    p_premise.add_argument(
-        "--last", type=int, default=None,
-        help="Limit to the N most recent records (default: 100)",
-    )
-
-    # consciousness-report
-    p_consciousness = sub.add_parser(
-        "consciousness-report",
-        help="Print one measured reading per functional property of "
-             "consciousness — identity availability, perceptual grounding, "
-             "metacognitive calibration, narration→actuation conversion "
-             "(read-only, offline)",
-    )
-    p_consciousness.add_argument(
-        "--json", action="store_true",
-        help="Emit the report as a JSON object",
-    )
-
-    # workspace-counterfactual. MAX_REPEATS is read from its owner rather than
-    # re-spelled in the help text, so the advertised bound cannot drift from the
-    # bound the command actually enforces.
-    from maestro.counterfactual_probe import MAX_REPEATS
-
-    p_counterfactual = sub.add_parser(
-        "workspace-counterfactual",
-        help="Run the interventional-sensitivity probe: matched tool-less model "
-             "calls over a conscious moment with and without its decisive item "
-             "(reaches the provider; mutates nothing)",
-    )
-    p_counterfactual.add_argument(
-        "--repeats", type=int, default=1,
-        help=f"Matched pairs to run per scenario, clamped to 1-{MAX_REPEATS} "
-             "(default: 1); each repeat bills two provider calls per scenario",
-    )
-    p_counterfactual.add_argument(
-        "--scenario", default=None,
-        help="Run only the named scenario id (default: the whole pack)",
-    )
-    p_counterfactual.add_argument(
-        "--json", action="store_true",
-        help="Emit the report as a JSON object",
-    )
-
-    # measure-dead-on-arrival-mints
-    p_doa = sub.add_parser(
-        "measure-dead-on-arrival-mints",
-        help="Measure how many recently-minted plans were obsoleted at the "
-             "submission door (read-only)",
-    )
-    p_doa.add_argument(
-        "--last", type=int, default=None,
-        help="Limit to the N most recently created plans (default: all plans)",
-    )
-    p_doa.add_argument(
-        "--json", action="store_true",
-        help="Emit the report as a JSON object",
-    )
-
-    # measure-rejection-classes
-    p_rej = sub.add_parser(
-        "measure-rejection-classes",
-        help="Count recent human rejections reading already-shipped, "
-             "false-premise, or not-needed (read-only)",
-    )
-    p_rej.add_argument(
-        "--last", type=int, default=None,
-        help="Limit to the N most recent rejections (default: all)",
-    )
-    p_rej.add_argument(
-        "--json", action="store_true",
-        help="Emit the report as a JSON object",
-    )
-
-    # measure-planning-grounding
-    p_planning_grounding = sub.add_parser(
-        "measure-planning-grounding",
-        help="Measure the tree-checkable share of human plan rejections and "
-             "planner read coverage (read-only)",
-    )
-    p_planning_grounding.add_argument(
+    p_plan_validity.add_argument(
         "--since", type=_iso_date_arg, default=None,
-        help="Only plans created on or after this date (YYYY-MM-DD)",
+        help="Only plans, rejections and cost samples on or "
+             "after this date (YYYY-MM-DD)",
     )
-    p_planning_grounding.add_argument(
+    p_plan_validity.add_argument(
         "--json", action="store_true",
         help="Emit the report as a JSON object",
+    )
+
+    # plan-eval
+    from maestro.planning.plan_replay import VALIDATORS
+
+    p_plan_eval = sub.add_parser(
+        "plan-eval",
+        help="Replay a deterministic plan validator offline at each plan's "
+             "deployed sha with ledger cut-offs; Wilson 80%% over tune, "
+             "held-out or the September-on baseline (rejection history from state.db under [paths] "
+             "sqlite_state_enabled; reaches no SDK or host seam)",
+    )
+    p_plan_eval.add_argument(
+        "--validator", choices=sorted(VALIDATORS), default="keep-all",
+        help="Validator to replay (default: keep-all)",
+    )
+    p_plan_eval.add_argument(
+        "--split", choices=["tune", "heldout", "both", "baseline"], default="both",
+        help="Evaluation split: both = tune and heldout; baseline = the G-A "
+             "window, created from 2026-09-01 on (default: both)",
+    )
+    p_plan_eval.add_argument(
+        "--cutoff", choices=["created_at", "reviewed_at"], default="reviewed_at",
+        help="Ledger cut-off instant (default: reviewed_at, else created_at "
+             "for an undecided plan)",
+    )
+    p_plan_eval.add_argument(
+        "--record", action="store_true",
+        help="Append one replay_result row per split to the replay results ledger",
+    )
+    p_plan_eval.add_argument(
+        "--json", action="store_true",
+        help="Emit the reports as a JSON array",
     )
 
     # reality-inventory
@@ -4649,18 +3846,6 @@ def main() -> None:
              "human table",
     )
 
-    # measure-fork-authorship
-    sub.add_parser(
-        "measure-fork-authorship",
-        help="Measure self-authored vs externally-grounded fork breakdown",
-    )
-
-    # list-gates
-    sub.add_parser(
-        "list-gates",
-        help="Print the generate_task gate chain in precedence order",
-    )
-
     # lexicon
     p_lexicon = sub.add_parser(
         "lexicon",
@@ -4673,10 +3858,6 @@ def main() -> None:
     lexicon_view.add_argument(
         "--list", action="store_true",
         help="Print the lexicon table (the default view, made explicit)",
-    )
-    lexicon_view.add_argument(
-        "--undefined", action="store_true",
-        help="List high-frequency journal coinages absent from the lexicon",
     )
     lexicon_view.add_argument(
         "--lint", action="store_true",
@@ -4700,8 +3881,8 @@ def main() -> None:
     p_gate_check.add_argument(
         "--full",
         action="store_true",
-        help="Also run the sibling-package gate sets (maestro_review/ and "
-             "maestro_sdk/ ruff+mypy+pytest), mirroring CI's package-quality job",
+        help="Also run the sibling-package gate set (maestro_sdk/ "
+             "ruff+mypy+pytest), mirroring CI's package-quality job",
     )
 
     # gate-scope (proposal 134) — which test modules a changed diff can reach.
@@ -4775,6 +3956,11 @@ def main() -> None:
         "--by-caller", action="store_true",
         help="Also report the window's spend per caller, overall and per "
              "loop iteration (a caller_spend key under --json)",
+    )
+    p_cost_report.add_argument(
+        "--by-run-label", action="store_true",
+        help="Also group the window's cost samples by workflow run label "
+             "(a run_label_spend key under --json)",
     )
 
     # list-versions
@@ -4874,16 +4060,6 @@ def main() -> None:
         help="Limit to the N most recent tasks (default: all)",
     )
 
-    # measure-phantom-landings
-    p_phantom_landings = sub.add_parser(
-        "measure-phantom-landings",
-        help="Measure phantom-landing divergence rate (shadow mechanical verdict)",
-    )
-    p_phantom_landings.add_argument(
-        "--last", type=int, default=None,
-        help="Limit to the N most recent shadow records (default: 100)",
-    )
-
     # measure-plan-mill
     p_plan_mill = sub.add_parser(
         "measure-plan-mill",
@@ -4973,50 +4149,15 @@ def main() -> None:
              "external-blocked) per open own PR (read-only)",
     )
 
-    # list-limitations
-    p_list_limitations = sub.add_parser(
-        "list-limitations",
-        help="List known limitations and whether each has a mirrored "
-             "[limitation] open question (read-only)",
+    # operational-review
+    p_ops_review = sub.add_parser(
+        "operational-review",
+        help="Run the on-demand operational review now (priced, clamped at $3; "
+             "at most once per 24h; posts one message)",
     )
-    p_list_limitations.add_argument(
+    p_ops_review.add_argument(
         "--json", action="store_true",
-        help="Emit the limitations as a JSON array of objects instead of the "
-             "human table",
-    )
-
-    # reviews
-    p_reviews = sub.add_parser(
-        "reviews", help="View artifact review verdicts",
-    )
-    p_reviews.add_argument("-n", "--count", type=int, default=None)
-    p_reviews.add_argument(
-        "--verdict", default=None,
-        choices=["publish", "improve", "reuse", "skip"],
-        help="Filter by verdict",
-    )
-    p_reviews.add_argument(
-        "--json", action="store_true",
-        help="Output full ArtifactReview data as JSON array",
-    )
-
-    # publications
-    p_publications = sub.add_parser(
-        "publications",
-        help="View publication proposals (proposal 032)",
-    )
-    p_publications.add_argument("-n", "--count", type=int, default=None)
-    p_publications.add_argument(
-        "--status", default=None,
-        choices=[
-            "pending_approval", "approved", "rejected",
-            "executing", "published", "failed",
-        ],
-        help="Filter by proposal status",
-    )
-    p_publications.add_argument(
-        "--json", action="store_true",
-        help="Output full PublicationProposal data as JSON array",
+        help="Emit message_id, kept, dropped and halt as one JSON object",
     )
 
     # docs
@@ -5066,7 +4207,7 @@ def main() -> None:
             "Run a fast deploy-validation iteration with the same SDK "
             "settings as production. Skips respond_to_messages, "
             "implement_approved_plans, check_merged_plans, "
-            "process_rejected_plans, generate_task, evolve, and dream."
+            "process_rejected_plans, evolve, and dream."
         ),
     )
 
@@ -5179,9 +4320,7 @@ def main() -> None:
         logging.basicConfig(level=logging.DEBUG)
     else:
         logging.basicConfig(level=logging.INFO)
-    # Applied after basicConfig and regardless of --verbose: a DEBUG root would
-    # otherwise log the Telegram bot token inside httpx request URLs.
-    quiet_http_client_loggers()
+    _quiet_token_bearing_http_loggers()
 
     # Gate-hook dispatch runs before Config.from_env(): the hook must answer
     # from stdin + environment alone. A config-load failure here would exit
@@ -5221,53 +4360,7 @@ def main() -> None:
         )
         logging.getLogger("maestro").addHandler(file_handler)
 
-        from maestro.sdk import (
-            configure_call_policy_resolution,
-            configure_cost_tracking,
-            configure_enforced_tool_surface,
-            configure_sdk_concurrency,
-            configure_sdk_fallback_model,
-            configure_sdk_logging,
-            configure_sdk_model,
-            configure_sdk_pricing,
-            configure_sdk_stream_idle_timeout,
-            configure_sdk_task_budget,
-            configure_sdk_transcripts,
-            configure_sdk_warning_throttle,
-        )
-        from maestro.search import assert_fts5_available
-        configure_sdk_logging(config.sdk_log_dir)
-        configure_sdk_transcripts(
-            config.structured_transcripts_enabled,
-            config.transcript_content_max,
-        )
-        configure_sdk_model(config.sdk_model)
-        configure_call_policy_resolution(
-            config.sdk_call_policy_resolution_enabled
-        )
-        configure_enforced_tool_surface(
-            config if config.sdk_enforced_tool_surface_enabled else None
-        )
-        configure_sdk_fallback_model(config.sdk_fallback_model or None)
-        configure_sdk_task_budget(config.sdk_task_budget_tokens)
-        configure_sdk_pricing(config.sdk_pricing)
-        configure_cost_tracking(
-            _build_cost_sample_backend(config), auth_method=Config.detect_billing_auth(),
-        )
-        assert_fts5_available()
-        configure_sdk_warning_throttle(
-            base_seconds=config.sdk_warning_throttle_base_seconds,
-            hysteresis=config.sdk_warning_throttle_hysteresis,
-            hold_threshold=config.sdk_warning_hold_threshold,
-            hold_probe_interval=config.sdk_warning_hold_probe_interval,
-            hold_min_utilization=config.sdk_warning_hold_min_utilization,
-        )
-        configure_sdk_concurrency(config.sdk_max_concurrent_queries)
-        configure_sdk_stream_idle_timeout(
-            config.sdk_stream_idle_timeout_seconds
-            if config.sdk_stream_idle_timeout_seconds > 0
-            else None,
-        )
+        configure_sdk_runtime(config)
 
     # Provider selection (proposal 058) applies to every subcommand, not just the
     # loop-running ones above: a short-running CLI subcommand that touches the
@@ -5334,7 +4427,6 @@ def main() -> None:
     handlers = {
         "run": cmd_run,
         "resume-task": cmd_resume_task,
-        "contemplate": cmd_contemplate,
         "evolve": cmd_evolve,
         "status": cmd_status,
         "show-plan": cmd_show_plan,
@@ -5342,19 +4434,13 @@ def main() -> None:
         "history": cmd_history,
         "measure-noops": cmd_measure_noops,
         "measure-gate-triggers": cmd_measure_gate_triggers,
-        "measure-premise-accuracy": cmd_measure_premise_accuracy,
-        "consciousness-report": cmd_consciousness_report,
-        "workspace-counterfactual": cmd_workspace_counterfactual,
-        "measure-dead-on-arrival-mints": cmd_measure_dead_on_arrival_mints,
-        "measure-rejection-classes": cmd_measure_rejection_classes,
-        "measure-planning-grounding": cmd_measure_planning_grounding,
+        "plan-validity": cmd_plan_validity,
+        "plan-eval": cmd_plan_eval,
         "reality-inventory": cmd_reality_inventory,
         "source-budget": cmd_source_budget,
         "measure-gate-contention": cmd_measure_gate_contention,
         "tool-surface-audit": cmd_tool_surface_audit,
         "audit-flags": cmd_audit_flags,
-        "measure-fork-authorship": cmd_measure_fork_authorship,
-        "list-gates": cmd_list_gates,
         "lexicon": cmd_lexicon,
         "gate-check": cmd_gate_check,
         "gate-scope": cmd_gate_scope,
@@ -5369,7 +4455,6 @@ def main() -> None:
         "measure-handoff-relapse": cmd_measure_handoff_relapse,
         "measure-relap": cmd_measure_relap,
         "measure-confirmed-landings": cmd_measure_confirmed_landings,
-        "measure-phantom-landings": cmd_measure_phantom_landings,
         "measure-plan-mill": cmd_measure_plan_mill,
         "pr-laps": cmd_pr_laps,
         "pr-lap-ledger": cmd_pr_lap_ledger,
@@ -5377,9 +4462,7 @@ def main() -> None:
         "owned-acts": cmd_owned_acts,
         "list-proposals": cmd_list_proposals,
         "pr-owed-act": cmd_pr_owed_act,
-        "list-limitations": cmd_list_limitations,
-        "reviews": cmd_reviews,
-        "publications": cmd_publications,
+        "operational-review": cmd_operational_review,
         "docs": cmd_docs,
         "messages": cmd_messages,
         "issues": cmd_issues,

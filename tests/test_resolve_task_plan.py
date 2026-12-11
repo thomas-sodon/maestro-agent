@@ -4,8 +4,7 @@ The stage is the verbatim lift of ``run``'s ``# 1.`` Plan block (proposal 106):
 it either restores the initial step list and accumulators from a surviving
 resume checkpoint, or decomposes the goal through ``planner.decompose`` on the
 shared run session. These tests call the function directly with keyword args and
-pin both arms; the planner seam is an ``AsyncMock`` and ``_broadcast_moment_prefix``
-is stubbed, so nothing shells out or reaches an SDK.
+pin both arms; the planner seam is an ``AsyncMock``, so nothing shells out or reaches an SDK.
 
 Behaviour-preservation of the *whole* block is proven by the full-``run``
 regression harness (``tests/test_checkpoint.py`` for the resume/checkpoint
@@ -72,17 +71,12 @@ async def test_fresh_path_decomposes_and_returns_empty_accumulators(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """(b) fresh arm: with ``resume_checkpoint=None`` the goal is decomposed once
-    with the expected positional/keyword args — the run session, the
-    ``require_claude_md_update`` config flag, and the ``task_execution`` broadcast
-    moment are all threaded through — and the return is
-    ``(decomposed_steps, [], [], [])``."""
+    with the expected positional/keyword args — the run session and the
+    ``require_claude_md_update`` config flag are threaded through — and the
+    return is ``(decomposed_steps, [], [], [])``."""
     agent = make_agent()
     decomposed = [PlanStep("s1", "planned step")]
     agent.planner.decompose = AsyncMock(return_value=decomposed)
-    # Stub the broadcast prefix so the ``workspace_moment`` arg is a known,
-    # config-independent sentinel; assert it is derived from the task-execution
-    # consumer exactly as the extracted block computes it.
-    agent._broadcast_moment_prefix = MagicMock(return_value="moment-prefix")
     agent.config.require_claude_md_update = True
     # Opaque session sentinel — mypy does not type-check ``tests/`` (the core
     # gate runs ``mypy maestro/`` only), so no cast is needed to assert it
@@ -107,6 +101,4 @@ async def test_fresh_path_decomposes_and_returns_empty_accumulators(
         "ctx",
         session=run_session,
         require_claude_md_update=True,
-        workspace_moment="moment-prefix",
     )
-    agent._broadcast_moment_prefix.assert_called_once_with("task_execution")

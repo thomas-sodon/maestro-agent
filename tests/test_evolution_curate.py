@@ -23,6 +23,7 @@ from maestro.memory import (
     Memory,
 )
 from tests.conftest import MockQueryResult
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import (
     _make_curate_engine,
     _seed_pending_plan,
@@ -35,7 +36,7 @@ async def test_curate_no_pending_plan_returns_false_no_sdk(
 ) -> None:
     """No pending plan ⇒ early-return False without any SDK call."""
     e, _m, notifier = _make_curate_engine(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         result = await e.curate_pending_plans()
     assert result is False
     mock_q.assert_not_called()
@@ -54,7 +55,7 @@ async def test_curate_too_young_plan_returns_false_no_sdk(
     e._config.loop_curate_min_plan_age_hours = 24.0
     young_created = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     _seed_pending_plan(m, created_at=young_created)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         result = await e.curate_pending_plans()
     assert result is False
     mock_q.assert_not_called()
@@ -74,12 +75,9 @@ async def test_curate_aged_plan_passes_grace_gate_and_calls_sdk(
     e._config.loop_curate_min_plan_age_hours = 24.0
     aged_created = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
     _seed_pending_plan(m, created_at=aged_created)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(
+    with patch_evolution_calls(AsyncMock(
             return_value=MockQueryResult(response=json.dumps({"action": "keep"})),
-        ),
-    ) as mock_q:
+        )) as mock_q:
         result = await e.curate_pending_plans()
     assert result is False
     mock_q.assert_awaited_once()
@@ -98,10 +96,7 @@ async def test_curate_refine_updates_only_changed_fields_and_notifies(
 
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -121,10 +116,10 @@ async def test_curate_refine_updates_only_changed_fields_and_notifies(
 
 
 @pytest.mark.asyncio
-async def test_curate_refine_session_path_uses_query_on_session(
+async def test_curate_refine_ignores_passed_session(
     mem_fs: dict[str, str],
 ) -> None:
-    """The session path dispatches on ``query_on_session`` with json_complete."""
+    """A passed session is ignored: the refine runs single-use, json_complete."""
     from maestro.sdk import json_complete
 
     e, m, notifier = _make_curate_engine(mem_fs)
@@ -133,16 +128,16 @@ async def test_curate_refine_session_path_uses_query_on_session(
         {"action": "refine", "rationale": "Sharper rationale for the human reviewer."},
     )
     session = MagicMock()
-    with patch(
-        "maestro.evolution.query_on_session",
-        new_callable=AsyncMock,
-    ) as mock_qos:
-        mock_qos.return_value = MockQueryResult(response=verdict)
+    with patch_evolution_calls(
+        AsyncMock(return_value=MockQueryResult(response=verdict)),
+    ) as mock_q:
         result = await e.curate_pending_plans(session=session)
 
     assert result is True
-    mock_qos.assert_awaited_once()
-    assert mock_qos.call_args.kwargs.get("complete_on") is json_complete
+    mock_q.assert_awaited_once()
+    assert mock_q.call_args.kwargs["options"].caller == "curate_pending_plans"
+    assert mock_q.call_args.kwargs.get("complete_on") is json_complete
+    assert session.mock_calls == []
     assert m.get_plan("cp1").rationale == "Sharper rationale for the human reviewer."  # type: ignore[union-attr]
     notifier.notify_plan_refined.assert_awaited_once()
 
@@ -157,10 +152,7 @@ async def test_curate_obsolete_marks_plan_and_does_not_notify_as_refined(
     verdict = json.dumps(
         {"action": "obsolete", "reason": "Superseded by the merged cache layer."},
     )
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -181,10 +173,7 @@ async def test_curate_keep_leaves_plan_unmutated(
     (``last_curated_at``) so the plan yields its slot next cadence (#2885)."""
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"}))),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"})))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -218,10 +207,7 @@ async def test_curate_skip_serviced_flag_threaded_from_config(
     _seed_pending_plan(m, "kept")
     m.touch_plan_curated("kept")
 
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(side_effect=AssertionError("no SDK call expected")),
-    ):
+    with patch_evolution_calls(AsyncMock(side_effect=AssertionError("no SDK call expected"))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -246,10 +232,7 @@ async def test_curate_keep_advances_selector_to_next_plan(
     assert first is not None
     assert first.plan_id == "A"
 
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"}))),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"})))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -266,10 +249,7 @@ async def test_curate_malformed_json_skips(
     """A non-JSON response is logged and skipped with no mutation."""
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response="this is not json")),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response="this is not json"))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -284,10 +264,7 @@ async def test_curate_non_object_json_skips(
     """A JSON array (not an object) is skipped."""
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response="[]")),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response="[]"))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -302,12 +279,9 @@ async def test_curate_unrecognised_action_skips(
     """An unknown ``action`` is skipped without mutation."""
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(
+    with patch_evolution_calls(AsyncMock(
             return_value=MockQueryResult(response=json.dumps({"action": "frobnicate"})),
-        ),
-    ):
+        )):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -322,12 +296,9 @@ async def test_curate_refine_with_no_writable_fields_skips(
     """A ``refine`` verdict carrying none of the three writable fields is a no-op."""
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(
+    with patch_evolution_calls(AsyncMock(
             return_value=MockQueryResult(response=json.dumps({"action": "refine"})),
-        ),
-    ):
+        )):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -353,10 +324,7 @@ async def test_curate_refine_null_field_treated_as_omitted(
     )
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -384,10 +352,7 @@ async def test_curate_refine_rewrites_files_affected(
     verdict = json.dumps(
         {"action": "refine", "files_affected": ["maestro/memory.py"]},
     )
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -407,10 +372,7 @@ async def test_curate_refine_null_files_affected_left_unchanged(
     verdict = json.dumps(
         {"action": "refine", "rationale": "Sharper.", "files_affected": None},
     )
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -439,10 +401,7 @@ async def test_curate_refine_bad_files_affected_skips(
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "refine", "files_affected": files})
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level(logging.WARNING, logger="maestro.evolution"):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level(logging.WARNING, logger="maestro.evolution"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -464,10 +423,7 @@ async def test_curate_refine_all_null_fields_skips(
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "refine", "rationale": None})
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -482,12 +438,9 @@ async def test_curate_obsolete_missing_reason_skips(
     """An ``obsolete`` verdict with no usable reason is skipped."""
     e, m, _notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(
+    with patch_evolution_calls(AsyncMock(
             return_value=MockQueryResult(response=json.dumps({"action": "obsolete"})),
-        ),
-    ):
+        )):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -512,10 +465,7 @@ async def test_curate_obsolete_skips_over_length_reason(
     verdict = json.dumps({"action": "obsolete", "reason": over_length})
     with patch.object(
         e._memory, "mark_plan_obsolete", wraps=e._memory.mark_plan_obsolete,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level("WARNING", logger="maestro"):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level("WARNING", logger="maestro"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -553,10 +503,7 @@ async def test_curate_refine_skips_over_length_change_item(
     )
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level("WARNING", logger="maestro"):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level("WARNING", logger="maestro"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -590,10 +537,7 @@ async def test_curate_refine_skips_over_length_acceptance_criterion(
     verdict = json.dumps({"action": "refine", "acceptance_criteria": [over_item]})
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level("WARNING", logger="maestro"):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level("WARNING", logger="maestro"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -634,10 +578,7 @@ async def test_curate_refine_skips_over_count_acceptance_criteria(
     )
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level("WARNING", logger="maestro"):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level("WARNING", logger="maestro"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -674,10 +615,7 @@ async def test_curate_refine_skips_over_length_rationale(
     verdict = json.dumps({"action": "refine", "rationale": over_length})
     with patch.object(
         e._memory, "refine_plan", wraps=e._memory.refine_plan,
-    ) as spy, patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), caplog.at_level("WARNING", logger="maestro"):
+    ) as spy, patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), caplog.at_level("WARNING", logger="maestro"):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -705,10 +643,7 @@ async def test_curate_refine_empty_string_field_raises(
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "refine", "rationale": "   "})
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), pytest.raises(ValueError, match="rationale must be non-empty"):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), pytest.raises(ValueError, match="rationale must be non-empty"):
         await e.curate_pending_plans()
 
     assert m.get_plan("cp1").refined_at is None  # type: ignore[union-attr]
@@ -729,10 +664,7 @@ async def test_curate_refine_wrong_typed_list_item_raises(
     e, m, notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "refine", "proposed_changes": ["ok", 123]})
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ), pytest.raises(TypeError, match=r"proposed_changes must be list\[str\]"):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))), pytest.raises(TypeError, match=r"proposed_changes must be list\[str\]"):
         await e.curate_pending_plans()
 
     assert m.get_plan("cp1").refined_at is None  # type: ignore[union-attr]
@@ -750,10 +682,7 @@ async def test_curate_refine_plan_no_longer_pending_skips_notify(
     verdict = json.dumps(
         {"action": "refine", "rationale": "A clearer rationale for review."},
     )
-    with patch.object(e._memory, "refine_plan", return_value=False), patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch.object(e._memory, "refine_plan", return_value=False), patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -768,10 +697,7 @@ async def test_curate_obsolete_no_longer_pending_returns_false(
     e, m, _notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "obsolete", "reason": "Stale."})
-    with patch.object(e._memory, "mark_plan_obsolete", return_value=False), patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch.object(e._memory, "mark_plan_obsolete", return_value=False), patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is False
@@ -787,10 +713,7 @@ async def test_curate_prompt_renders_none_for_empty_fields(
     _seed_pending_plan(
         m, rationale="", proposed_changes=[], acceptance_criteria=[],
     )
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"}))),
-    ) as mock_q:
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"})))) as mock_q:
         await e.curate_pending_plans()
 
     prompt = mock_q.call_args.kwargs.get("prompt", "")
@@ -810,10 +733,7 @@ async def test_curate_refine_notification_failure_is_swallowed(
     verdict = json.dumps(
         {"action": "refine", "rationale": "A clearer rationale for the reviewer."},
     )
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         result = await e.curate_pending_plans()
 
     assert result is True
@@ -833,18 +753,12 @@ async def test_curate_keep_stamps_fingerprint_and_skips_next(
 
     e, m, _notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"}))),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=json.dumps({"action": "keep"})))):
         assert await e.curate_pending_plans() is False
     plan = m.get_plan("cp1")
     assert plan is not None
     assert plan.curated_hash == compute_curation_fingerprint(plan)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(side_effect=AssertionError("no SDK call expected")),
-    ):
+    with patch_evolution_calls(AsyncMock(side_effect=AssertionError("no SDK call expected"))):
         assert await e.curate_pending_plans() is False
 
 
@@ -857,17 +771,14 @@ async def test_curate_refine_stamps_post_refine_fingerprint(
     e, m, _notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
     verdict = json.dumps({"action": "refine", "rationale": "Sharper rationale."})
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response=verdict)),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=verdict))):
         assert await e.curate_pending_plans() is True
     plan = m.get_plan("cp1")
     assert plan is not None
     assert plan.rationale == "Sharper rationale."
     assert plan.curated_hash == compute_curation_fingerprint(plan)
     mock_q = AsyncMock()
-    with patch("maestro.evolution.query", mock_q):
+    with patch_evolution_calls(mock_q):
         assert await e.curate_pending_plans() is False
     mock_q.assert_not_called()
 
@@ -880,11 +791,61 @@ async def test_curate_malformed_json_stamps_fingerprint(
 
     e, m, _notifier = _make_curate_engine(mem_fs)
     _seed_pending_plan(m)
-    with patch(
-        "maestro.evolution.query",
-        AsyncMock(return_value=MockQueryResult(response="this is not json")),
-    ):
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response="this is not json"))):
         assert await e.curate_pending_plans() is False
     plan = m.get_plan("cp1")
     assert plan is not None
     assert plan.curated_hash == compute_curation_fingerprint(plan)
+
+
+def _cap_cases() -> list[tuple[dict[str, object], str | None]]:
+    from maestro.memory import _PLAN_CHANGE_ITEM_MAX_CHARS, _PLAN_RATIONALE_MAX_CHARS
+    from maestro.types import (
+        ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS,
+        ACCEPTANCE_CRITERIA_MAX_ITEMS,
+    )
+
+    ac_cap = ACCEPTANCE_CRITERIA_ITEM_MAX_CHARS
+    return [
+        (
+            {"rationale": "r" * (_PLAN_RATIONALE_MAX_CHARS + 3)},
+            f"rationale is {_PLAN_RATIONALE_MAX_CHARS + 3} chars, "
+            f"over the {_PLAN_RATIONALE_MAX_CHARS}-char cap",
+        ),
+        (
+            {"proposed_changes": ["ok", "p" * (_PLAN_CHANGE_ITEM_MAX_CHARS + 1)]},
+            f"proposed_changes[1] is {_PLAN_CHANGE_ITEM_MAX_CHARS + 1} chars, "
+            f"over the {_PLAN_CHANGE_ITEM_MAX_CHARS}-char cap",
+        ),
+        (
+            {"acceptance_criteria": ["ok", "fine", "c" * (ac_cap + 54)]},
+            f"acceptance_criteria[2] is {ac_cap + 54} chars, "
+            f"over the {ac_cap}-char cap",
+        ),
+        (
+            {"files_affected": ["a.py", "f" * (_PLAN_FILE_PATH_MAX_CHARS + 2)]},
+            f"files_affected[1] is {_PLAN_FILE_PATH_MAX_CHARS + 2} chars, "
+            f"over the {_PLAN_FILE_PATH_MAX_CHARS}-char cap",
+        ),
+        ({"files_affected": ["a.py", "b.py", "  "]}, "files_affected[2] is blank"),
+        (
+            {"acceptance_criteria": ["c"] * (ACCEPTANCE_CRITERIA_MAX_ITEMS + 1)},
+            f"acceptance_criteria has {ACCEPTANCE_CRITERIA_MAX_ITEMS + 1} items, "
+            f"over the {ACCEPTANCE_CRITERIA_MAX_ITEMS}-item cap",
+        ),
+        (
+            {"files_affected": ["a.py"] * (_PLAN_FILES_AFFECTED_MAX_ITEMS + 1)},
+            f"files_affected has {_PLAN_FILES_AFFECTED_MAX_ITEMS + 1} items, "
+            f"over the {_PLAN_FILES_AFFECTED_MAX_ITEMS}-item cap",
+        ),
+        ({"rationale": "fine", "files_affected": ["a.py"]}, None),
+    ]
+
+
+@pytest.mark.parametrize(("fields", "expected"), _cap_cases())
+def test_refine_cap_violation_message(
+    fields: dict[str, object], expected: str | None,
+) -> None:
+    from maestro.memory import refine_cap_violation
+
+    assert refine_cap_violation(fields) == expected

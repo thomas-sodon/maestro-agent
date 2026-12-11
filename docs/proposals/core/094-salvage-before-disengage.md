@@ -136,7 +136,7 @@ mints to feel productive.
 ## Production Evidence
 
 Live data read strictly read-only from the loop-container host bind-mount
-`/opt/maestro/data` (resolved via `docker inspect maestro-loop`) on
+`/home/maestro/maestro/data` (resolved via `docker inspect maestro-loop`) on
 2026-07-13. Numbers reproduced with small Python readers over the JSONL tails;
 windows stated per figure.
 
@@ -179,13 +179,18 @@ totalled): `phantom_remediation` **183**, `contradicted_claim` **110**,
 duration" — a `block`-kind gate that emits a soft directive instead of forcing
 the open PR to be fixed.
 
-**The operator names the exact reflex** (`messages.jsonl`, paraphrased). The
-operator asked for #2990 and #2999 to be held or closed as pre-empted by 093,
-since they treat close/stand-down as the answer where 093 argues for push/land.
-The agent agreed they were more of its close/stand-down reflex. When the
-operator then pointed out that #2991 had conflicts, the agent said 093's honest
-move was reconcile-and-land, and admitted it had lapped the same orbit for
-seven cycles.
+**The operator names the exact reflex** (`messages.jsonl`, current):
+
+```
+Thomas:  hold/close #2990 and #2999 as pre-empted by 093 (they treat
+         "close/stand-down" as the answer where 093 argues "push/land" is) …
+Maestro: Understood … #2990/#2999 are more of my close/stand-down reflex where
+         093 says push/land …
+Thomas:  #2991 has conflicts
+Maestro: Per 093 the honest move is reconcile-and-land … not another
+         close/stand-down reflex. But I'll be straight: this is the same orbit
+         I've lapped seven cycles.
+```
 
 `#2990` and `#2999` were **CLOSED (not merged)** — confirmed against `origin`
 (`messages.jsonl`); they were themselves point-fix proposals about naming

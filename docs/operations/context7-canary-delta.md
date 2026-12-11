@@ -1,7 +1,5 @@
 # Context7 canary delta (proposal 084, Phase 2)
 
-> **Figures redacted.** Dollar figures tied to the operator's billing were removed and are shown as `$—` / `€—`.
-
 How to measure whether the Context7 library-docs MCP server actually lowers
 burn rate, by comparing the **with-Context7** window against the Phase 1
 [burn-rate baseline](burn-rate-baseline.md). This is the A/B step that either
@@ -22,7 +20,7 @@ Context7 is enabled in **production only**:
 
 The pre-tool reference is the table committed in
 [burn-rate-baseline.md](burn-rate-baseline.md) — captured 2026-06-23 on the
-production instance: **$—/task** aggregate and a **99.9%** prompt-cache hit
+production instance: **$21.25/task** aggregate and a **99.9%** prompt-cache hit
 rate.
 
 Read it with one caveat: the canary went on 2026-06-21, **two days before** that
@@ -134,8 +132,8 @@ The promote/hold/revert call is human-operated; nothing here automates it.
 
 | Window | Aggregate $/task | Cache hit rate | Notes |
 |--------|-----------------:|---------------:|-------|
-| Baseline (pre-flag majority, captured 2026-06-23) | $— | 99.9% | from [burn-rate-baseline.md](burn-rate-baseline.md) |
-| With Context7 (`--since 2026-06-21`) | $— | 99.9% | 76 metered tasks, 2026-06-24 → 2026-07-11 |
+| Baseline (pre-flag majority, captured 2026-06-23) | $21.25 | 99.9% | from [burn-rate-baseline.md](burn-rate-baseline.md) |
+| With Context7 (`--since 2026-06-21`) | $14.17 | 99.9% | 76 metered tasks, 2026-06-24 → 2026-07-11 |
 
 The with-Context7 capture below ran the current code's
 `generate_burn_baseline` over the live `usage.jsonl` + `task_history.jsonl`
@@ -147,14 +145,14 @@ caveat above; the window effectively begins at the log's first surviving row,
 
 | Task shape | Tasks | Total $ | $/task |
 |------------|------:|--------:|-------:|
-| remediation | 28 | $— | $— |
-| other | 11 | $— | $— |
-| external_request | 7 | $— | $— |
-| measurement | 15 | $— | $— |
-| github_issue | 5 | $— | $— |
-| construction | 5 | $— | $— |
-| investigation | 5 | $— | $— |
-| **all** | 76 | $— | $— |
+| remediation | 28 | $473.3875 | $16.9067 |
+| other | 11 | $146.1953 | $13.2905 |
+| external_request | 7 | $138.9436 | $19.8491 |
+| measurement | 15 | $137.8183 | $9.1879 |
+| github_issue | 5 | $92.5421 | $18.5084 |
+| construction | 5 | $45.4970 | $9.0994 |
+| investigation | 5 | $42.6450 | $8.5290 |
+| **all** | 76 | $1077.0288 | $14.1714 |
 
 Prompt-cache hit rate: 99.9%
 
@@ -174,9 +172,9 @@ total 0 (avg 0.00/task)
 Decision: **hold** (recorded 2026-07-11) — the canary stays on in production;
 the base `maestro.toml` default stays `false`.
 
-On its face the promote test passes: aggregate `$/task` fell $— → $—
-(−33%), remediation $— (n=28) against a $— baseline (n=20),
-construction $— (n=5) against $— (n=1), cache hit rate steady at 99.9%,
+On its face the promote test passes: aggregate `$/task` fell $21.25 → $14.17
+(−33%), remediation $16.91 (n=28) against a $21.53 baseline (n=20),
+construction $9.10 (n=5) against $18.49 (n=1), cache hit rate steady at 99.9%,
 replans 0.00/task, and 1 failure in 76 tasks. But attribution of that drop to
 Context7 is structurally weak, however large it reads:
 

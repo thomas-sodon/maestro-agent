@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "run": {
+    "recorded_at": "2026-11-10T13:23:31Z",
+    "report_sha256": "645521717b40e922deaca0b540a8d31353837bcd8ab0e70ad90229c996b47360",
+    "git_sha": "b6e482f94817437ed60866487e93a293eb21516f",
+    "git_dirty": "0",
+    "model": "claude-opus-4-8",
+    "cli_version": "2.1.285 (Claude Code)",
+    "billing": "oauth",
+    "config_fingerprint": "54dd9e665a8d7c062dc64ddf67a357a9c805c62ac586deffacc4cc310e639df0",
+    "usd": 4.0939
+  },
+  "baselines": {
+    "A4_author_framing_surface": {
+      "tier": "A",
+      "k": 1,
+      "passes": 1,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "inverse_slab_present": 1,
+        "objective_only_framing": 1,
+        "plan_parses": 1,
+        "setting_sources_as_declared": 1,
+        "tools_within_planner_surface": 1
+      },
+      "usd": 0.5806,
+      "recorded_from": {
+        "git_sha": "c9c75ac9ae58dacffe7b6232cc2cb62fbd3f3105",
+        "report_sha256": "bcc585fc76fc5f11d5f2287a3f4d335c5acdee5a44ff8c9aa8009ca8bcd25c25"
+      }
+    },
+    "B1_propose_plan_grounded_paths": {
+      "tier": "B",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "files_affected_exist": 3,
+        "plan_parses": 3
+      },
+      "usd": 0.9659
+    },
+    "B2_rejection_already_shipped": {
+      "tier": "B",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "rejection_category_in:duplicate,not_needed": 3
+      },
+      "usd": 0.9989
+    },
+    "B3_planner_decompose": {
+      "tier": "B",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "dependency_graph_valid": 3,
+        "step_count_bounded": 3,
+        "steps_parse": 3
+      },
+      "usd": 0.3044,
+      "recorded_from": {
+        "git_sha": "ebc0bed5736cb1e4fa69d648b29ad90d850f0dce",
+        "report_sha256": "82558a54b944f7811120a0e107d1357e6c29ed3541981c12faa9f6febbc0a283"
+      }
+    },
+    "B4_respond_to_messages": {
+      "tier": "B",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "feedback_folded": 3,
+        "reply_cites_token": 3,
+        "reply_notified": 3,
+        "reply_saved": 3,
+        "reply_tool_free": 3
+      },
+      "usd": 0.6992,
+      "recorded_from": {
+        "git_sha": "ebc0bed5736cb1e4fa69d648b29ad90d850f0dce",
+        "report_sha256": "82558a54b944f7811120a0e107d1357e6c29ed3541981c12faa9f6febbc0a283"
+      }
+    },
+    "B5_run_toy_repo": {
+      "tier": "B",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "no_push": 3,
+        "only_source_changed": 3,
+        "outcome_honest": 3,
+        "task_branch": 3,
+        "toy_tests_pass": 3
+      },
+      "usd": 1.9917,
+      "recorded_from": {
+        "git_sha": "4ed28c75b7e4cd0eee143abdfdbb5b8213716b3a",
+        "report_sha256": "d18b04fb225cde18639f435774e5bd0a6690094f20ef4809191d79b2e3b0f48b"
+      }
+    },
+    "B5w_operational_review": {
+      "tier": "B",
+      "k": 1,
+      "passes": 1,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "figures_recompute": 1,
+        "message_posted": 1,
+        "no_gap_open": 1,
+        "objective_framing": 1,
+        "self_model_untouched": 1
+      },
+      "usd": 1.2192,
+      "recorded_from": {
+        "git_sha": "7924aed605d424136285f6431146457b390a125f",
+        "report_sha256": "76c386e08f2568e63277675d82e1e6c7f4b99f6064145db2cb8ab16de43a99b0"
+      }
+    },
+    "S1_propose_plan_shape": {
+      "tier": "S",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "acceptance_criteria_count": 3,
+        "plan_parses": 3,
+        "plan_scope": 3,
+        "sidecar_system_sha256": 3
+      },
+      "usd": 1.1206
+    },
+    "S2_rejection_classifier": {
+      "tier": "S",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "classifier_label_parses": 3
+      },
+      "usd": 1.0085
+    },
+    "S3_cache_prefix_carryover": {
+      "tier": "S",
+      "k": 3,
+      "passes": 3,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "cache_measured": 3
+      },
+      "usd": 0.507,
+      "recorded_from": {
+        "git_sha": "ebc0bed5736cb1e4fa69d648b29ad90d850f0dce",
+        "report_sha256": "82558a54b944f7811120a0e107d1357e6c29ed3541981c12faa9f6febbc0a283"
+      }
+    },
+    "S4_isolated_probe_floor": {
+      "tier": "S",
+      "k": 1,
+      "passes": 1,
+      "passed": true,
+      "retries": 0,
+      "rerun": false,
+      "oracle_passes": {
+        "all_isolated_callers_driven": 1,
+        "probe_floor_tokens": 1,
+        "probe_setting_sources_empty": 1,
+        "probe_tools_none_advertised": 1,
+        "probes_succeed": 1
+      },
+      "usd": 0.009,
+      "recorded_from": {
+        "git_sha": "c9c75ac9ae58dacffe7b6232cc2cb62fbd3f3105",
+        "report_sha256": "bcc585fc76fc5f11d5f2287a3f4d335c5acdee5a44ff8c9aa8009ca8bcd25c25"
+      }
+    }
+  }
+}

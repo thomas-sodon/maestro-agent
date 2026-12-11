@@ -70,7 +70,7 @@ def test_corrupt_lifecycle_not_crash(make_agent, mem_fs: dict[str, str]) -> None
     agent = make_agent()
     mem_fs[str(agent.config.lifecycle_path)] = "{not json"
     assert agent._read_lifecycle_progress() == (
-        None, 0, None, None, False, "", "", None, None, None, None,
+        None, 0, None, None, False, None, None, None,
         False, None,
         0, 0, 0, 0,
         False,
@@ -582,10 +582,8 @@ def _stub_loop_phases(agent: Any) -> None:
     agent._install_signal_handlers = MagicMock()
     agent._write_pid_file = MagicMock()
     agent.contributions.check_for_contributions = MagicMock()
-    agent.contemplate = AsyncMock(return_value="reflection")
     agent._implement_approved_plans = AsyncMock()
     agent.evolve = AsyncMock()
-    agent.generate_task = AsyncMock(return_value=(None, None))
     agent.run = AsyncMock()
     agent.shutdown = AsyncMock()
 
@@ -597,8 +595,10 @@ async def test_run_loop_swallows_crash_reporting_exception(
     """If crash reporting itself raises, run_loop must log and continue."""
     agent = make_agent()
     _stub_loop_phases(agent)
+    # Seed a crashed lifecycle file resuming at a live phase, so the
+    # resumed iteration reaches ``implement_approved_plans``.
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps(
-        {"iteration": 1, "next_phase": "contemplate"}
+        {"iteration": 1, "next_phase": "implement_approved_plans"}
     )
     with patch(
         "maestro.crash.build_crash_event",
@@ -611,9 +611,11 @@ async def test_run_loop_swallows_crash_reporting_exception(
             evolve_every=0,
             dream_every=0,
         )
-    # Loop continues after crash reporting failure
+    # Loop continues after crash reporting failure: it resumes in place
+    # (an earlier phase is skipped) and runs the seeded phase.
     assert result is True
-    agent.contemplate.assert_awaited()
+    agent.contributions.check_for_contributions.assert_not_called()
+    agent._implement_approved_plans.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -623,10 +625,10 @@ async def test_run_loop_continues_after_crash_detection(
     """When a crash is detected, run_loop must report and then continue."""
     agent = make_agent()
     _stub_loop_phases(agent)
-    # Seed a crashed lifecycle file (next_phase="contemplate" so the
-    # resumed iteration reaches contemplate, which we assert below).
+    # Seed a crashed lifecycle file (next_phase="implement_approved_plans"
+    # so the resumed iteration reaches that phase, which we assert below).
     mem_fs[str(agent.config.lifecycle_path)] = json.dumps(
-        {"iteration": 2, "next_phase": "contemplate"}
+        {"iteration": 2, "next_phase": "implement_approved_plans"}
     )
 
     called = asyncio.Event()
@@ -647,9 +649,11 @@ async def test_run_loop_continues_after_crash_detection(
         )
 
     assert called.is_set()
-    # Loop continues after crash reporting
+    # Loop continues after crash reporting: it resumes in place (an earlier
+    # phase is skipped) and runs the seeded phase.
     assert result is True
-    agent.contemplate.assert_awaited()
+    agent.contributions.check_for_contributions.assert_not_called()
+    agent._implement_approved_plans.assert_awaited()
 
 
 # ── startup wiring: reconstituted SDK context → build_crash_event ──
@@ -669,7 +673,6 @@ async def test_startup_crash_feeds_sdk_context_to_event(make_agent) -> None:  # 
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     # No ``last_shutdown`` → crash detected on startup.
     agent.config.lifecycle_path.write_text(
@@ -713,7 +716,6 @@ async def test_startup_crash_without_sdk_context_passes_none(make_agent) -> None
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.config.lifecycle_path.write_text(
         json.dumps({"iteration": 3, "next_phase": "contemplate"}),

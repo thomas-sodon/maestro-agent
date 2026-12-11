@@ -109,8 +109,6 @@ def test_materialize_production_registry_matches_prior_allowlist() -> None:
         "mcp__journal__read_journal",
         "mcp__journal__search_journal",
         "mcp__self_awareness__read_self_model",
-            "mcp__self_awareness__read_conscious_moment",
-        "mcp__self_awareness__read_conscious_access_profile",
         "mcp__memory__read_task_history",
         "mcp__memory__read_evolution_plans",
         "mcp__issues__list_open_issues",

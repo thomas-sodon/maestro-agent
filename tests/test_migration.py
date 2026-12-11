@@ -11,14 +11,13 @@ import pytest
 
 from maestro.consciousness import DEFAULT_LIMITATIONS, Consciousness, SelfModel
 from maestro.journal import Journal, JournalEntry
+from maestro.loop_state import LoopState
 from maestro.memory import (
-    ArtifactReview,
     DocumentRecord,
     EvolutionPlan,
     EvolutionProposal,
     Memory,
     PlanStep,
-    PublicationProposal,
     QuestionResolution,
     RejectionRecord,
     TaskRecord,
@@ -56,7 +55,7 @@ def test_fingerprint_is_hex_string() -> None:
 
 
 def test_fingerprint_includes_all_tracked_classes() -> None:
-    assert len(_TRACKED_CLASSES) == 15
+    assert len(_TRACKED_CLASSES) == 14
 
 
 # --- check_schema ---
@@ -153,7 +152,7 @@ def test_ensure_schema_mismatch_logs_advance_not_fresh(
     """
     mem_fs[str(DIR / _SCHEMA_FILE)] = json.dumps({"fingerprint": "old_hash"})
     mem_fs[str(DIR / "self_model.json")] = json.dumps(
-        asdict(SelfModel(awakened_at="2025-01-01"))
+        asdict(SelfModel())
     )
 
     with caplog.at_level(logging.INFO, logger="maestro"):
@@ -174,7 +173,6 @@ def test_ensure_schema_matching_noop(mem_fs: dict[str, str]) -> None:
     # apply the missing seeds.
     seeded = [k for k, _ in DEFAULT_LIMITATIONS]
     model = asdict(SelfModel(
-        awakened_at="2025-01-01",
         seeded_limitations=seeded,
     ))
     model["extra"] = "should remain"
@@ -201,7 +199,7 @@ def test_ensure_schema_mismatch_advances_fingerprint(mem_fs: dict[str, str]) -> 
     version_path = str(DIR / _SCHEMA_FILE)
     mem_fs[version_path] = json.dumps({"fingerprint": "old_hash"})
 
-    model = asdict(SelfModel(awakened_at="2025-01-01"))
+    model = asdict(SelfModel())
     model["extra"] = "should be removed"
     mem_fs[str(DIR / "self_model.json")] = json.dumps(model)
 
@@ -222,7 +220,7 @@ def test_ensure_schema_no_version_file_with_state(mem_fs: dict[str, str]) -> Non
     The self-model's ``extra`` field is dropped by the seeder's normalised
     re-save, and the fingerprint is written.
     """
-    model = asdict(SelfModel(awakened_at="2025-01-01"))
+    model = asdict(SelfModel())
     model["extra"] = "removed"
     mem_fs[str(DIR / "self_model.json")] = json.dumps(model)
 
@@ -255,7 +253,6 @@ def _seed_old_schema_corpus(mem_fs: dict[str, str], root: Path) -> None:
     on read" contract that makes the deleted rewrite path redundant.
     """
     self_model = asdict(SelfModel(
-        awakened_at="2025-01-01T00:00:00",
         # Pre-seed the catalog so ``_seed_self_model`` is a no-op (it never
         # re-saves), so the on-disk self_model.json keeps its un-normalised
         # bytes and the loader — not the seeder — is what drops the extra field.
@@ -310,15 +307,6 @@ def _seed_old_schema_corpus(mem_fs: dict[str, str], root: Path) -> None:
     ))
     rejection["future_field"] = "drop me"
     mem_fs[str(root / "rejection_history.jsonl")] = json.dumps(rejection) + "\n"
-
-    review = {
-        "review_id": "r1", "task_id": "t1", "verdict": "publish",
-        "title": "x", "reasoning": "y", "bundle_file_names": ["a"],
-        "proposed_name": "n", "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00+00:00",
-        "legacy_removed_field": "drop me",
-    }
-    mem_fs[str(root / "artifact_reviews.jsonl")] = json.dumps(review) + "\n"
 
     document = {
         "doc_id": "d1", "doc_type": "core", "title": "Sample",
@@ -379,7 +367,7 @@ def test_all_loaders_normalise_legacy_corpus_on_read(mem_fs: dict[str, str]) -> 
     assert entry.entry_id == "e1"
     assert not hasattr(entry, "extra")
 
-    [task] = mem._load_all_tasks()
+    [task] = mem.get_recent_tasks()
     assert task.task_id == "t1"
     assert not hasattr(task, "extra")
 
@@ -395,13 +383,10 @@ def test_all_loaders_normalise_legacy_corpus_on_read(mem_fs: dict[str, str]) -> 
     [rejection] = mem._load_all_rejections()
     assert rejection.plan_id == "p1"
 
-    [review] = mem._load_all_reviews()
-    assert review.review_id == "r1"
-
     [document] = mem._load_all_documents()
     assert document.doc_id == "d1"
 
-    [resolution] = mem._load_all_question_resolutions()
+    [resolution] = mem._question_resolutions.load_all()
     assert resolution.resolution_id == "qr1"
 
     [message] = MessageStore(root)._load_all()
@@ -490,7 +475,7 @@ def test_ensure_schema_corrupted_version_advances_fingerprint(mem_fs: dict[str, 
     """A corrupted version file is treated as a mismatch: the fingerprint is
     advanced (the seeder's normalised re-save drops the self-model extra field)."""
     mem_fs[str(DIR / _SCHEMA_FILE)] = "not json"
-    model = asdict(SelfModel(awakened_at="2025-01-01"))
+    model = asdict(SelfModel())
     model["extra"] = "removed"
     mem_fs[str(DIR / "self_model.json")] = json.dumps(model)
 
@@ -508,7 +493,7 @@ def test_ensure_schema_non_object_envelope_advances_fingerprint(
 ) -> None:
     mem_fs[str(DIR / _SCHEMA_FILE)] = raw
     mem_fs[str(DIR / "self_model.json")] = json.dumps(
-        asdict(SelfModel(awakened_at="2025-01-01"))
+        asdict(SelfModel())
     )
 
     assert ensure_schema(DIR) is True
@@ -538,8 +523,6 @@ def test_state_files_covers_known_files() -> None:
         "messages.jsonl",
         "version_archive.jsonl",
         "rejection_history.jsonl",
-        "artifact_reviews.jsonl",
-        "publication_proposals.jsonl",
         "document_records.jsonl",
         "question_resolutions.jsonl",
         "self_model_archive.jsonl",
@@ -547,19 +530,18 @@ def test_state_files_covers_known_files() -> None:
         "evolution_proposals.jsonl",
         "pr_ledger.json",
         "gaps.db",
+        "loop_state.json",
     }
     assert set(_STATE_FILES) == expected
 
 
-def test_fingerprint_includes_artifact_review_and_publication_proposal() -> None:
-    """The new dataclasses must be part of the fingerprinted schema.
+def test_fingerprint_includes_evolution_proposal() -> None:
+    """``EvolutionProposal`` must stay part of the fingerprinted schema.
 
-    Guards against accidental removal from ``_TRACKED_CLASSES`` — if either
-    is dropped, the fingerprint no longer reflects their schema and a
-    later field change could silently bypass migration.
+    Guards against accidental removal from ``_TRACKED_CLASSES`` — if it is
+    dropped, the fingerprint no longer reflects its schema and a later field
+    change could silently bypass migration.
     """
-    assert ArtifactReview in _TRACKED_CLASSES
-    assert PublicationProposal in _TRACKED_CLASSES
     assert EvolutionProposal in _TRACKED_CLASSES
 
 
@@ -610,13 +592,12 @@ def test_every_state_file_dataclass_is_tracked() -> None:
         "messages.jsonl": Message,
         "version_archive.jsonl": VersionRecord,
         "rejection_history.jsonl": RejectionRecord,
-        "artifact_reviews.jsonl": ArtifactReview,
-        "publication_proposals.jsonl": PublicationProposal,
         "document_records.jsonl": DocumentRecord,
         "question_resolutions.jsonl": QuestionResolution,
         "task_queue.json": QueuedTask,
         "evolution_proposals.jsonl": EvolutionProposal,
         "pr_ledger.json": PRLedgerEntry,
+        "loop_state.json": LoopState,
     }
     # State files whose rows are ad-hoc dicts with no single backing
     # dataclass, so they contribute nothing to the fingerprint by design.
@@ -632,61 +613,6 @@ def test_every_state_file_dataclass_is_tracked() -> None:
         )
 
     assert set(state_file_dataclass) | dataclass_less == set(_STATE_FILES)
-
-
-def test_ensure_schema_ignores_absent_artifact_files(mem_fs: dict[str, str]) -> None:
-    """ensure_schema() runs cleanly when the new JSONL files are absent."""
-    ensure_schema(DIR)
-
-    version_path = str(DIR / _SCHEMA_FILE)
-    assert version_path in mem_fs
-    assert str(DIR / "artifact_reviews.jsonl") not in mem_fs
-    assert str(DIR / "publication_proposals.jsonl") not in mem_fs
-
-
-def test_ensure_schema_tolerates_existing_artifact_files(mem_fs: dict[str, str]) -> None:
-    """When the new JSONL files already exist with valid rows, ensure_schema
-    completes without error.  ``ensure_schema`` never rewrites state files, so
-    they are left untouched (the loaders normalise them on read)."""
-    review_path = str(DIR / "artifact_reviews.jsonl")
-    proposal_path = str(DIR / "publication_proposals.jsonl")
-    review = {
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "nice",
-        "reasoning": "good",
-        "bundle_file_names": ["README.md"],
-        "proposed_name": "nice-thing",
-        "proposed_description": "a thing",
-        "timestamp": "2026-04-23T00:00:00Z",
-    }
-    proposal = {
-        "proposal_id": "p1",
-        "task_id": "t1",
-        "review_id": "r1",
-        "proposed_name": "nice-thing",
-        "description": "a thing",
-        "proposed_readme": None,
-        "publishable_files": ["README.md"],
-        "status": "pending_approval",
-        "created_at": "2026-04-23T00:00:00Z",
-    }
-    mem_fs[review_path] = json.dumps(review) + "\n"
-    mem_fs[proposal_path] = json.dumps(proposal) + "\n"
-
-    mem_fs[str(DIR / _SCHEMA_FILE)] = json.dumps({"fingerprint": "stale"})
-
-    ensure_schema(DIR)
-
-    # Files remain present; no migrator was registered for them.
-    assert review_path in mem_fs
-    assert proposal_path in mem_fs
-
-    # Rows still load after the funding fields were dropped.
-    memory = Memory(DIR)
-    assert len(memory.get_artifact_reviews()) == 1
-    assert len(memory.get_publication_proposals()) == 1
 
 
 # --- _seed_self_model wired into ensure_schema ---
@@ -740,7 +666,7 @@ def test_ensure_schema_seeds_after_fingerprint_advance(
     mem_fs: dict[str, str],
 ) -> None:
     """A pre-existing self_model.json without the seed gets seeded on a mismatch."""
-    legacy_model = asdict(SelfModel(awakened_at="2025-01-01"))
+    legacy_model = asdict(SelfModel())
     legacy_model.pop("seeded_limitations", None)
     mem_fs[str(DIR / "self_model.json")] = json.dumps(legacy_model)
     mem_fs[str(DIR / _SCHEMA_FILE)] = json.dumps({"fingerprint": "old_hash"})
@@ -890,6 +816,29 @@ def test_backfill_hashes_skips_unparseable_lines(mem_fs: dict[str, str]) -> None
     rows = [json.loads(line) for line in mem_fs[path].strip().splitlines()]
     by_id = {r["plan_id"]: r for r in rows if isinstance(r, dict) and "plan_id" in r}
     assert by_id["bf2"]["plan_content_hash"] != ""
+
+
+def test_migrate_backfill_hashes_preserves_unparseable_row(
+    mem_fs: dict[str, str],
+) -> None:
+    """A valid-JSON row _parse_plan_line cannot build (empty plan_id) survives
+    the backfill rewrite byte-for-byte, since _save_all_plans re-emits it."""
+    path = str(DIR / "evolution_plans.jsonl")
+    ghost = json.dumps({
+        "plan_id": "", "title": "ghost", "category": "capability",
+        "rationale": "r", "proposed_changes": [], "files_affected": [],
+        "expected_impact": "", "status": "pending_review",
+    })
+    mem_fs[path] = ghost + "\n" + json.dumps(_hashless_plan_row("bf_g")) + "\n"
+
+    assert migrate_backfill_hashes(DIR) is True
+
+    assert ghost + "\n" in mem_fs[path]
+    by_id = {
+        json.loads(line)["plan_id"]: json.loads(line)
+        for line in mem_fs[path].strip().splitlines()
+    }
+    assert by_id["bf_g"]["plan_content_hash"] != ""
 
 
 def test_backfill_hashes_error_returns_false(mem_fs: dict[str, str]) -> None:

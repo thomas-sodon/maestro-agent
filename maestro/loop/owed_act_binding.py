@@ -20,9 +20,7 @@ first reader of a cited PR and then pays for that one observation).
 
 Step 11 adds the third bound decision and its rendering support:
 :func:`gather_task_focus` is the whole body of the agent's WIP-primacy gatherer
-(so the focus consult reads the owed act without growing ``agent.py``), and
-:func:`failing_checks_for` resolves the failing check names the code-red
-directive quotes — lazily, at the one site that renders them.
+(so the focus consult reads the owed act without growing ``agent.py``).
 
 No helper here *mints* an :class:`~maestro.pr_owed_act.OwedAct`: the value is
 whatever :func:`~maestro.pr_owed_act.owed_act_from_readiness_snapshot` returns,
@@ -33,12 +31,12 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from maestro.audit_checks import log_gate_activation
-from maestro.ci_diagnosis import CheckRun, failing_check_names
 from maestro.pr_facts import PRReadiness
 from maestro.pr_owed_act import OwedAct, owed_act_from_readiness_snapshot
 from maestro.remediation_tracker import (
@@ -213,6 +211,10 @@ def gather_task_focus(
     open_pr_states: Mapping[str, PrMergeState],
     observe: Callable[[int, str | None], PRReadiness],
     binding: OwedActBinding,
+    *,
+    stood_down: AbstractSet[int] = frozenset(),
+    thread_carveout_live: bool = True,
+    thread_scan_failed: Callable[[int], bool] = lambda _pr: False,
 ) -> TaskFocus:
     """Build :func:`~maestro.wip_primacy.select_task_focus`'s inputs and ask it.
 
@@ -225,35 +227,37 @@ def gather_task_focus(
     contributes its identity/age and one readiness observation, the *binding*
     derives the owed-act map from those same observations, and
     ``select_task_focus`` decides. Zero SDK cost, no host call of its own.
+    *stood_down* is the caller's escalation stand-down read, already gated on
+    the lap budget, forwarded unchanged, together with the PRs whose review
+    decision is ``CHANGES_REQUESTED`` (Tend routes no carve-out ids for them);
+    *thread_carveout_live* (``tend_bug_comments_enabled``) is forwarded too.
+    *thread_scan_failed* is probed only for a stood-down PR whose readiness
+    reports unresolved threads, so a fail-safe count from a failed scan cannot
+    hold the slot for a lap the carve-out will never admit.
     """
     open_prs: list[OpenOwnedPR] = []
     readiness_by_pr: dict[int, PRReadiness] = {}
+    changes_requested: set[int] = set()
     for branch, state in open_pr_states.items():
         open_prs.append(
             OpenOwnedPR(pr_number=state.number, created_at=state.created_at),
         )
         readiness_by_pr[state.number] = observe(state.number, branch)
+        if (state.review_decision or "").upper() == "CHANGES_REQUESTED":
+            changes_requested.add(state.number)
+    scan_failed = frozenset(
+        pr for pr, readiness in readiness_by_pr.items()
+        if pr in stood_down and readiness.unresolved_threads
+        and thread_scan_failed(pr)
+    )
     return select_task_focus(
         open_prs,
         readiness_by_pr,
         owed_act_by_pr=binding.focus_map(readiness_by_pr),
+        stood_down=stood_down,
+        changes_requested=changes_requested,
+        thread_carveout_live=thread_carveout_live,
+        thread_scan_failed=scan_failed,
     )
 
 
-def failing_checks_for(
-    pr_number: int,
-    observe_check_runs: Callable[[int], Sequence[CheckRun]],
-) -> tuple[str, ...]:
-    """The names of *pr_number*'s concretely-failing checks, or ``()``.
-
-    Runs the injected check-run reader (the agent's ``_observe_pr_check_runs``,
-    which maps :meth:`~maestro.vcs.CodeHost.get_pr_failing_check_names` into
-    :class:`~maestro.ci_diagnosis.CheckRun`s) through the single CI-truth owner
-    :func:`~maestro.ci_diagnosis.failing_check_names`, so the names are deduped
-    and order-preserving. An empty read — a name-less aggregate rollup, or a
-    host that reported nothing — yields ``()`` and the caller keeps its
-    name-free text. Resolved lazily at the one site that renders the names, so
-    nothing is fetched unless that site actually fires. Pure with respect to the
-    host beyond the one injected read.
-    """
-    return failing_check_names(tuple(observe_check_runs(pr_number)))

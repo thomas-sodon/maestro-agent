@@ -143,7 +143,34 @@ def test_utc_stamp_round_trips_in_fixed_format() -> None:
 
 
 def test_registry_holds_only_the_gap_ledgers() -> None:
-    assert [t.name for t in GAP_TABLES] == ["gap_opens", "red_main_watch"]
+    assert [t.name for t in GAP_TABLES] == [
+        "gap_opens", "red_main_watch", "gap_build_notes",
+    ]
+
+
+def test_build_notes_table() -> None:
+    """The build-notes table is registered as a derived-content ledger only.
+
+    ``gap_store`` declares the table; the episode-scoped read lives in
+    ``evolution_fuel``, so no ``GapStore`` method queries or inserts it.
+    """
+    notes = next(t for t in GAP_TABLES if t.name == "gap_build_notes")
+    assert notes.holds_derived_content is True
+    assert notes.column_names == (
+        "id", "issue_number", "reply_id", "note", "untrusted_input", "created_at",
+    )
+    store = build_gap_store(_config(), connection=sqlite3.connect(":memory:"))
+    info = {
+        row["name"]: row
+        for row in store.connection.execute("PRAGMA table_info(gap_build_notes)")
+    }
+    assert info["untrusted_input"]["notnull"] == 1
+    assert info["untrusted_input"]["dflt_value"] is None
+    # No GapStore method reads or writes the table.
+    assert not any(
+        hasattr(store, name)
+        for name in ("build_notes", "record_build_note", "episode_build_notes")
+    )
 
 
 def test_real_registry_builds_in_memory() -> None:

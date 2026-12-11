@@ -36,6 +36,7 @@ def _plan(
     status: PlanStatus = "sliced",
     pr_url: str | None = None,
     failure_count: int = 0,
+    obsolete_reason: str | None = None,
 ) -> EvolutionPlan:
     return EvolutionPlan(
         plan_id=plan_id, title=f"Slice {phase_index}",
@@ -43,7 +44,8 @@ def _plan(
         proposed_changes=["change"], files_affected=["file.py"],
         expected_impact="better", status=status,
         parent_plan_id="prop", phase_index=phase_index, pr_url=pr_url,
-        failure_count=failure_count, created_at="2025-01-01T00:00:00Z",
+        failure_count=failure_count, obsolete_reason=obsolete_reason,
+        created_at="2025-01-01T00:00:00Z",
     )
 
 
@@ -111,15 +113,25 @@ async def test_advance_slice_rollouts_abandons_on_dead_head(
 ) -> None:
     agent = _agent(make_agent)
     budget = agent.config.max_implementation_attempts
-    _seed(agent, "s0", phase_index=0, status=dead, failure_count=budget)
+    reason = "Superseded by the merged cache layer" if dead == "obsolete" else None
+    _seed(
+        agent, "s0", phase_index=0, status=dead, failure_count=budget,
+        obsolete_reason=reason,
+    )
     _seed(agent, "s1", phase_index=1, status="sliced")
     _seed(agent, "s2", phase_index=2, status="sliced")
+    agent.journal.record_event = MagicMock()
 
     await agent._advance_slice_rollouts()
 
     assert _proposal_status(agent) == "abandoned"
     assert agent.memory.get_plan("s1").status == "obsolete"
     assert agent.memory.get_plan("s2").status == "obsolete"
+    milestone = agent.journal.record_event.call_args.kwargs["content"]
+    expected = f"ended {dead} without a PR"
+    if reason:
+        expected += f": {reason}"
+    assert milestone.endswith(expected)
 
 
 @pytest.mark.asyncio

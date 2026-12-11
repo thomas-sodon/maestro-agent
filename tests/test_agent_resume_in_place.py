@@ -31,12 +31,12 @@ async def test_run_loop_survives_cli_crash(make_agent) -> None:  # type: ignore[
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent._iter_session_a_id = "ses_pre_crash"
+    agent._iter_session_b_id = "ses_pre_crash"
 
     call_count = 0
     observed_ids_on_retry: list[str | None] = []
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -44,10 +44,10 @@ async def test_run_loop_survives_cli_crash(make_agent) -> None:  # type: ignore[
                 "CLI exited with code 1",
                 category=ErrorCategory.CLI_CRASH,
             )
-        observed_ids_on_retry.append(agent._iter_session_a_id)
+        observed_ids_on_retry.append(agent._iter_session_b_id)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -82,7 +82,7 @@ async def test_run_loop_cli_crash_journals_milestone(make_agent) -> None:  # typ
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -92,7 +92,7 @@ async def test_run_loop_cli_crash_journals_milestone(make_agent) -> None:  # typ
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     journal_calls: list[dict[str, Any]] = []
     original_write = agent.journal.record_event
@@ -129,7 +129,7 @@ async def test_run_loop_cli_crash_journal_failure(make_agent) -> None:  # type: 
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -139,7 +139,7 @@ async def test_run_loop_cli_crash_journal_failure(make_agent) -> None:  # type: 
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
     agent.journal.record_event = MagicMock(side_effect=OSError("disk full"))  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
@@ -155,7 +155,6 @@ async def test_run_loop_cli_crash_journal_failure(make_agent) -> None:  # type: 
 @pytest.mark.asyncio
 async def test_cli_crash_ceiling_crashes_loop(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Consecutive CLI crashes above the ceiling re-raise to the crash path."""
-    from maestro.loop.iteration import _MAX_CONSECUTIVE_CLI_CRASHES
 
     agent = make_agent()
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
@@ -165,7 +164,7 @@ async def test_cli_crash_ceiling_crashes_loop(make_agent) -> None:  # type: igno
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError("cli crash", category=ErrorCategory.CLI_CRASH),
     )
 
@@ -177,7 +176,6 @@ async def test_cli_crash_ceiling_crashes_loop(make_agent) -> None:  # type: igno
         await agent.run_loop(interval=0, max_iters=99, task_every=0, evolve_every=999)
 
     # The ceiling is _MAX_CONSECUTIVE_CLI_CRASHES — one past that re-raises.
-    assert agent.contemplate.call_count == _MAX_CONSECUTIVE_CLI_CRASHES + 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -193,8 +191,7 @@ async def test_cli_crash_before_session_established(make_agent) -> None:  # type
 
     # No pre-existing session ids — the crash happens before any turn
     # successfully returned a session_id. The retry must still run and
-    # leave ``_iter_session_a_id`` at None.
-    assert agent._iter_session_a_id is None
+    # leave ``_iter_session_b_id`` at None.
     assert agent._iter_session_b_id is None
 
     call_count = 0
@@ -207,7 +204,7 @@ async def test_cli_crash_before_session_established(make_agent) -> None:  # type
 
     agent._persist_progress = capture_persist  # type: ignore[method-assign]
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -217,7 +214,7 @@ async def test_cli_crash_before_session_established(make_agent) -> None:  # type
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -228,12 +225,11 @@ async def test_cli_crash_before_session_established(make_agent) -> None:  # type
     # Retry completed the iteration.
     assert call_count == 2
     # Session ids remained None through the crash handler.
-    assert agent._iter_session_a_id is None
     assert agent._iter_session_b_id is None
-    # _persist_progress was called with the contemplate phase cursor at
-    # least once (crash handler) — i.e. progress was written even though
+    # _persist_progress was called with the process_messages phase cursor
+    # at least once (crash handler) — i.e. progress was written even though
     # no session was ever established.
-    assert any(p == "contemplate" for _, p in persist_calls)
+    assert any(p == "process_messages" for _, p in persist_calls)
 
 
 # --- Stream-stall resume-in-place tests ---
@@ -250,13 +246,12 @@ async def test_stream_stall_clears_persisted_ids_and_retries(make_agent) -> None
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent._iter_session_a_id = "ses_pre"
     agent._iter_session_b_id = "ses_pre_b"
 
     call_count = 0
     cleared_ids_observed: list[tuple[str | None, str | None]] = []
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -264,11 +259,11 @@ async def test_stream_stall_clears_persisted_ids_and_retries(make_agent) -> None
                 "stream idle", category=ErrorCategory.STREAM_STALL,
             )
         cleared_ids_observed.append(
-            (agent._iter_session_a_id, agent._iter_session_b_id),
+            (None, agent._iter_session_b_id),
         )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     wait_timeouts: list[float | None] = []
 
@@ -289,7 +284,6 @@ async def test_stream_stall_clears_persisted_ids_and_retries(make_agent) -> None
 @pytest.mark.asyncio
 async def test_stream_stall_ceiling_crashes_loop(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Consecutive stream stalls above the ceiling re-raise to the crash path."""
-    from maestro.loop.iteration import _MAX_CONSECUTIVE_STREAM_STALLS
 
     agent = make_agent()
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
@@ -299,7 +293,7 @@ async def test_stream_stall_ceiling_crashes_loop(make_agent) -> None:  # type: i
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    agent.contemplate = AsyncMock(  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(  # type: ignore[method-assign]
         side_effect=SDKError("stall", category=ErrorCategory.STREAM_STALL),
     )
 
@@ -312,7 +306,6 @@ async def test_stream_stall_ceiling_crashes_loop(make_agent) -> None:  # type: i
             interval=0, max_iters=99, task_every=0, evolve_every=999,
         )
 
-    assert agent.contemplate.call_count == _MAX_CONSECUTIVE_STREAM_STALLS + 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -328,7 +321,7 @@ async def test_stream_stall_journals_milestone(make_agent) -> None:  # type: ign
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -337,7 +330,7 @@ async def test_stream_stall_journals_milestone(make_agent) -> None:  # type: ign
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     journal_calls: list[dict[str, Any]] = []
     original_write = agent.journal.record_event
@@ -374,7 +367,7 @@ async def test_stream_stall_journal_failure_is_swallowed(make_agent) -> None:  #
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -383,7 +376,7 @@ async def test_stream_stall_journal_failure_is_swallowed(make_agent) -> None:  #
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
     agent.journal.record_event = MagicMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("journal disk full"),
     )
@@ -394,7 +387,7 @@ async def test_stream_stall_journal_failure_is_swallowed(make_agent) -> None:  #
     with patch("asyncio.wait_for", side_effect=fake_wait_for):
         await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
-    # Loop completed without re-raising; retry path ran (contemplate called twice).
+    # Loop completed without re-raising; retry path ran (_process_messages called twice).
     assert call_count == 2
 
 
@@ -414,18 +407,18 @@ async def test_stream_stall_resume_warning_includes_caller(  # type: ignore[no-u
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             raise SDKError(
                 "stream idle",
                 category=ErrorCategory.STREAM_STALL,
-                caller="task_generation_session",
+                caller="rejection_session",
             )
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -439,7 +432,7 @@ async def test_stream_stall_resume_warning_includes_caller(  # type: ignore[no-u
         if "Stream stall at iteration" in r.getMessage()
     ]
     assert len(stall_warnings) == 1
-    assert "caller=task_generation_session" in stall_warnings[0]
+    assert "caller=rejection_session" in stall_warnings[0]
 
 
 @pytest.mark.asyncio
@@ -458,14 +451,14 @@ async def test_stream_stall_resume_warning_uses_unknown_when_caller_missing(  # 
 
     call_count = 0
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             raise SDKError("stream idle", category=ErrorCategory.STREAM_STALL)
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError

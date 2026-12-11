@@ -24,7 +24,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro.cli import _build_agent_tools
 from maestro.config import Config
 from maestro.consciousness import Consciousness
 from maestro.evolution import EvolutionEngine
@@ -33,8 +32,6 @@ from maestro.issues import IssueTracker
 from maestro.journal import Journal
 from maestro.memory import EvolutionPlan, Memory
 from maestro.notifications.base import NullNotifier
-from maestro.reflection_retrieval import REFLECTION_SESSION_MAX_TURNS
-from maestro.sdk import QueryOptions
 from maestro.tool_gating import task_gate_from_hooks
 from maestro.vcs import evolution_branch
 from tests.conftest import MockQueryResult, arm_entry_clean_tree
@@ -42,97 +39,10 @@ from tests.support.gap_fuel import GAP
 
 FAKE_DIR = Path("/fake/sessions")
 
-# The read-only qualified names the bounded reflection surface grants,
-# in registry-insertion order (journal, self_awareness, memory, issues,
-# diagnostics) — the wire shape the active contemplation session exposes.
-_EXPECTED_REFLECTION_TOOLS = [
-    "mcp__journal__read_journal",
-    "mcp__journal__search_journal",
-    "mcp__self_awareness__read_self_model",
-    "mcp__memory__read_task_history",
-    "mcp__memory__read_evolution_plans",
-    "mcp__issues__list_open_issues",
-    "mcp__diagnostics__get_diagnostic_snapshot",
-    "mcp__diagnostics__get_recent_errors",
-    "mcp__diagnostics__is_diagnostics_noteworthy",
-]
-
-
-def _mock_agent_tools() -> dict[str, object]:
-    """The introspection registry over all-``MagicMock`` collaborators.
-
-    Mirrors ``cli._build_agent``'s ``_build_agent_tools`` call so
-    ``_build_contemplation_session_options`` materialises the real wire shape.
-    """
-    return _build_agent_tools(
-        journal=MagicMock(),
-        consciousness=MagicMock(),
-        memory=MagicMock(),
-        issue_tracker=MagicMock(),
-    )
-
-
 def _fake_session() -> MagicMock:
     """A stand-in for ``ClaudeSDKClient`` — any object is fine; only identity
     comparison matters because the real session is never invoked."""
     return MagicMock(name="ClaudeSDKClient")
-
-
-# ---------------------------------------------------------------------------
-# consciousness.introspect / update_self_model
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_introspect_session_path_uses_query_on_session(
-    mem_fs: dict[str, str],
-) -> None:
-    c = Consciousness(FAKE_DIR)
-    j = Journal(FAKE_DIR)
-    c.load_self_model()
-
-    sess = _fake_session()
-    with (
-        patch(
-            "maestro.consciousness.query_on_session",
-            new_callable=AsyncMock,
-        ) as mock_qos,
-        patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_q,
-    ):
-        mock_qos.return_value = MockQueryResult(response="session thought")
-        result = await c.introspect([], j, session=sess)
-
-    assert result == "session thought"
-    mock_qos.assert_awaited_once()
-    assert mock_qos.call_args.args[0] is sess
-    assert mock_qos.call_args.kwargs["caller"] == "introspect"
-    mock_q.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_update_self_model_session_path_drops_output_format(
-    mem_fs: dict[str, str],
-) -> None:
-    c = Consciousness(FAKE_DIR)
-    c.load_self_model()
-
-    sess = _fake_session()
-    update_json = json.dumps({"identity_statements": ["I exist"]})
-    with (
-        patch(
-            "maestro.consciousness.query_on_session",
-            new_callable=AsyncMock,
-        ) as mock_qos,
-        patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_q,
-    ):
-        mock_qos.return_value = MockQueryResult(response=update_json)
-        await c.update_self_model("reflection", session=sess)
-
-    mock_qos.assert_awaited_once()
-    # query_on_session only takes (client, prompt, caller) — no output_format
-    # parameter, guaranteeing session calls bypass constrained decoding.
-    assert "output_format" not in mock_qos.call_args.kwargs
-    mock_q.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -172,40 +82,6 @@ def _approved_plan() -> EvolutionPlan:
         status="approved",
         created_at="2026-01-01T00:00:00Z",
     )
-
-
-@pytest.mark.asyncio
-async def test_propose_plan_session_path_drops_output_format(
-    mem_fs: dict[str, str],
-) -> None:
-    e, _m, c, _j = _make_evolution(mem_fs)
-    c.load_self_model()
-
-    sess = _fake_session()
-    plan_json = json.dumps({
-        "title": "T",
-        "stage": "awakening",
-        "category": "capability",
-        "priority": "capability",
-        "rationale": "r",
-        "proposed_changes": ["a"],
-        "files_affected": ["f.py"],
-        "expected_impact": "i",
-        "issue_number": None,
-    })
-    with (
-        patch(
-            "maestro.evolution.query_on_session", new_callable=AsyncMock,
-        ) as mock_qos,
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
-    ):
-        mock_qos.return_value = MockQueryResult(response=plan_json)
-        plan = await e.propose_plan(gap=GAP, session=sess)
-
-    assert plan.title == "T"
-    mock_qos.assert_awaited_once()
-    assert "output_format" not in mock_qos.call_args.kwargs
-    mock_q.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -301,7 +177,7 @@ async def test_self_review_session_path_inserts_fence(
 
 
 # ---------------------------------------------------------------------------
-# agent._respond_to_messages / generate_task
+# agent._respond_to_messages
 # ---------------------------------------------------------------------------
 
 
@@ -328,39 +204,10 @@ async def test_respond_to_messages_session_path(make_agent) -> None:  # type: ig
     ):
         mock_qos.return_value = MockQueryResult(response="reply text")
         agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
-        await agent._respond_to_messages("thomas said hi", "I thought", session=sess)
+        await agent._respond_to_messages("thomas said hi", session=sess)
 
     mock_qos.assert_awaited_once()
     assert mock_qos.call_args.kwargs["caller"] == "respond_to_messages"
-    mock_q.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_generate_task_session_path(make_agent) -> None:  # type: ignore[no-untyped-def]
-    import json
-
-    agent = make_agent()
-
-    sess = _fake_session()
-    with (
-        patch(
-            "maestro.loop.task_generation.query_on_session", new_callable=AsyncMock,
-        ) as mock_qos,
-        patch("maestro.loop.task_generation.query", new_callable=AsyncMock) as mock_q,
-    ):
-        mock_qos.return_value = MockQueryResult(
-            response=json.dumps({
-                "prune": [], "edit": [],
-                "enqueue": [{"goal": "Do something."}],
-            }),
-        )
-        await agent.generate_task(session=sess)
-
-    queue = agent.task_queue.load()
-    assert len(queue) == 1
-    assert queue[0].goal == "Do something."
-    mock_qos.assert_awaited_once()
-    assert mock_qos.call_args.kwargs["caller"] == "generate_task"
     mock_q.assert_not_called()
 
 
@@ -369,433 +216,23 @@ async def test_generate_task_session_path(make_agent) -> None:  # type: ignore[n
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_run_loop_creates_session_a_when_enabled(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Session A is created in the contemplate phase when enable_session_reuse=True."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-
-    # The agent must pass session=session_a to contemplate for this test to
-    # be meaningful — capture it.
-    received_sessions: list[object] = []
-
-    async def _capture_contemplate(context="", session=None, iteration=0, diag_snapshot=None):  # type: ignore[no-untyped-def]
-        received_sessions.append(session)
-        return "reflection"
-
-    agent.contemplate = _capture_contemplate  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    fake_session = MagicMock()
-    fake_session.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = fake_session
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=0,
-            dream_every=0,
-        )
-
-    # Session A was created with the expected caller
-    assert mock_create.await_count >= 1
-    callers = [
-        c.kwargs["options"].caller for c in mock_create.call_args_list
-    ]
-    assert "contemplation_session" in callers
-    # contemplate received the real session object
-    assert fake_session in received_sessions
-    # Session A disconnected at iteration end (or earlier at phase boundary)
-    assert fake_session.disconnect.await_count >= 1
-
-
-@pytest.mark.asyncio
-async def test_run_loop_disconnects_session_a_before_implement_phase(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Session A is torn down before implement_approved_plans runs."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    disconnect_order: list[str] = []
-
-    fake_session = MagicMock()
-
-    async def _track_disconnect():  # type: ignore[no-untyped-def]
-        disconnect_order.append("a_disconnect")
-
-    fake_session.disconnect = _track_disconnect
-
-    async def _track_implement(**_kwargs):  # type: ignore[no-untyped-def]
-        disconnect_order.append("implement_phase")
-
-    agent._implement_approved_plans = _track_implement  # type: ignore[method-assign]
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = fake_session
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=0,
-            dream_every=0,
-        )
-
-    # Session A was disconnected before implement_approved_plans ran.
-    assert disconnect_order == ["a_disconnect", "implement_phase"]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_creates_session_d_in_generate_task_phase(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Session D (task-generation) is created in the generate_task phase
-    with effort=low and caller=task_generation_session — Session B is NOT
-    created in this phase."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-
-    received: list[object] = []
-
-    async def _gen(session=None):  # type: ignore[no-untyped-def]
-        received.append(session)
-        return (None, None)
-
-    agent.generate_task = _gen  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-    sess_d.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        # create_session is called twice per iteration (A, then D).
-        # Session B is NOT created because evolve_every=0.
-        mock_create.side_effect = [sess_a, sess_d]
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    callers_with_efforts = [
-        (c.kwargs["options"].caller, c.kwargs["options"].effort)
-        for c in mock_create.call_args_list
-    ]
-    assert ("task_generation_session", "low") in callers_with_efforts
-    # Session B is NOT created in the generate_task phase.
-    callers = [c[0] for c in callers_with_efforts]
-    assert "evolution_session" not in callers
-    assert sess_d in received
-    assert sess_d.disconnect.await_count >= 1
-
-
-@pytest.mark.asyncio
-async def test_run_loop_session_d_disconnected_before_run(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Session D is disconnected before agent.run() is invoked so it does
-    not idle through the run-scoped work that follows generate_task."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    from maestro.task_queue import QueuedTask
-
-    call_order: list[str] = []
-
-    async def _gen(session=None):  # type: ignore[no-untyped-def]
-        agent.task_queue.save([
-            QueuedTask(task_id="q", goal="do something useful"),
-        ])
-
-    agent.generate_task = _gen  # type: ignore[method-assign]
-
-    async def _run(  # type: ignore[no-untyped-def]
-        goal, context="", source="external", *,
-        linked_question=None, pr_branch=None, acceptance_criteria=None,
-        task_id=None, workspace_moment_id=None, workspace_item_ids=None,
-        defer_persist=False,
-    ):
-        call_order.append("run")
-
-    agent.run = _run  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-
-    async def _disconnect_d() -> None:
-        call_order.append("session_d_disconnect")
-
-    sess_d.disconnect = _disconnect_d
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.side_effect = [sess_a, sess_d]
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    # Session D is torn down before run_task fires.
-    assert call_order == ["session_d_disconnect", "run"]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_session_d_disconnect_failure_swallowed(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """If ``disconnect_session`` raises (a contract violation — it is
-    designed to never raise ``Exception`` — but defensively handled
-    anyway by the call site's ``except Exception:`` log-and-continue
-    branch), the loop logs and continues — the failure must not crash
-    the iteration. Pins the agent.py:4163 safety-net contract: even if
-    the helper somehow regresses to raise, run_loop survives."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-    sess_d.disconnect = AsyncMock()
-
-    raising_disconnect = AsyncMock(side_effect=RuntimeError("torn down"))
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create, patch(
-        "maestro.agent.disconnect_session", raising_disconnect,
-    ):
-        mock_create.side_effect = [sess_a, sess_d]
-        # Should complete cleanly despite the disconnect_session error.
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    # disconnect_session was attempted on session D (and possibly A)
-    # despite raising; the safety-net ``except Exception:`` at the
-    # task-session call site absorbed the RuntimeError.
-    assert any(
-        call_args.args and call_args.args[0] is sess_d
-        for call_args in raising_disconnect.await_args_list
-    )
-
-
-@pytest.mark.asyncio
-async def test_run_loop_session_d_skipped_when_session_reuse_disabled(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """When enable_session_reuse=False, the generate_task phase still runs
-    but no Session D is created and generate_task receives session=None."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = False  # explicit pin: prod default True; see make_agent fixture
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    received: list[object | None] = []
-
-    async def _gen(session=None):  # type: ignore[no-untyped-def]
-        received.append(session)
-        return (None, None)
-
-    agent.generate_task = _gen  # type: ignore[method-assign]
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    mock_create.assert_not_called()
-    assert received == [None]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_creates_session_b_in_evolve_phase_when_task_skipped(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Session B is created lazily in the evolve phase when the generate_task
-    phase was disabled (task_every=0) — exercises the fallback creation
-    branch."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-
-    received_evolve: list[object] = []
-
-    async def _evolve(_selection, session):  # type: ignore[no-untyped-def]
-        received_evolve.append(session)
-
-    agent._admitted_evolution_fuel = MagicMock(  # type: ignore[method-assign]
-        return_value=FuelSelection(selected=GAP),
-    )
-    agent._evolve_with_fuel = _evolve  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_b = MagicMock()
-    sess_b.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.side_effect = [sess_a, sess_b]
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=1,
-            dream_every=0,
-        )
-
-    callers = [c.kwargs["options"].caller for c in mock_create.call_args_list]
-    # Session B was created in the evolve phase (task phase was skipped).
-    assert "evolution_session" in callers
-    assert received_evolve == [sess_b]
-
-
-@pytest.mark.asyncio
-async def test_run_loop_session_b_opened_by_evolve(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Session B is created in the evolve phase. Session D (generate_task) is
-    a distinct, short-lived session — Session B is NOT reused by
-    generate_task. The zero-SDK dream phase opens no session."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-
-    received_tasks: list[object] = []
-    received_evolve: list[object] = []
-
-    async def _gen(session=None):  # type: ignore[no-untyped-def]
-        received_tasks.append(session)
-        return (None, None)
-
-    async def _evolve(_selection, session):  # type: ignore[no-untyped-def]
-        received_evolve.append(session)
-
-    agent.generate_task = _gen  # type: ignore[method-assign]
-    agent._admitted_evolution_fuel = MagicMock(  # type: ignore[method-assign]
-        return_value=FuelSelection(selected=GAP),
-    )
-    agent._evolve_with_fuel = _evolve  # type: ignore[method-assign]
-
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-    sess_d.disconnect = AsyncMock()
-    sess_b = MagicMock()
-    sess_b.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        # create_session is called three times per iteration: A
-        # (contemplation), D (task generation), B (evolution).
-        mock_create.side_effect = [sess_a, sess_d, sess_b]
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=1,
-            dream_every=1,
-        )
-
-    assert mock_create.await_count == 3
-    callers = [
-        c.kwargs["options"].caller for c in mock_create.call_args_list
-    ]
-    assert callers == [
-        "contemplation_session",
-        "task_generation_session",
-        "evolution_session",
-    ]
-    # generate_task got its own session, NOT Session B.
-    assert received_tasks == [sess_d]
-    assert sess_b not in received_tasks
-    # Evolve uses Session B.
-    assert received_evolve == [sess_b]
-
-
 def _single_use_loop_agent(make_agent):  # type: ignore[no-untyped-def]
-    """An agent with session reuse and the single-use evolution flag on."""
+    """An agent with session reuse on (evolution calls are always single-use)."""
     agent = make_agent()
     agent.config.enable_session_reuse = True
-    agent.config.sdk_single_use_evolution_calls_enabled = True
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     return agent
 
 
 @pytest.mark.asyncio
-async def test_run_loop_single_use_flag_never_opens_session_b(
+async def test_run_loop_never_opens_session_b(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """Proposal 139 step 4: with the flag on, evolve / curate run
+    """Proposal 139 step 4: evolve / curate run
     without slot B — no ``evolution_session`` or ``curate_session`` opens and
     each phase hands its caller ``session=None``."""
     from maestro.memory import EvolutionPlan
@@ -810,7 +247,6 @@ async def test_run_loop_single_use_flag_never_opens_session_b(
         return_value=FuelSelection(selected=GAP),
     )
     agent._evolve_with_fuel = _evolve  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     plan = EvolutionPlan(
         plan_id="p1", title="Stale", category="capability",
         rationale="why", proposed_changes=["c"],
@@ -820,35 +256,29 @@ async def test_run_loop_single_use_flag_never_opens_session_b(
     agent.memory.get_all_plans = MagicMock(return_value=[plan])  # type: ignore[method-assign]
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
 
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-    sess_d.disconnect = AsyncMock()
-
     with patch(
         "maestro.agent.create_session", new_callable=AsyncMock,
     ) as mock_create:
-        mock_create.side_effect = [sess_a, sess_d]
         await agent.run_loop(
             interval=0, max_iters=1, task_every=1, evolve_every=1,
             dream_every=1, curate_every=1, curate_enabled=True,
         )
 
     callers = [c.kwargs["options"].caller for c in mock_create.call_args_list]
-    assert callers == ["contemplation_session", "task_generation_session"]
+    assert callers == []
     assert received_evolve == [None]
     agent.evolution.curate_pending_plans.assert_awaited_once_with(
-        session=None, tree_reads=False,
+        tree_reads=False,
     )
     assert agent._session_b is None
 
 
 @pytest.mark.asyncio
-async def test_run_loop_single_use_flag_skips_session_b_when_task_skipped(
+async def test_run_loop_skips_session_b_when_task_skipped(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """With the task phase skipped, the evolve phase's fallback slot-B
-    creation is bypassed under the flag."""
+    creation is bypassed."""
     agent = _single_use_loop_agent(make_agent)
     received_evolve: list[object] = []
 
@@ -859,7 +289,6 @@ async def test_run_loop_single_use_flag_skips_session_b_when_task_skipped(
         return_value=FuelSelection(selected=GAP),
     )
     agent._evolve_with_fuel = _evolve  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
 
     sess_a = MagicMock()
     sess_a.disconnect = AsyncMock()
@@ -888,9 +317,7 @@ async def test_run_loop_disabled_no_sessions_created(make_agent) -> None:  # typ
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -906,49 +333,42 @@ async def test_run_loop_disabled_no_sessions_created(make_agent) -> None:  # typ
 
 
 @pytest.mark.asyncio
-async def test_smoke_mode_uses_session_reuse_when_enabled(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """When smoke=True and enable_session_reuse=True, the contemplation
-    session is created so the smoke iteration validates the same SDK code
-    path production runs. Smoke no longer forces effort overrides."""
+async def test_smoke_mode_opens_only_the_probe_session(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Under smoke the one session opened is the deploy probe's
+    (``smoke_probe``); contemplate's Session A is never built."""
     agent = make_agent()
     agent.config.enable_session_reuse = True
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-
-    received_sessions: list[object] = []
-
-    async def _capture_contemplate(context="", session=None, iteration=0, diag_snapshot=None):  # type: ignore[no-untyped-def]
-        received_sessions.append(session)
-        return "reflection"
-
-    agent.contemplate = _capture_contemplate  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     fake_session = MagicMock()
-    fake_session.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = fake_session
+    with (
+        patch(
+            "maestro.agent.create_session", new_callable=AsyncMock,
+            return_value=fake_session,
+        ) as mock_create,
+        patch(
+            "maestro.agent.query_on_session", new_callable=AsyncMock,
+            return_value=MockQueryResult(response="OK"),
+        ) as mock_qos,
+        patch(
+            "maestro.agent.disconnect_session", new_callable=AsyncMock,
+        ) as mock_dc,
+    ):
         await agent.run_loop(
             interval=0, max_iters=1, task_every=0, evolve_every=0,
             dream_every=0, smoke=True,
         )
 
-    # Smoke mode runs the contemplation session like production does.
-    assert mock_create.await_count == 1, (
-        f"create_session was called {mock_create.await_count} time(s) in smoke mode; "
-        "expected 1 — smoke must exercise the same session path as production"
-    )
-    assert received_sessions == [fake_session], (
-        f"contemplate received session={received_sessions}; expected [fake_session]"
-    )
+    assert mock_create.await_count == 1
+    assert mock_create.call_args.kwargs["options"].caller == "smoke_probe"
+    assert mock_qos.call_args.kwargs["caller"] == "smoke_probe"
+    mock_dc.assert_awaited_once_with(fake_session)
 
 
 # ---------------------------------------------------------------------------
@@ -1034,7 +454,7 @@ async def test_implement_plan_session_c_lifecycle(  # type: ignore[no-untyped-de
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C")
 
@@ -1104,7 +524,7 @@ async def test_implement_plan_session_c_default_no_long_context_options(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C-default")
 
@@ -1175,7 +595,7 @@ async def test_implement_plan_session_c_carries_action_gate_hooks(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C-gate")
 
@@ -1246,7 +666,7 @@ async def test_implement_plan_session_c_disallowed_tools_from_serena(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C-serena")
 
@@ -1309,7 +729,7 @@ async def test_implement_plan_session_c_long_context_options(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C-long")
 
@@ -1371,7 +791,7 @@ async def test_implement_plan_session_c_long_context_requires_both_flags(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-C-half")
 
@@ -1467,7 +887,7 @@ async def test_implement_plan_no_session_when_reuse_disabled(
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-noC")
 
@@ -1535,63 +955,28 @@ async def test_planner_replan_session_path() -> None:
 
 
 # ---------------------------------------------------------------------------
-# agent._distill_findings — session path
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_distill_findings_session_path(make_agent) -> None:  # type: ignore[no-untyped-def]
-    from maestro.memory import PlanStep
-
-    agent = make_agent()
-    steps = [PlanStep(step_id="s1", description="d", status="done", result="ok")]
-    sess = _fake_session()
-    with (
-        patch(
-            "maestro.agent.query_on_session", new_callable=AsyncMock,
-        ) as mock_qos,
-        patch("maestro.agent.query", new_callable=AsyncMock) as mock_q,
-    ):
-        mock_qos.return_value = MockQueryResult(response="distilled.")
-        out = await agent._distill_findings(
-            "goal", steps, "success", session=sess,
-        )
-
-    assert out == "distilled."
-    mock_qos.assert_awaited_once()
-    assert mock_qos.call_args.kwargs["caller"] == "distill_findings"
-    mock_q.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
 # run() — run-scoped session lifecycle
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_run_creates_run_session_and_threads_through(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """run() opens one ClaudeSDKClient and threads it through planner.decompose
-    and _distill_findings; the same session is disconnected in finally."""
+    """run() opens one ClaudeSDKClient and threads it through planner.decompose;
+    the same session is disconnected in finally."""
     agent = make_agent()
     agent.config.enable_session_reuse = True
 
     received_decompose: list[object] = []
-    received_distill: list[object] = []
 
-    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False, workspace_moment=""):  # type: ignore[no-untyped-def]
+    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False):  # type: ignore[no-untyped-def]
         from maestro.memory import PlanStep
         received_decompose.append(session)
         return [PlanStep(step_id="s1", description="step")]
-
-    async def _distill(goal, steps, outcome, session=None):  # type: ignore[no-untyped-def]
-        received_distill.append(session)
-        return "findings"
 
     fake_session = MagicMock(name="run_session")
     fake_session.disconnect = AsyncMock()
 
     agent.planner.decompose = _decompose  # type: ignore[method-assign]
-    agent._distill_findings = _distill  # type: ignore[method-assign]
     agent.executor.execute = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(success=True, output="ok", error=None),
     )
@@ -1606,30 +991,24 @@ async def test_run_creates_run_session_and_threads_through(make_agent) -> None: 
     mock_create.assert_awaited_once()
     assert mock_create.call_args.kwargs["options"].caller == "run_session"
     assert received_decompose == [fake_session]
-    assert received_distill == [fake_session]
     fake_session.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_run_no_session_when_reuse_disabled(make_agent) -> None:  # type: ignore[no-untyped-def]
     """When enable_session_reuse=False, run() makes no session and threads None
-    through decompose/distill."""
+    through decompose."""
     agent = make_agent()
     agent.config.enable_session_reuse = False  # explicit pin: prod default True; see make_agent fixture
 
     received: list[object] = []
 
-    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False, workspace_moment=""):  # type: ignore[no-untyped-def]
+    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False):  # type: ignore[no-untyped-def]
         from maestro.memory import PlanStep
         received.append(session)
         return [PlanStep(step_id="s1", description="step")]
 
-    async def _distill(goal, steps, outcome, session=None):  # type: ignore[no-untyped-def]
-        received.append(session)
-        return None
-
     agent.planner.decompose = _decompose  # type: ignore[method-assign]
-    agent._distill_findings = _distill  # type: ignore[method-assign]
     agent.executor.execute = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(success=True, output="ok", error=None),
     )
@@ -1640,7 +1019,7 @@ async def test_run_no_session_when_reuse_disabled(make_agent) -> None:  # type: 
         await agent.run("Test goal")
 
     mock_create.assert_not_called()
-    assert received == [None, None]
+    assert received == [None]
 
 
 @pytest.mark.asyncio
@@ -1681,227 +1060,12 @@ async def test_run_disconnects_session_on_exception(make_agent) -> None:  # type
 
 
 @pytest.mark.asyncio
-async def test_session_a_contemplate_gates_tools(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Session A (contemplate) passes ``tools=[]`` to create_session."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
+async def test_respond_to_messages_reply_uses_own_low_effort_session(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Invariant: message replies run on their own low-effort session.
 
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = sess_a
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=0,
-            dream_every=0,
-        )
-
-    contemplation_calls = [
-        c for c in mock_create.call_args_list
-        if c.kwargs["options"].caller == "contemplation_session"
-    ]
-    assert contemplation_calls, "contemplation_session create_session call missing"
-    for call in contemplation_calls:
-        assert call.kwargs["options"].tools == [], (
-            f"contemplation_session must pass tools=[]; got "
-            f"{call.kwargs['options'].tools!r}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# _build_contemplation_session_options — grounded reflection (proposal 132).
-# The slot-A options gain the bounded read-only tool surface only when the flag
-# is on, the registry is present, and the loop is not budget-throttled.
-# ---------------------------------------------------------------------------
-
-
-def test_contemplation_options_tool_free_when_flag_off(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag off (the shipped default): byte-identical tool-free options."""
-    agent = make_agent()
-    agent._agent_tools = _mock_agent_tools()  # present, but flag is off
-
-    opts = agent._build_contemplation_session_options()
-
-    assert opts.caller == "contemplation_session"
-    assert opts.tools == []
-    assert opts.allowed_tools is None
-    assert opts.mcp_servers is None
-    assert opts.max_turns is None
-
-
-def test_contemplation_options_grant_bounded_tools_when_flag_on(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag on + registry + no throttle: the allowlisted read-only tools are granted."""
-    agent = make_agent()
-    agent.config.grounded_reflection_enabled = True
-    agent._agent_tools = _mock_agent_tools()
-
-    opts = agent._build_contemplation_session_options()
-
-    assert opts.caller == "contemplation_session"
-    # ``tools=[]`` in both branches: only --tools "" disables the built-in set;
-    # the MCP servers ride --mcp-config and are admitted by --allowedTools.
-    assert opts.tools == []
-    assert opts.allowed_tools == _EXPECTED_REFLECTION_TOOLS
-    assert opts.mcp_servers is not None
-    assert set(opts.mcp_servers.keys()) == {
-        "journal",
-        "self_awareness",
-        "memory",
-        "issues",
-        "diagnostics",
-    }
-    assert opts.max_turns == REFLECTION_SESSION_MAX_TURNS
-
-
-def test_contemplation_options_tool_free_under_budget_throttle(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag on + registry but budget-throttled: byte-identical to flag-off.
-
-    The most expensive phase is never widened with tools while the loop
-    deliberately slows.
-    """
-    agent = make_agent()
-    agent.config.grounded_reflection_enabled = True
-    agent._agent_tools = _mock_agent_tools()
-    agent._budget_throttle_entered_at = "2026-01-01T00:00:00+00:00"
-    assert agent.budget_throttle_active is True
-
-    opts = agent._build_contemplation_session_options()
-
-    assert opts.tools == []
-    assert opts.allowed_tools is None
-    assert opts.mcp_servers is None
-    assert opts.max_turns is None
-
-
-def test_contemplation_options_tool_free_when_no_registry(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag on but no registry supplied (a construction that omitted it): tool-free."""
-    agent = make_agent()
-    agent.config.grounded_reflection_enabled = True
-    assert agent._agent_tools is None
-
-    opts = agent._build_contemplation_session_options()
-
-    assert opts.tools == []
-    assert opts.allowed_tools is None
-    assert opts.mcp_servers is None
-    assert opts.max_turns is None
-
-
-def test_grounded_reflection_active_predicate(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """The single flag+registry+throttle predicate gating the tool grant."""
-    agent = make_agent()
-    # Flag off + no registry.
-    assert agent._grounded_reflection_active() is False
-    # Flag on but no registry.
-    agent.config.grounded_reflection_enabled = True
-    assert agent._grounded_reflection_active() is False
-    # Flag on + registry.
-    agent._agent_tools = _mock_agent_tools()
-    assert agent._grounded_reflection_active() is True
-    # Flag on + registry but throttled.
-    agent._budget_throttle_entered_at = "2026-01-01T00:00:00+00:00"
-    assert agent._grounded_reflection_active() is False
-
-
-@pytest.mark.asyncio
-async def test_respond_to_messages_phase_does_not_build_session_a(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """The ``respond_to_messages`` phase must NOT build (or rebuild) the
-    high-effort contemplation Session A for the reply.
-
-    Fix #1239 routes the message reply through the ``effort="low"`` off-session
-    path, so only ``contemplate`` builds a ``contemplation_session`` per
-    iteration — the respond phase builds none and invokes
-    ``_respond_to_messages`` with no session. (This test formerly asserted the
-    respond-phase Session-A *rebuild* passed ``tools=[]``; that rebuild no
-    longer exists, so it now guards the inverse: no rebuild happens.)"""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    # A pending message forces the respond_to_messages phase to run.
-    async def _drain() -> str:
-        agent._iter_reply_context = "[Q] are you awake?"
-        return "[Q] are you awake?"
-
-    agent._process_messages = AsyncMock(side_effect=_drain)  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
-    agent._respond_to_messages = AsyncMock()  # type: ignore[method-assign]
-
-    # Count ``contemplation_session`` builds across the iteration. After #1239
-    # only ``contemplate`` builds one; the respond phase must build none.
-    contemplation_builds: list[QueryOptions] = []
-    original_helper = agent._get_or_create_session
-
-    async def _counting_helper(*, slot, existing, options, system):  # type: ignore[no-untyped-def]
-        if options.caller == "contemplation_session":
-            contemplation_builds.append(options)
-        return await original_helper(
-            slot=slot, existing=existing, options=options, system=system,
-        )
-
-    agent._get_or_create_session = _counting_helper  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = sess_a
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=0, evolve_every=0,
-            dream_every=0,
-        )
-
-    # Exactly one contemplation-session build (contemplate); the respond phase
-    # adds none. Pre-#1239 the respond phase rebuilt Session A, yielding 2.
-    assert len(contemplation_builds) == 1, (
-        "respond_to_messages must not build a contemplation Session A for the "
-        f"reply; expected exactly 1 build (contemplate), got "
-        f"{len(contemplation_builds)}"
-    )
-    assert contemplation_builds[0].tools == []
-    # The reply was issued off-session — no Session A handle threaded in.
-    assert agent._respond_to_messages.await_count == 1
-    respond_call = agent._respond_to_messages.await_args
-    assert respond_call.kwargs.get("session") is None
-    # ``_respond_to_messages(message_context, reflection)`` — two positional
-    # args, no third ``session`` positional either.
-    assert len(respond_call.args) <= 2
-
-
-@pytest.mark.asyncio
-async def test_respond_to_messages_reply_uses_low_effort_not_session_a(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Invariant: message replies never run on the high-effort contemplation
-    session.
-
-    The ``respond_to_messages`` phase must generate Thomas's reply at
-    ``effort="low"`` (the SDK effort catalogue in docs/sdk-internals.md lists
-    ``respond_to_messages`` as a low-effort caller), NOT by piggybacking on the
-    live ``effort="high"`` / 128K-thinking Session A that ``contemplate`` leaves
-    alive. Drives one loop iteration with a real Session A present and one
-    pending message, and asserts the reply's SDK call is the low-effort one-shot
-    ``query`` — never ``query_on_session`` on Session A. Regression for #1239:
-    the pre-fix tree issued the reply via ``query_on_session`` on the
-    high-effort Session A, so the first assertion failed."""
+    The phase opens its own low-effort tool-free ``respond_session`` on the
+    ``messages`` phase (proposal 169 Step 8) and the reply turn rides it —
+    never a shared iteration session (#1239)."""
     from maestro.messaging import Message, MessageStore
 
     agent = make_agent()
@@ -1919,30 +1083,33 @@ async def test_respond_to_messages_reply_uses_low_effort_not_session_a(make_agen
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    # ``contemplate`` is stubbed so it issues no SDK calls, but the phase still
-    # builds a real (patched) Session A that the respond phase could otherwise
-    # piggyback on.
-    agent.contemplate = AsyncMock(return_value="a reflection")  # type: ignore[method-assign]
+    # ``_process_messages`` is stubbed to drain one question into the reply
+    # context, so the respond phase has something to answer.
     async def _drain() -> str:
         agent._iter_reply_context = "[Q] are you awake?"
+        agent._iter_reply_to_id = "m1"
         return "[Q] are you awake?"
 
     agent._process_messages = AsyncMock(side_effect=_drain)  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.notifier.notify = AsyncMock()  # type: ignore[method-assign]
 
-    sess_a = MagicMock(name="Session A (high effort)")
-    sess_a.disconnect = AsyncMock()
+    sessions: dict[str, MagicMock] = {}
+
+    async def _create(*_a, **kwargs):  # type: ignore[no-untyped-def]
+        sess = MagicMock(name=kwargs["options"].caller)
+        sess.disconnect = AsyncMock()
+        sessions[kwargs["options"].caller] = sess
+        return sess
 
     with (
-        patch("maestro.agent.create_session", new_callable=AsyncMock) as mock_create,
+        patch("maestro.agent.create_session", side_effect=_create) as mock_create,
         patch("maestro.agent.query_on_session", new_callable=AsyncMock) as mock_qos,
         patch("maestro.agent.query", new_callable=AsyncMock) as mock_q,
+        patch("maestro.agent.disconnect_session", new_callable=AsyncMock) as mock_dc,
     ):
-        mock_create.return_value = sess_a
         mock_qos.return_value = MockQueryResult(response="reply via session")
         mock_q.return_value = MockQueryResult(response="reply text")
         await agent.run_loop(
@@ -1950,52 +1117,44 @@ async def test_respond_to_messages_reply_uses_low_effort_not_session_a(make_agen
             dream_every=0,
         )
 
-    # The reply must NOT ride any session — least of all the high-effort
-    # Session A: no ``query_on_session`` call may carry the respond caller.
-    respond_on_session = [
+    # The reply rides its own low-effort ``respond_session`` (phase
+    # ``messages``).
+    respond_opens = [
+        c for c in mock_create.call_args_list
+        if c.kwargs["options"].caller == "respond_session"
+    ]
+    assert len(respond_opens) == 1
+    assert respond_opens[0].kwargs["phase"] == "messages"
+    assert respond_opens[0].kwargs["options"].tools == []
+    respond_turns = [
         c for c in mock_qos.call_args_list
         if c.kwargs.get("caller") == "respond_to_messages"
     ]
-    assert respond_on_session == [], (
-        "message reply must not run on the high-effort contemplation session; "
-        f"found {len(respond_on_session)} query_on_session call(s) with "
-        "caller='respond_to_messages'"
-    )
-
-    # The reply must go through the low-effort one-shot ``query`` path (the
-    # caller name lives on the ``options`` object there).
-    respond_oneshot = [
-        c for c in mock_q.call_args_list
-        if getattr(c.kwargs.get("options"), "caller", None) == "respond_to_messages"
+    assert len(respond_turns) == 1
+    assert respond_turns[0].args[0] is sessions["respond_session"]
+    mock_q.assert_not_called()
+    mock_dc.assert_any_await(sessions["respond_session"])
+    # The saved reply threads ``reply_to`` to the question it answers.
+    saved = [
+        m for m in agent.message_store.get_recent(10) if m.sender == "maestro"
     ]
-    assert len(respond_oneshot) == 1, (
-        "expected exactly one low-effort one-shot reply query; got "
-        f"{len(respond_oneshot)}"
-    )
-    assert respond_oneshot[0].kwargs["options"].effort == "low"
-    # #1239 dropped Session A reuse but must NOT change which provider serves
-    # the reply: the one-shot still routes ``phase="contemplation"`` so a
-    # ``[sdk] contemplation_provider`` override reaches it, not the active
-    # fallback.
-    assert respond_oneshot[0].kwargs.get("phase") == "contemplation"
+    assert saved[-1].reply_to == "m1"
 
 
 @pytest.mark.asyncio
-async def test_session_b_evolve_gates_tools(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Session B (evolve) passes ``tools=[]`` to create_session."""
+async def test_evolve_opens_no_evolution_session(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Evolve opens no slot-B ``evolution_session`` at all."""
     agent = make_agent()
     agent.config.enable_session_reuse = True
 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._admitted_evolution_fuel = MagicMock(  # type: ignore[method-assign]
         return_value=FuelSelection(selected=GAP),
     )
     agent._evolve_with_fuel = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     sess_a = MagicMock()
@@ -2016,53 +1175,8 @@ async def test_session_b_evolve_gates_tools(make_agent) -> None:  # type: ignore
         c for c in mock_create.call_args_list
         if c.kwargs["options"].caller == "evolution_session"
     ]
-    assert evolution_calls, "evolution_session create_session call missing"
-    for call in evolution_calls:
-        assert call.kwargs["options"].tools == [], (
-            f"evolution_session must pass tools=[]; got "
-            f"{call.kwargs['options'].tools!r}"
-        )
-
-
-@pytest.mark.asyncio
-async def test_session_d_generate_task_gates_tools(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Session D (generate_task) passes ``tools=[]`` to create_session."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    sess_a = MagicMock()
-    sess_a.disconnect = AsyncMock()
-    sess_d = MagicMock()
-    sess_d.disconnect = AsyncMock()
-
-    with patch(
-        "maestro.agent.create_session", new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.side_effect = [sess_a, sess_d]
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    task_calls = [
-        c for c in mock_create.call_args_list
-        if c.kwargs["options"].caller == "task_generation_session"
-    ]
-    assert task_calls, "task_generation_session create_session call missing"
-    for call in task_calls:
-        assert call.kwargs["options"].tools == [], (
-            f"task_generation_session must pass tools=[]; got "
-            f"{call.kwargs['options'].tools!r}"
-        )
+    # Proposal 161 step 4: evolve never opens slot B.
+    assert evolution_calls == []
 
 
 @pytest.mark.asyncio
@@ -2072,15 +1186,11 @@ async def test_run_session_gates_tools(make_agent) -> None:  # type: ignore[no-u
     agent = make_agent()
     agent.config.enable_session_reuse = True
 
-    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False, workspace_moment=""):  # type: ignore[no-untyped-def]
+    async def _decompose(goal, identity_context, context="", session=None, *, require_claude_md_update=False):  # type: ignore[no-untyped-def]
         from maestro.memory import PlanStep
         return [PlanStep(step_id="s1", description="step")]
 
-    async def _distill(goal, steps, outcome, session=None):  # type: ignore[no-untyped-def]
-        return "findings"
-
     agent.planner.decompose = _decompose  # type: ignore[method-assign]
-    agent._distill_findings = _distill  # type: ignore[method-assign]
     agent.executor.execute = AsyncMock(  # type: ignore[method-assign]
         return_value=MagicMock(success=True, output="ok", error=None),
     )
@@ -2149,7 +1259,7 @@ async def test_session_c_keeps_tool_allowlist(make_agent) -> None:  # type: igno
         patch.object(agent.contributions, "get_current_head", return_value="abc"),
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-tools")
 
@@ -2200,10 +1310,8 @@ async def test_run_loop_rejection_session_in_check_merged_plans(
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     plan = EvolutionPlan(
@@ -2257,66 +1365,6 @@ async def test_run_loop_rejection_session_in_check_merged_plans(
 
 
 @pytest.mark.asyncio
-async def test_run_loop_review_session_in_review_artifacts(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """``review_artifacts`` opens an ``artifact_review_session`` when the
-    candidate list is non-empty and ``enable_session_reuse=True``; a
-    raising ``disconnect_session`` is swallowed."""
-    agent = make_agent()
-    agent.config.enable_session_reuse = True
-    agent.config.artifact_review_enabled = True
-
-    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
-    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
-    agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
-    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
-    agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
-    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
-
-    received_callers: list[str] = []
-    received_review_session: list[object] = []
-
-    async def _create(*args, **kwargs):  # type: ignore[no-untyped-def]
-        options = kwargs.get("options")
-        if options is None and len(args) >= 2:
-            options = args[1]
-        received_callers.append(options.caller)
-        sess = MagicMock(name=f"sess-{options.caller}")
-        sess.disconnect = AsyncMock()
-        return sess
-
-    raising_disconnect = AsyncMock(side_effect=RuntimeError("review dc boom"))
-
-    with (
-        patch("maestro.agent.create_session", side_effect=_create),
-        patch("maestro.agent.disconnect_session", raising_disconnect),
-        patch("maestro.artifact_review.ArtifactReviewer") as mock_reviewer_cls,
-    ):
-        reviewer = MagicMock()
-        reviewer.backfill = AsyncMock()
-        reviewer.select_candidates = MagicMock(return_value=["c1"])
-
-        async def _review(candidates, *, budget_throttle_active, session):  # type: ignore[no-untyped-def]
-            received_review_session.append(session)
-
-        reviewer.review = _review
-        mock_reviewer_cls.return_value = reviewer
-
-        await agent.run_loop(
-            interval=0, max_iters=1, task_every=1, evolve_every=0,
-            dream_every=0,
-        )
-
-    assert "artifact_review_session" in received_callers
-    # The created session was threaded through to ``reviewer.review``.
-    assert received_review_session and received_review_session[0] is not None
-    assert raising_disconnect.await_count >= 1
-
-
-@pytest.mark.asyncio
 async def test_run_loop_process_rejected_session_swallows_disconnect_failure(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
@@ -2329,10 +1377,8 @@ async def test_run_loop_process_rejected_session_swallows_disconnect_failure(
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="r")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.generate_task = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     plan = EvolutionPlan(
@@ -2357,11 +1403,9 @@ async def test_run_loop_process_rejected_session_swallows_disconnect_failure(
 
     real_process_rejected = agent._process_rejected_plans
 
-    async def _wrapped_process(session=None, self_model_session=None):  # type: ignore[no-untyped-def]
+    async def _wrapped_process(session=None):  # type: ignore[no-untyped-def]
         process_rejected_session_seen.append(session)
-        await real_process_rejected(
-            session=session, self_model_session=self_model_session,
-        )
+        await real_process_rejected(session=session)
 
     agent._process_rejected_plans = _wrapped_process  # type: ignore[method-assign]
 
@@ -2422,8 +1466,7 @@ async def test_replan_for_scope_sessionless_routes_implementation_phase(make_age
 async def test_propose_plan_chain_sessionless_routes_evolution_phase(
     mem_fs: dict[str, str],
 ) -> None:
-    """``_slice_scope_rejected_plan`` reaches ``propose_plan_chain`` with no
-    session; the fallback must follow the evolution route Session B uses."""
+    """A sessionless ``propose_plan_chain`` call (*session* is ``None``); the fallback must follow the evolution route every single-use evolution call uses."""
     e, _, _, _ = _make_evolution(mem_fs)
     plan_json = json.dumps({
         "multi_pr": False,
@@ -2436,11 +1479,18 @@ async def test_propose_plan_chain_sessionless_routes_evolution_phase(
         "files_affected": ["maestro/foo.py"],
         "expected_impact": "Forward",
     })
-    q_mock = AsyncMock(return_value=MockQueryResult(response=plan_json))
-    with patch("maestro.evolution.query", q_mock):
+    create = AsyncMock(return_value=_fake_session())
+    with (
+        patch("maestro.call_policy.create_session", create),
+        patch(
+            "maestro.call_policy.query_on_session",
+            AsyncMock(return_value=MockQueryResult(response=plan_json)),
+        ),
+        patch("maestro.call_policy.disconnect_session", AsyncMock()),
+    ):
         await e.propose_plan_chain("some reflection")
 
-    assert q_mock.await_args.kwargs.get("phase") == "evolution"
+    assert create.await_args.kwargs.get("phase") == "evolution"
 
 
 # Functions whose fallback ``query`` runs sessionless in every config — reuse
@@ -2450,7 +1500,6 @@ async def test_propose_plan_chain_sessionless_routes_evolution_phase(
 # discover a newly added always-sessionless call.
 _ALWAYS_SESSIONLESS_QUERY_SITES = [
     ("maestro/loop/implementation.py", "_replan_for_scope", "implementation"),
-    ("maestro/evolution.py", "propose_plan_chain", "evolution"),
 ]
 
 

@@ -109,3 +109,10 @@ def test_exit_status_phrase_excludes_step1_preflight_wording() -> None:
     # The bare substring the scoped phrase replaces would have matched step 1's
     # unrelated preflight wording — the collision this scoping fixes.
     assert "exits non-zero" in step1_preflight
+
+
+def test_trailers_come_from_args_or_session() -> None:
+    doc = _COMMIT_PUSH_DOC.read_text(encoding="utf-8")
+    assert "--trailers-file=<path>" in doc
+    assert "else the session's attribution" in doc
+    assert "Co-Authored-By: Claude" not in doc

@@ -11,8 +11,8 @@ membership data the *gate* half consults and ``pr_remediation.py`` holds the
 :data:`REGISTERED_PHASE_NAMES` now covers *every* ``_LOOP_PHASES`` member: each
 one's runner is a named ``MaestroAgent._phase_*`` method, so the inline ladder
 is gone and the dispatch is one ``self._phase_runners[phase](...)`` call. The
-persistent-session phases (``contemplate`` / ``evolve`` / ``curate_pending_plans`` share
-the promoted ``self._session_a`` / ``self._session_b`` instance attributes) are
+persistent-session phases (``evolve`` / ``curate_pending_plans`` share the promoted
+``self._session_b`` instance attribute) are
 registered alongside the mechanical phases; an unregistered phase now fails
 loud with a ``KeyError`` instead of silently falling through.
 
@@ -31,8 +31,7 @@ from collections.abc import Awaitable, Callable
 #: iteration index. ``iteration`` is accepted by every runner even though only
 #: ``_phase_tend_evolution_prs`` (its ``_reconcile_settled_tend_prs`` tail),
 #: ``_phase_check_merged_plans`` (its ``_reconcile_settled_merge_check`` tail),
-#: ``_phase_audit_self_model`` (forwarded to ``_audit_self_model``), and
-#: ``_phase_contemplate`` (forwarded to ``contemplate``) use it.
+#: and ``_phase_audit_self_model`` (forwarded to ``_audit_self_model``) use it.
 PhaseRunner = Callable[..., Awaitable[None]]
 
 #: The full ``_LOOP_PHASES`` sequence, every member migrated onto the runner
@@ -45,15 +44,10 @@ REGISTERED_PHASE_NAMES: tuple[str, ...] = (
     "check_contributions",
     "process_messages",
     "tend_evolution_prs",
-    "attend",
-    "contemplate",
     "respond_to_messages",
     "implement_approved_plans",
     "check_merged_plans",
-    "review_artifacts",
-    "execute_approved_publications",
     "process_rejected_plans",
-    "generate_task",
     "run_task",
     "evolve",
     "audit_self_model",

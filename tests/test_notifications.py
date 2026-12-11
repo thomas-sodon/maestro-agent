@@ -34,31 +34,6 @@ async def test_null_notifier_ask_thomas_falls_back_to_notify() -> None:
 
 
 @pytest.mark.asyncio
-async def test_null_notifier_message_polling_noop() -> None:
-    """start/stop_message_polling should be no-ops."""
-    notifier = NullNotifier()
-    await notifier.start_message_polling(lambda text: None)  # type: ignore[arg-type, return-value]
-    await notifier.stop_message_polling()
-
-
-@pytest.mark.asyncio
-async def test_null_notifier_publication_for_review_falls_back_to_notify() -> None:
-    """Default notify_publication_for_review forwards to notify()."""
-    notifier = NullNotifier()
-    # Plain str body renders through the base-class fallback to self.notify.
-    await notifier.notify_publication_for_review(
-        "prop-1", "A publication proposal is ready",
-    )
-
-
-@pytest.mark.asyncio
-async def test_null_notifier_resolve_publication_noop() -> None:
-    """resolve_publication default is a safe no-op."""
-    notifier = NullNotifier()
-    await notifier.resolve_publication("prop-42", "Approved")
-
-
-@pytest.mark.asyncio
 async def test_notify_plan_refined_default_delegates_to_notify() -> None:
     """Default notify_plan_refined forwards the message to notify()."""
     notifier = NullNotifier()

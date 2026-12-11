@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro import evolution_quality
 from maestro.config import Config
 from maestro.consciousness import Consciousness
 from maestro.evolution import EvolutionEngine, _symbol_has_call_site
@@ -28,6 +27,7 @@ from maestro.memory import EvolutionPlan, Memory
 from maestro.notifications.base import NullNotifier
 from maestro.uncalled_scope import UNCALLED_GREP_EXCLUDES, counts_for_uncalled_scan
 from tests.conftest import MockQueryResult
+from tests.support.single_use import patch_evolution_calls
 
 _DIR = Path("/fake/uncalled")
 
@@ -551,7 +551,7 @@ async def test_self_review_prompt_includes_uncalled_block(
 
     warnings = ["maestro/x.py: symbol 'foo' has no external call sites"]
     with patch.object(e, "_find_uncalled_symbols", return_value=warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -578,7 +578,7 @@ async def test_self_review_prompt_omits_block_when_no_warnings(
     e._vcs = vcs
 
     with patch.object(e, "_find_uncalled_symbols", return_value=[]), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -601,7 +601,7 @@ async def test_self_review_uncalled_block_between_diff_and_instructions(
 
     warnings = ["maestro/x.py: symbol 'orphan' has no external call sites"]
     with patch.object(e, "_find_uncalled_symbols", return_value=warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -629,7 +629,7 @@ async def test_self_review_criteria_and_uncalled_coexist(
 
     warnings = ["maestro/x.py: symbol 'orphan' has no external call sites"]
     with patch.object(e, "_find_uncalled_symbols", return_value=warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base")
 
@@ -696,7 +696,7 @@ async def test_self_review_passes_diff_to_find_uncalled(
         return []
 
     with patch.object(e, "_find_uncalled_symbols", side_effect=capture), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -722,7 +722,7 @@ async def test_self_review_multiple_uncalled_warnings_all_listed(
         "maestro/c.py: symbol 'func_c' has no external call sites",
     ]
     with patch.object(e, "_find_uncalled_symbols", return_value=warnings), \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -923,7 +923,7 @@ async def _run_gate_after_convergence(
         passed=True, ruff_ok=True, mypy_ok=True, tests_ok=True, raw_output="",
     )
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
          patch("maestro.evolution.subprocess.run") as mock_sub, \
          patch.object(agent.evolution, "_vcs") as mock_vcs, \
          patch.object(agent.evolution, "cleanup_branch"), \

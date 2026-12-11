@@ -1664,9 +1664,9 @@ def _executor_with_all_tool_descriptions() -> Executor:
     return executor
 
 
-def test_step_prompt_introspection_line_omits_conscious_tools() -> None:
-    """Proposal 149 Step 4: the introspection hint no longer advertises the
-    conscious-workspace inspection tools."""
+def test_step_prompt_introspection_line_advertises_self_model() -> None:
+    """The introspection hint advertises ``read_self_model`` and no
+    attention-focus wording."""
     executor = _executor_with_all_tool_descriptions()
 
     prompt = executor._build_step_prompt(
@@ -1679,8 +1679,6 @@ def test_step_prompt_introspection_line_omits_conscious_tools() -> None:
 
     assert "You have access to introspection tools" in prompt
     assert "read_self_model" in prompt
-    assert "read_conscious_moment" not in prompt
-    assert "read_conscious_access_profile" not in prompt
     assert "current attention" not in prompt
 
 
@@ -2736,3 +2734,17 @@ async def test_start_session_threads_push_remotes_to_gate() -> None:
         )
     hook = _pretooluse_hook(mock_create.call_args.kwargs["options"])
     assert hook.allowed_push_remotes == remotes
+
+
+def test_messaging_reply_to_follows_setter() -> None:
+    """The messaging server's reply_to provider tracks set_message_reply_to."""
+    with patch("maestro.executor.create_messaging_server") as make_server:
+        executor = Executor(notifier=MagicMock(), message_store=MagicMock())
+        executor._all_tool_names()
+    provider = make_server.call_args.kwargs["reply_to"]
+    assert provider() is None
+    executor.set_message_reply_to("m1")
+    assert provider() == "m1"
+    executor.set_message_reply_to(None)
+    assert provider() is None
+    assert make_server.call_count == 1

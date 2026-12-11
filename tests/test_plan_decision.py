@@ -85,12 +85,15 @@ def test_missing_plan_raises(mem_fs: dict[str, str]) -> None:
         apply_telegram_plan_decision(memory, "pd_absent", "approved")
 
 
-def test_non_pending_plan_raises(mem_fs: dict[str, str]) -> None:
-    """A plan another surface already resolved refuses at read time."""
+def test_non_pending_plan_is_ignored(mem_fs: dict[str, str]) -> None:
+    """A present plan already resolved elsewhere is an ignored race."""
     memory = _memory_with_plan("pd_done", notified=False, status="approved")
 
-    with pytest.raises(ValueError, match="not in pending_review"):
-        apply_telegram_plan_decision(memory, "pd_done", "rejected")
+    assert apply_telegram_plan_decision(memory, "pd_done", "rejected") == "ignored"
+
+    plan = memory.get_plan("pd_done")
+    assert plan is not None
+    assert plan.status == "approved"
 
 
 def test_pre_lock_drift_raises(mem_fs: dict[str, str]) -> None:

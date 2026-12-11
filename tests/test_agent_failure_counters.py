@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -179,7 +178,6 @@ async def test_run_loop_restart_with_rate_limit_counter_at_ceiling_enters_idle(m
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Seed lifecycle: counter at ceiling, idle flag NOT set. This is the
@@ -211,7 +209,6 @@ async def test_run_loop_restart_with_rate_limit_counter_at_ceiling_enters_idle(m
     # The startup safety net entered idle and the probe ran exactly once
     # before the normal iteration proceeded.
     assert probe_calls == 1
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     # After probe success + clean iteration end, both the flag and the
     # counter are cleared.
     assert agent._rate_limit_idle_entered_at is None
@@ -227,7 +224,6 @@ async def test_startup_honors_restored_idle_flag(make_agent) -> None:  # type: i
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Restored idle flag set, no crash.
@@ -264,7 +260,6 @@ async def test_startup_honors_restored_idle_flag(make_agent) -> None:  # type: i
 
     assert call_log == ["idle_probe", "exit"]
     assert startup_probe_mock.call_count == 0
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -278,7 +273,6 @@ async def test_startup_honors_restored_counter_threshold(make_agent) -> None:  #
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     agent.config.lifecycle_path.write_text(json.dumps({
@@ -325,12 +319,12 @@ async def test_startup_honors_restored_counter_threshold(make_agent) -> None:  #
 async def test_startup_skips_idle_path_when_smoke_mode(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Smoke mode bypasses the restored-idle handling so deploy validation stays deterministic."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     agent.config.lifecycle_path.write_text(json.dumps({
@@ -364,7 +358,6 @@ async def test_resume_iteration_synced_before_probe(make_agent) -> None:  # type
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Write lifecycle file with non-zero iteration to distinguish from
@@ -379,9 +372,9 @@ async def test_resume_iteration_synced_before_probe(make_agent) -> None:  # type
 
     original_probe = agent._probe_rate_limit
 
-    async def capturing_probe() -> None:
+    async def capturing_probe(*, smoke: bool = False) -> None:
         captured_iteration.append(agent._resume_iteration)
-        await original_probe()
+        await original_probe(smoke=smoke)
 
     agent._probe_rate_limit = capturing_probe  # type: ignore[method-assign]
 
@@ -403,7 +396,6 @@ async def test_startup_cooldown_on_recent_rate_limit_crash(make_agent) -> None: 
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # No last_shutdown → crashed=True. Plus rate-limit category in last_sdk_error.
@@ -451,7 +443,6 @@ async def test_startup_cooldown_skipped_on_graceful_shutdown(make_agent) -> None
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     agent.config.lifecycle_path.write_text(json.dumps({
@@ -494,7 +485,6 @@ async def test_startup_cooldown_disabled_when_zero(make_agent) -> None:  # type:
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     agent.config.lifecycle_path.write_text(json.dumps({
@@ -554,7 +544,6 @@ async def test_startup_cooldown_journal_failure_swallowed(make_agent) -> None:  
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     # Only the cooldown gate's milestone write fails — other journal
     # writers stay healthy.
@@ -608,7 +597,6 @@ async def test_startup_cooldown_skipped_on_non_rate_limit_crash(make_agent) -> N
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     agent.config.lifecycle_path.write_text(json.dumps({
@@ -670,16 +658,16 @@ async def test_run_loop_restart_clamps_cli_crash_and_stream_stall_counters(make_
 
     captured: dict[str, int] = {}
 
-    async def contemplate_side_effect(**kwargs: Any) -> str:
+    async def process_messages_side_effect(**kwargs: Any) -> str:
         # Capture the counters mid-iteration, before clean-iteration-end
         # clears them. The clamp ran in ``run_loop`` startup, so by the
-        # time ``contemplate`` is called the values are already clamped.
+        # time ``_process_messages`` is called the values are already clamped.
         captured["cli"] = agent._consecutive_cli_crashes
         captured["stall"] = agent._consecutive_stream_stalls
         captured["stale"] = agent._consecutive_stale_sessions
         return "ok"
 
-    agent.contemplate = AsyncMock(side_effect=contemplate_side_effect)  # type: ignore[method-assign]
+    agent._process_messages = AsyncMock(side_effect=process_messages_side_effect)  # type: ignore[method-assign]
 
     async def fake_wait_for(coro: object, *, timeout: float | None = None) -> None:
         raise TimeoutError
@@ -703,7 +691,6 @@ async def test_run_loop_clean_iteration_persists_zero_counters(make_agent) -> No
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="ok")  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
     # Seed non-zero counters so the restore path populates them before
@@ -1693,13 +1680,23 @@ def _two_read_gates(pre: QualityGateResult, reread: QualityGateResult):  # type:
     return _gates
 
 
+def _inherited_hold_noted(agent, identity: str) -> bool:  # type: ignore[no-untyped-def]
+    """Whether the inherited hold's journal note names *identity*."""
+    return any(
+        isinstance(e.content, str)
+        and "inherited from origin/main" in e.content
+        and identity in e.content
+        for e in agent.journal.read_recent_events(50)
+    )
+
+
 @pytest.mark.asyncio
 async def test_inherited_terminal_holds_plan_no_demote_no_pr(make_agent) -> None:  # type: ignore[no-untyped-def]
     """proposal 124 step 9: an ``INHERITED`` convergence terminal (flag on)
     holds the plan ``approved`` instead of demoting — the branch is cleaned up,
     no PR opens, ``failure_count`` is untouched, the ``origin/main`` head is
-    stamped, the hold count increments to 1, and exactly one base-repair
-    directive is written into the empty slot."""
+    stamped, the hold count increments to 1, and the hold's journal note names
+    the inherited failure."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     agent.config.max_implementation_attempts = 3
@@ -1750,9 +1747,7 @@ async def test_inherited_terminal_holds_plan_no_demote_no_pr(make_agent) -> None
     assert stored.inherited_hold_main_sha == "0" * 40
     assert stored.inherited_hold_count == 1
 
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive.startswith("Base repair:")
-    assert "base_only.py" in model.next_task_directive
+    assert _inherited_hold_noted(agent, "base_only.py")
 
 
 @pytest.mark.asyncio
@@ -1761,8 +1756,8 @@ async def test_inherited_terminal_holds_plan_flag_on_same_as_flag_off(make_agent
     verdict, honoured *regardless of the flag*. With ``attempt_disposition_enabled``
     on, an INHERITED terminal whose hold budget is unspent holds the plan
     ``approved`` exactly as flag-off — no demote, no PR, ``failure_count`` frozen,
-    the ``origin/main`` head stamped, the hold count at 1, and one base-repair
-    directive written into the empty slot."""
+    the ``origin/main`` head stamped, the hold count at 1, and the hold's
+    journal note naming the inherited failure."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     agent.config.attempt_disposition_enabled = True
@@ -1812,9 +1807,7 @@ async def test_inherited_terminal_holds_plan_flag_on_same_as_flag_off(make_agent
     assert stored.inherited_hold_main_sha == "0" * 40
     assert stored.inherited_hold_count == 1
 
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive.startswith("Base repair:")
-    assert "base_only.py" in model.next_task_directive
+    assert _inherited_hold_noted(agent, "base_only.py")
 
 
 @pytest.mark.asyncio
@@ -2228,52 +2221,6 @@ async def test_ask_human_flag_off_demotes_no_question(make_agent) -> None:  # ty
 
 
 @pytest.mark.asyncio
-async def test_inherited_hold_does_not_overwrite_occupied_directive(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """proposal 124 step 9: the base-repair directive is first-writer-wins — an
-    already-occupied ``next_task_directive`` is preserved, but the plan is still
-    held and its count still increments."""
-    agent = make_agent()
-    agent.config.gate_observation_enabled = True
-    _seed_approved_plan(agent, "hold_occ", "Hold Occupied")
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "existing directive"
-    agent.consciousness.save_self_model(model)
-
-    red = _red_observation("base_only.py")
-    pre_fix = QualityGateResult(
-        passed=False, ruff_ok=False, mypy_ok=True, tests_ok=True,
-        raw_output="pre", observation=red,
-    )
-    reread = QualityGateResult(
-        passed=False, ruff_ok=False, mypy_ok=True, tests_ok=True,
-        raw_output="reread", observation=red,
-    )
-
-    with (
-        patch.object(agent.evolution, "implement", AsyncMock(return_value="base")),
-        patch.object(
-            agent.evolution, "run_quality_gates",
-            side_effect=_two_read_gates(pre_fix, reread),
-        ),
-        patch.object(agent.evolution, "auto_fix", AsyncMock(return_value=False)),
-        patch.object(
-            agent.evolution, "_observe_baseline",
-            MagicMock(return_value=_red_observation("base_only.py")),
-        ),
-        patch.object(agent.evolution, "cleanup_branch", MagicMock()),
-    ):
-        await agent.implement_plan("hold_occ")
-
-    stored = agent.memory.get_plan("hold_occ")
-    assert stored is not None
-    assert stored.status == "approved"
-    assert stored.inherited_hold_count == 1
-
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive == "existing directive"
-
-
-@pytest.mark.asyncio
 async def test_inherited_hold_unmeasurable_origin_main_still_holds(make_agent) -> None:  # type: ignore[no-untyped-def]
     """proposal 124 step 9: an unmeasurable ``origin/main`` (``rev_parse`` ->
     ``None``) still holds and still increments — the stamp is ``None``, so the
@@ -2320,7 +2267,7 @@ async def test_inherited_hold_unmeasurable_origin_main_still_holds(make_agent) -
 
 @pytest.mark.asyncio
 async def test_inherited_hold_survives_journal_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """proposal 124 step 9: the hold's journal + directive write is best-effort —
+    """proposal 124 step 9: the hold's journal write is best-effort —
     a failing ``record_event`` is swallowed (logged loud), and the plan is still
     held, because the SHA stamp and count increment are persisted before the
     wrapper runs. The guard is narrow (``OSError``/``ValueError``) — only
@@ -2366,11 +2313,6 @@ async def test_inherited_hold_survives_journal_failure(make_agent) -> None:  # t
     assert stored is not None
     assert stored.status == "approved"
     assert stored.inherited_hold_count == 1
-    # The point of the split guards: the swallowed journal failure must not
-    # skip the base-repair directive, the hold's release mechanism.
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive.startswith("Base repair:")
-    assert "base_only.py" in model.next_task_directive
 
 
 @pytest.mark.asyncio
@@ -2414,21 +2356,14 @@ async def test_inherited_hold_journal_unexpected_error_propagates(make_agent) ->
 
 
 @pytest.mark.asyncio
-async def test_inherited_hold_directive_save_failure_is_named(  # type: ignore[no-untyped-def]
-    make_agent, caplog,
+async def test_inherited_hold_writes_no_self_model(  # type: ignore[no-untyped-def]
+    make_agent,
 ) -> None:
-    """#3814: the base-repair directive is the hold's designed release mechanism,
-    so a failed ``save_self_model`` gets its own loud WARNING naming the directive
-    and the stalled release — not the journal-shaped message the single broad
-    handler used to emit. It cannot propagate: ``implement_plan``'s own outer
-    handler demotes the plan before re-raising, which would destroy the hold just
-    stamped, so the plan must stay ``approved`` and held."""
+    """The inherited hold's bookkeeping never touches the self-model: an
+    unwritable self-model cannot cost the hold, and nothing calls the save."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     _seed_approved_plan(agent, "hold_ds", "Hold Directive Save")
-    # Materialise the self-model first: a missing file makes ``load_self_model``
-    # itself call ``save_self_model``, which would trip the mock below in the
-    # load guard and never reach the directive write under test.
     agent.consciousness.load_self_model()
     agent.consciousness.save_self_model = MagicMock(  # type: ignore[method-assign]
         side_effect=OSError("self-model unwritable"),
@@ -2458,7 +2393,6 @@ async def test_inherited_hold_directive_save_failure_is_named(  # type: ignore[n
         ),
         patch.object(agent.evolution, "cleanup_branch", MagicMock()),
         patch.object(agent, "_demote_plan_to_failed", demote_mock),
-        caplog.at_level(logging.WARNING, logger="maestro"),
     ):
         await agent.implement_plan("hold_ds")
 
@@ -2467,21 +2401,15 @@ async def test_inherited_hold_directive_save_failure_is_named(  # type: ignore[n
     assert stored is not None
     assert stored.status == "approved"
     assert stored.inherited_hold_count == 1
-    directive_warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if "Failed to write the base-repair" in record.getMessage()
-    ]
-    assert len(directive_warnings) == 1
-    assert "no release task queued" in directive_warnings[0]
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_inherited_hold_self_model_load_failure_is_named(  # type: ignore[no-untyped-def]
-    make_agent, caplog,
+async def test_inherited_hold_never_reads_the_self_model(  # type: ignore[no-untyped-def]
+    make_agent,
 ) -> None:
-    """#3814: an unreadable self-model skips both the note and the directive, and
-    says so — the hold still stands, but with no release task queued."""
+    """An unreadable self-model is irrelevant to the hold: the hold stands,
+    its journal note is written, and the self-model is never read."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     _seed_approved_plan(agent, "hold_ld", "Hold Load Fail")
@@ -2513,7 +2441,6 @@ async def test_inherited_hold_self_model_load_failure_is_named(  # type: ignore[
         ),
         patch.object(agent.evolution, "cleanup_branch", MagicMock()),
         patch.object(agent, "_demote_plan_to_failed", demote_mock),
-        caplog.at_level(logging.WARNING, logger="maestro"),
     ):
         await agent.implement_plan("hold_ld")
 
@@ -2522,12 +2449,8 @@ async def test_inherited_hold_self_model_load_failure_is_named(  # type: ignore[
     assert stored is not None
     assert stored.status == "approved"
     assert stored.inherited_hold_count == 1
-    load_warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if "Could not load self-model" in record.getMessage()
-    ]
-    assert len(load_warnings) == 1
+    agent.consciousness.load_self_model.assert_not_called()
+    assert _inherited_hold_noted(agent, "base_only.py")
 
 
 @pytest.mark.asyncio
@@ -3055,7 +2978,6 @@ async def test_run_loop_audit_self_every_fires_phase(make_agent) -> None:  # typ
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._audit_self_model = AsyncMock()  # type: ignore[method-assign]
@@ -3074,7 +2996,6 @@ async def test_run_loop_audit_self_every_zero_disables(make_agent) -> None:  # t
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._audit_self_model = AsyncMock()  # type: ignore[method-assign]
@@ -3091,10 +3012,10 @@ async def test_run_loop_audit_self_every_zero_disables(make_agent) -> None:  # t
 async def test_run_loop_smoke_bypasses_audit_self_model(make_agent) -> None:  # type: ignore[no-untyped-def]
     """``--smoke`` suppresses the audit phase regardless of cadence."""
     agent = make_agent()
+    agent._run_smoke_probe = AsyncMock()  # type: ignore[method-assign]
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._audit_self_model = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -3112,7 +3033,6 @@ async def test_audit_phase_runs_between_evolve_and_dream(make_agent) -> None:  #
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -3141,8 +3061,15 @@ async def test_audit_phase_runs_between_evolve_and_dream(make_agent) -> None:  #
 
 
 @pytest.mark.asyncio
-async def test_audit_self_model_persists_findings_and_questions(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Non-empty findings write journal entries + ``[audit]`` questions + AuditResult."""
+async def test_audit_self_model_persists_findings_without_self_model_write(  # type: ignore[no-untyped-def]
+    make_agent, mem_fs: dict[str, str],
+) -> None:
+    """Findings go to ``events.jsonl`` + ``audit_history.jsonl`` only (#4754).
+
+    A firing with findings leaves ``self_model.json`` byte-identical and never
+    reaches the self-model write core, so an untouched file witnesses that the
+    audit made no self-model write.
+    """
     from maestro.audit_checks import AuditFinding
     from maestro.consciousness import SelfModel
 
@@ -3161,16 +3088,28 @@ async def test_audit_self_model_persists_findings_and_questions(make_agent) -> N
             rule="repeated_error_without_limitation",
         ),
     ]
-    # Seed self-model so save_self_model has a prior state to preserve.
+    # Seed a self-model so the byte-identity check has a prior state.
     model = SelfModel()
     model.open_questions = ["What am I?"]
     agent.consciousness.save_self_model(model)
 
-    with patch(
-        "maestro.audit_checks.run_all_checks",
-        return_value=findings,
+    model_path = str(agent.config.memory_dir / "self_model.json")
+    before = mem_fs[model_path]
+
+    with (
+        patch(
+            "maestro.audit_checks.check_evolution_impact_reviews",
+            return_value=findings,
+        ),
+        patch.object(
+            agent.consciousness, "_write_self_model",
+            side_effect=agent.consciousness._write_self_model,
+        ) as write_spy,
     ):
         await agent._audit_self_model(iteration=7)
+
+    assert write_spy.call_count == 0
+    assert mem_fs[model_path] == before
 
     # AuditResult persisted
     latest = agent.memory.get_most_recent_audit()
@@ -3190,120 +3129,18 @@ async def test_audit_self_model_persists_findings_and_questions(make_agent) -> N
     assert "claim X vs rate 20%" in audit_entries[0].content
     assert "cites: t1, t2" in audit_entries[0].content
 
-    # Self-model gained two ``[audit]`` open_questions on top of the one
-    # pre-seeded self-generated question.
-    reloaded = agent.consciousness.load_self_model()
-    audit_qs = [q for q in reloaded.open_questions if q.startswith("[audit")]
-    assert len(audit_qs) == 2
-    assert all("[audit] contradicted_claim:" in q or
-               "[audit] undeclared_limitation:" in q for q in audit_qs)
-    assert "What am I?" in reloaded.open_questions
-
 
 @pytest.mark.asyncio
-async def test_audit_self_model_refire_does_not_duplicate_question(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """A finding re-firing across cycles holds one ``[audit]`` slot (#4113).
-
-    Without upstream dedupe the positional sub-cap fills with verbatim copies
-    and evicts the distinct audit entry and the ``[audit refuted]`` claim.
-    """
+async def test_audit_self_model_never_consults_wip_primacy(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """With the directive bridges retired the audit phase has no minter to stand
+    down, so it never consults ``_wip_owns_slot`` — findings land whatever
+    the WIP focus."""
     from maestro.audit_checks import AuditFinding
     from maestro.consciousness import SelfModel
-
-    agent = make_agent()
-    refuted = "[audit refuted] success_claim_vs_rate: the rate is fine"
-    sibling = "[audit] unmerged_work: branch X is unmerged"
-    model = SelfModel()
-    model.open_questions = ["What am I?", refuted, sibling]
-    agent.consciousness.save_self_model(model)
-    finding = AuditFinding(
-        kind="undeclared_limitation",
-        statement="Error Y recurred 4x",
-        cites=["t3"],
-        rule="repeated_error_without_limitation",
-    )
-    expected = "[audit] undeclared_limitation: Error Y recurred 4x"
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[finding]):
-        for iteration in range(4):
-            await agent._audit_self_model(iteration=iteration)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.open_questions.count(expected) == 1
-    assert refuted in reloaded.open_questions
-    assert sibling in reloaded.open_questions
-    assert reloaded.open_questions[-1] == expected
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_same_cycle_duplicate_findings_single_question(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Two identical findings in one cycle yield a single ``[audit]`` question."""
-    from maestro.audit_checks import AuditFinding
-    from maestro.consciousness import SelfModel
-
-    agent = make_agent()
-    agent.consciousness.save_self_model(SelfModel())
-    finding = AuditFinding(
-        kind="undeclared_limitation",
-        statement="Error Y recurred 4x",
-        cites=["t3"],
-        rule="repeated_error_without_limitation",
-    )
-
-    with patch(
-        "maestro.audit_checks.run_all_checks", return_value=[finding, finding],
-    ):
-        await agent._audit_self_model(iteration=1)
-
-    reloaded = agent.consciousness.load_self_model()
-    expected = "[audit] undeclared_limitation: Error Y recurred 4x"
-    assert reloaded.open_questions.count(expected) == 1
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_refire_long_kind_does_not_duplicate(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """A question truncated on save still dedupes on the next cycle (#4113)."""
-    from maestro.audit_checks import AuditFinding
-    from maestro.consciousness import Consciousness, SelfModel
-
-    agent = make_agent()
-    agent.consciousness.save_self_model(SelfModel())
-    finding = AuditFinding(
-        kind="banked_owned_act_reperformance_extra",
-        statement="x" * 200,
-        cites=["t3"],
-        rule="repeated_error_without_limitation",
-    )
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[finding]):
-        for iteration in range(3):
-            await agent._audit_self_model(iteration=iteration)
-
-    reloaded = agent.consciousness.load_self_model()
-    audit = [q for q in reloaded.open_questions if q.startswith("[audit] banked")]
-    assert len(audit) == 1
-    assert len(audit[0]) == Consciousness.MAX_ITEM_CHARS
-
-
-@pytest.mark.asyncio
-async def test_audit_bridge_stands_down_under_owned_wip(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """WIP-primacy stand-down: findings do not fill the slot the WIP owner claims.
-
-    With ``wip_primacy_enabled`` on and ``_current_task_focus`` reporting a
-    ``TendOwnedPR``, the audit→directive bridge leaves ``next_task_directive``
-    empty so the head-of-chain ``wip_primacy`` gate can name the PR to finish —
-    while the findings + ``[audit]`` questions are still persisted (the
-    stand-down is surgical to the directive slot).
-    """
-    from maestro.audit_checks import AuditFinding
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import TendOwnedPR
 
     agent = make_agent()
     agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=TendOwnedPR(pr_number=99, owned_blocker="CONFLICTING"),
-    )
+    agent._wip_owns_slot = MagicMock(return_value=True)  # type: ignore[method-assign]
     findings = [
         AuditFinding(
             kind="contradicted_claim",
@@ -3315,311 +3152,17 @@ async def test_audit_bridge_stands_down_under_owned_wip(make_agent) -> None:  # 
     agent.consciousness.save_self_model(SelfModel())
 
     with patch(
-        "maestro.audit_checks.run_all_checks",
+        "maestro.audit_checks.check_evolution_impact_reviews",
         return_value=findings,
     ):
         await agent._audit_self_model(iteration=3)
 
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is None
-    agent._current_task_focus.assert_called_once()
-    # The stand-down only vacates the directive slot — findings still land.
-    audit_qs = [q for q in reloaded.open_questions if q.startswith("[audit")]
-    assert len(audit_qs) == 1
+    agent._wip_owns_slot.assert_not_called()
+    audit_entries = agent.journal.read_events_by_type("audit_observation")
+    assert len(audit_entries) == 1
     latest = agent.memory.get_most_recent_audit()
     assert latest is not None
     assert len(latest.findings) == 1
-
-
-@pytest.mark.asyncio
-async def test_audit_bridge_fires_when_flag_on_but_discretionary(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Flag on but no owned WIP: the bridge fills the slot as usual."""
-    from maestro.audit_checks import AuditFinding
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import Discretionary
-
-    agent = make_agent()
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=Discretionary(),
-    )
-    findings = [
-        AuditFinding(
-            kind="contradicted_claim",
-            statement="claim X vs rate 20%",
-            cites=["t1"],
-            rule="success_claim_vs_rate",
-        ),
-    ]
-    agent.consciousness.save_self_model(SelfModel())
-
-    with patch(
-        "maestro.audit_checks.run_all_checks",
-        return_value=findings,
-    ):
-        await agent._audit_self_model(iteration=4)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is not None
-    agent._current_task_focus.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_undefined_coinage_directive_fills_empty_slot_when_flag_on(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Proposal 101: flag on, empty slot, no owned WIP → the top undefined
-    coinage is routed into ``next_task_directive`` (and persisted despite a
-    finding-free cycle, via the widened save guard)."""
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import Discretionary
-
-    agent = make_agent()
-    agent.config.audit_undefined_coinage_directive_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=Discretionary(),
-    )
-    agent.journal.write_thought("flux-capacitor " * 5, triggered_by="agent_tool")
-    agent.consciousness.save_self_model(SelfModel())
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        await agent._audit_self_model(iteration=5)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is not None
-    assert "flux-capacitor" in reloaded.next_task_directive
-
-
-@pytest.mark.asyncio
-async def test_undefined_coinage_directive_inert_when_flag_off(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """Flag off: the coinage bridge never runs, so the empty slot stays empty."""
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import Discretionary
-
-    agent = make_agent()
-    agent.config.audit_undefined_coinage_directive_enabled = False
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=Discretionary(),
-    )
-    agent.journal.write_thought("flux-capacitor " * 5, triggered_by="agent_tool")
-    agent.consciousness.save_self_model(SelfModel())
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        await agent._audit_self_model(iteration=6)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_undefined_coinage_directive_defers_to_occupied_slot(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """An already-set directive is left untouched — the bridge fills only an
-    empty slot, deferring to the prior writer."""
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import Discretionary
-
-    agent = make_agent()
-    agent.config.audit_undefined_coinage_directive_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=Discretionary(),
-    )
-    agent.journal.write_thought("flux-capacitor " * 5, triggered_by="agent_tool")
-    agent.consciousness.save_self_model(
-        SelfModel(next_task_directive="Finish PR #42"),
-    )
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        await agent._audit_self_model(iteration=7)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive == "Finish PR #42"
-
-
-@pytest.mark.asyncio
-async def test_undefined_coinage_directive_stands_down_for_owned_wip(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """With owned WIP claiming the slot, the coinage bridge stands down and the
-    directive slot stays empty for the ``wip_primacy`` gate."""
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import TendOwnedPR
-
-    agent = make_agent()
-    agent.config.audit_undefined_coinage_directive_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=TendOwnedPR(pr_number=99, owned_blocker="CONFLICTING"),
-    )
-    agent.journal.write_thought("flux-capacitor " * 5, triggered_by="agent_tool")
-    agent.consciousness.save_self_model(SelfModel())
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        await agent._audit_self_model(iteration=8)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_undefined_coinage_directive_self_extinguishes_when_defined(
-    make_agent, mem_fs,  # type: ignore[no-untyped-def]
-) -> None:
-    """A coinage already defined in ``docs/lexicon.md`` produces no directive —
-    the bridge self-extinguishes exactly as the display sensor does (this also
-    exercises the lexicon-present branch)."""
-    from maestro.consciousness import SelfModel
-    from maestro.wip_primacy import Discretionary
-
-    agent = make_agent()
-    agent.config.audit_undefined_coinage_directive_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=Discretionary(),
-    )
-    agent.journal.write_thought("flux-capacitor " * 5, triggered_by="agent_tool")
-    mem_fs[str(agent.config.workspace / "docs" / "lexicon.md")] = (
-        "| term | definition | names | anchor | variants | minted |\n"
-        "|---|---|---|---|---|---|\n"
-        "| flux-capacitor | Makes time travel possible. | The 1.21GW handle. "
-        "| `flux` |  | back to the future |\n"
-    )
-    agent.consciousness.save_self_model(SelfModel())
-
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        await agent._audit_self_model(iteration=9)
-
-    reloaded = agent.consciousness.load_self_model()
-    assert reloaded.next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_threads_resolutions_to_run_all_checks(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """The audit phase reads recent resolutions and forwards them to the rule
-    set so ``check_stalled_question`` can fire on stalled targeting."""
-    from maestro.consciousness import SelfModel
-    from maestro.memory import QuestionResolution
-
-    agent = make_agent()
-    model = SelfModel(open_questions=["What am I capable of?"])
-    agent.consciousness.save_self_model(model)
-    for i in range(3):
-        agent.memory.append_question_resolution(QuestionResolution(
-            resolution_id=f"r{i}",
-            iteration=i,
-            timestamp="2026-04-26T00:00:00+00:00",
-            question="What am I capable of?",
-            task_id=f"t{i}",
-            outcome="success",
-            disposition="kept",
-            finding="probe",
-        ))
-
-    captured: dict = {}
-
-    def _fake_run_all_checks(
-        self_model, tasks, success_rate,
-        resolutions=None, settled_prs=frozenset(), *, stale_entry_corpus=None,
-        cited_source_task_ids=None, branch_promotion_pressure_enabled=None,
-        evidence_bound_claims_enabled=None, closed_refs=frozenset(),
-    ):  # type: ignore[no-untyped-def]
-        captured["resolutions"] = resolutions
-        captured["stale_entry_corpus"] = stale_entry_corpus
-        captured["cited_source_task_ids"] = cited_source_task_ids
-        captured["branch_promotion_pressure_enabled"] = (
-            branch_promotion_pressure_enabled
-        )
-        return []
-
-    with patch(
-        "maestro.audit_checks.run_all_checks",
-        side_effect=_fake_run_all_checks,
-    ):
-        await agent._audit_self_model(iteration=8)
-
-    assert captured["resolutions"] is not None
-    assert len(captured["resolutions"]) == 3
-    # The branch-promotion-pressure master switch is threaded default-on
-    # (proposal 116, step 6).
-    assert captured["branch_promotion_pressure_enabled"] is True
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_threads_cited_source_task_ids(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """The audit phase fetches plan citations and forwards them to the rule
-    set so ``check_kept_task_not_promoted`` can subtract already-promoted
-    tasks from its evidence."""
-    from maestro.consciousness import SelfModel
-
-    agent = make_agent()
-    agent.consciousness.save_self_model(SelfModel())
-    fake_citations = {"task_a", "task_b"}
-    captured: dict = {}
-
-    def _fake_run_all_checks(
-        self_model, tasks, success_rate,
-        resolutions=None, settled_prs=frozenset(), *, stale_entry_corpus=None,
-        cited_source_task_ids=None, branch_promotion_pressure_enabled=None,
-        evidence_bound_claims_enabled=None, closed_refs=frozenset(),
-    ):  # type: ignore[no-untyped-def]
-        captured["cited_source_task_ids"] = cited_source_task_ids
-        return []
-
-    with patch.object(
-        agent.memory, "get_cited_source_task_ids",
-        return_value=fake_citations,
-    ), patch(
-        "maestro.audit_checks.run_all_checks",
-        side_effect=_fake_run_all_checks,
-    ):
-        await agent._audit_self_model(iteration=11)
-
-    assert captured["cited_source_task_ids"] == fake_citations
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_emits_stalled_question_finding(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """End-to-end: 3 'kept' resolutions + still-open question → audit entry."""
-    from maestro.consciousness import SelfModel
-    from maestro.memory import QuestionResolution
-
-    agent = make_agent()
-    model = SelfModel(open_questions=["What am I capable of?"])
-    agent.consciousness.save_self_model(model)
-    for i in range(3):
-        agent.memory.append_question_resolution(QuestionResolution(
-            resolution_id=f"r{i}",
-            iteration=i,
-            timestamp="2026-04-26T00:00:00+00:00",
-            question="What am I capable of?",
-            task_id=f"t{i}",
-            outcome="success",
-            disposition="kept",
-            finding="probe",
-        ))
-
-    await agent._audit_self_model(iteration=9)
-
-    # Audit_observation journal entry mentions the stalled-question kind.
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any("[stalled_question]" in e.content for e in audit_entries)
-    # An ``[audit] stalled_question:`` entry is appended to open_questions.
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] stalled_question:")
-        for q in reloaded.open_questions
-    )
 
 
 @pytest.mark.asyncio
@@ -3628,7 +3171,7 @@ async def test_audit_self_model_zero_findings_cycle(make_agent) -> None:  # type
     agent = make_agent()
 
     with patch(
-        "maestro.audit_checks.run_all_checks",
+        "maestro.audit_checks.check_evolution_impact_reviews",
         return_value=[],
     ):
         await agent._audit_self_model(iteration=3)
@@ -3652,13 +3195,12 @@ async def test_audit_self_model_emits_owned_act_drought_finding(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """Rule 18 dispatch: zero owned terminal acts + a prunable pending_review
-    backlog routes the owned-act demand into an empty ``next_task_directive``
-    via the audit→directive bridge."""
+    backlog surfaces the owned-act demand as an ``audit_observation``."""
     from maestro.consciousness import SelfModel
     from maestro.memory import EvolutionPlan
 
     agent = make_agent()
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
+    agent.consciousness.save_self_model(SelfModel())
     for i in range(2):
         agent.memory.save_evolution_plan(EvolutionPlan(
             plan_id=f"pp{i}",
@@ -3674,14 +3216,9 @@ async def test_audit_self_model_emits_owned_act_drought_finding(
     await agent._audit_self_model(iteration=5)
 
     audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any("[owned_act_drought]" in e.content for e in audit_entries)
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] owned_act_drought:")
-        for q in reloaded.open_questions
-    )
-    # The audit→directive bridge filled the empty directive with the demand.
-    assert "mark_plan_obsolete" in reloaded.next_task_directive
+    drought = [e.content for e in audit_entries if "[owned_act_drought]" in e.content]
+    assert len(drought) == 1
+    assert "mark_plan_obsolete" in drought[0]
 
 
 @pytest.mark.asyncio
@@ -3712,116 +3249,95 @@ async def test_audit_self_model_owned_act_drought_disabled(
 
     audit_entries = agent.journal.read_events_by_type("audit_observation")
     assert not any("[owned_act_drought]" in e.content for e in audit_entries)
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] owned_act_drought:")
-        for q in reloaded.open_questions
-    )
-
-
-def _seed_phantom_partial_prune(agent, plan_id: str = "a01c09e3b9bf") -> None:  # type: ignore[no-untyped-def]
-    """Seed a landed owned-prune scenario for rule 19.
-
-    A ``partial`` self-directed, ``pr_head_sha``-less task whose summary fired
-    the ``mark_plan_obsolete`` lever on *plan_id*, plus that plan reading
-    ``obsolete`` on disk — so the prune landed and the ``partial`` under-claimed
-    it, exactly the phantom-partial-prune the rule flags.
-    """
-    from maestro.consciousness import SelfModel
-    from maestro.memory import EvolutionPlan, TaskRecord
-
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
-    agent.memory.save_evolution_plan(EvolutionPlan(
-        plan_id=plan_id,
-        title="Stale pending plan",
-        category="capability",
-        rationale="superseded",
-        proposed_changes=["x"],
-        files_affected=["maestro/x.py"],
-        expected_impact="none",
-        status="obsolete",
-    ))
-    agent.memory.record_task(TaskRecord(
-        task_id="prune-task-1",
-        goal="Prune stale pending_review plans",
-        plan=[],
-        outcome="partial",
-        result_summary=(
-            f"Fired mark_plan_obsolete on plan {plan_id}; the gross "
-            f"pending_review count read 21->18 so I stamped it partial."
-        ),
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2026-07-15T00:00:00+00:00",
-    ))
 
 
 @pytest.mark.asyncio
-async def test_audit_self_model_emits_phantom_partial_prune_finding(
+async def test_audit_self_model_owned_act_drought_silent_under_freeze(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """Rule 19 dispatch: with the flag on, a landed owned prune stamped
-    ``partial`` surfaces a ``phantom_partial_prune`` finding into the journal
-    and ``open_questions``, and the audit→directive bridge fills the empty
-    directive."""
-    agent = make_agent()
-    agent.config.phantom_partial_prune_enabled = True
-    _seed_phantom_partial_prune(agent)
-
-    await agent._audit_self_model(iteration=7)
-
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any("[phantom_partial_prune]" in e.content for e in audit_entries)
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] phantom_partial_prune:")
-        for q in reloaded.open_questions
-    )
-    # The plan_id under-claimed is named in the surfaced finding.
-    assert any(
-        "a01c09e3b9bf" in q
-        for q in reloaded.open_questions
-        if q.startswith("[audit] phantom_partial_prune:")
-    )
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_phantom_partial_prune_disabled(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """With the rule-19 master switch off (the default), the same landed-prune
-    scenario surfaces nothing — the flag is the single dispatch gate."""
-    agent = make_agent()
-    assert agent.config.phantom_partial_prune_enabled is False
-    _seed_phantom_partial_prune(agent)
-
-    await agent._audit_self_model(iteration=8)
-
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert not any(
-        "[phantom_partial_prune]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] phantom_partial_prune:")
-        for q in reloaded.open_questions
-    )
-
-
-def _seed_banked_owned_act(agent, plan_id: str = "d5bcc3fc2a33") -> None:  # type: ignore[no-untyped-def]
-    """Seed a banked obsolete-prune plus a directive that re-performs it.
-
-    An ``EvolutionPlan`` reading ``obsolete`` on disk banks its 12-hex plan_id in
-    the owned-act ledger; the self-model's ``next_task_directive`` names that same
-    plan_id, so re-performing it only re-banks a duplicate — exactly the
-    reperformance ``check_banked_owned_act_reperformance`` flags.
-    """
+    """Issue #4755: under the proposal-159 G-A freeze (``evolve_every=0`` and
+    ``implementation_enabled=False``) the rule-18 dispatch passes the rule
+    disabled and surfaces no drought finding, even with the same
+    zero-owned-acts + prunable backlog that would otherwise fire."""
     from maestro.consciousness import SelfModel
     from maestro.memory import EvolutionPlan
 
-    agent.consciousness.save_self_model(SelfModel(
-        next_task_directive=f"Prune the stale pending_review plan {plan_id}",
-    ))
+    agent = make_agent()
+    # The deliberate freeze posture that fired the false drought in production.
+    agent.config.loop_evolve_every = 0
+    agent.config.loop_implementation_enabled = False
+    agent.consciousness.save_self_model(SelfModel())
+    for i in range(2):
+        agent.memory.save_evolution_plan(EvolutionPlan(
+            plan_id=f"pp{i}",
+            title=f"Pending plan {i}",
+            category="capability",
+            rationale=f"rationale {i}",
+            proposed_changes=["x"],
+            files_affected=["maestro/x.py"],
+            expected_impact="none",
+            status="pending_review",
+        ))
+
+    await agent._audit_self_model(iteration=5)
+
+    audit_entries = agent.journal.read_events_by_type("audit_observation")
+    assert not any("[owned_act_drought]" in e.content for e in audit_entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evolve_every", "implementation_enabled"),
+    [(0, True), (5, False)],
+    ids=["evolve-off-impl-on", "evolve-on-impl-off"],
+)
+async def test_audit_self_model_owned_act_drought_fires_under_half_freeze(
+    make_agent,  # type: ignore[no-untyped-def]
+    evolve_every: int,
+    implementation_enabled: bool,
+) -> None:
+    """Issue #4755: only the *full* freeze silences rule 18. With either
+    switch still on the loop is acting, so the same zero-owned-acts + prunable
+    backlog seed still surfaces the drought — pinning the conjunction."""
+    from maestro.consciousness import SelfModel
+    from maestro.memory import EvolutionPlan
+
+    agent = make_agent()
+    agent.config.loop_evolve_every = evolve_every
+    agent.config.loop_implementation_enabled = implementation_enabled
+    agent.consciousness.save_self_model(SelfModel())
+    for i in range(2):
+        agent.memory.save_evolution_plan(EvolutionPlan(
+            plan_id=f"pp{i}",
+            title=f"Pending plan {i}",
+            category="capability",
+            rationale=f"rationale {i}",
+            proposed_changes=["x"],
+            files_affected=["maestro/x.py"],
+            expected_impact="none",
+            status="pending_review",
+        ))
+
+    await agent._audit_self_model(iteration=5)
+
+    audit_entries = agent.journal.read_events_by_type("audit_observation")
+    assert any("[owned_act_drought]" in e.content for e in audit_entries)
+
+
+def _seed_banked_owned_act(agent, plan_id: str = "d5bcc3fc2a33") -> None:  # type: ignore[no-untyped-def]
+    """Seed a banked obsolete-prune plus a queued goal that re-performs it.
+
+    An ``EvolutionPlan`` reading ``obsolete`` on disk banks its 12-hex plan_id in
+    the owned-act ledger; a queued task goal names that same plan_id, so re-performing it only re-banks a duplicate — exactly the
+    reperformance ``check_banked_owned_act_reperformance`` flags.
+    """
+    from maestro.memory import EvolutionPlan
+    from maestro.task_queue import QueuedTask
+
+    agent.task_queue.save([QueuedTask(
+        task_id="q-banked",
+        goal=f"Prune the stale pending_review plan {plan_id}",
+    )])
     agent.memory.save_evolution_plan(EvolutionPlan(
         plan_id=plan_id,
         title="Stale pending plan",
@@ -3838,10 +3354,10 @@ def _seed_banked_owned_act(agent, plan_id: str = "d5bcc3fc2a33") -> None:  # typ
 async def test_audit_self_model_emits_banked_owned_act_finding(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
-    """Banked-owned-act dispatch: with the flag on, a ``next_task_directive``
+    """Banked-owned-act dispatch: with the flag on, a queued task goal
     re-performing a banked obsolete-prune surfaces a
-    ``banked_owned_act_reperformance`` finding into the journal and
-    ``open_questions``, naming the banked plan_id."""
+    ``banked_owned_act_reperformance`` finding into the journal, naming the
+    banked plan_id."""
     agent = make_agent()
     agent.config.banked_owned_act_enabled = True
     _seed_banked_owned_act(agent)
@@ -3849,19 +3365,12 @@ async def test_audit_self_model_emits_banked_owned_act_finding(
     await agent._audit_self_model(iteration=7)
 
     audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any(
-        "[banked_owned_act_reperformance]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] banked_owned_act_reperformance:")
-        for q in reloaded.open_questions
-    )
-    assert any(
-        "d5bcc3fc2a33" in q
-        for q in reloaded.open_questions
-        if q.startswith("[audit] banked_owned_act_reperformance:")
-    )
+    banked = [
+        e.content for e in audit_entries
+        if "[banked_owned_act_reperformance]" in e.content
+    ]
+    assert len(banked) == 1
+    assert "d5bcc3fc2a33" in banked[0]
 
 
 @pytest.mark.asyncio
@@ -3881,101 +3390,6 @@ async def test_audit_self_model_banked_owned_act_disabled(
     assert not any(
         "[banked_owned_act_reperformance]" in e.content for e in audit_entries
     )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] banked_owned_act_reperformance:")
-        for q in reloaded.open_questions
-    )
-
-
-def _seed_undercredited_landing(agent, sha: str = "ac48a769") -> None:  # type: ignore[no-untyped-def]
-    """Seed a landed-SHA-under-non-success scenario for rule 20.
-
-    A ``partial`` task whose ``result_summary`` cites an own-committed SHA (no
-    on-branch handoff marker, so rule 14 leaves it alone); the git-ancestry
-    oracle is patched by the caller to report the SHA landed, so the ``partial``
-    under-claimed a real landing — exactly the under-credit rule 20 flags.
-    """
-    from maestro.consciousness import SelfModel
-    from maestro.memory import TaskRecord
-
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
-    agent.memory.record_task(TaskRecord(
-        task_id="landing-task-1",
-        goal="Land the blocker PR",
-        plan=[],
-        outcome="partial",
-        result_summary=(
-            f"Landed the 2-parent merge; committed {sha} — origin/main "
-            f"is now a true ancestor."
-        ),
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2026-07-15T00:00:00+00:00",
-    ))
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_emits_undercredited_landing_finding(
-    make_agent,  # type: ignore[no-untyped-def]
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Rule 20 dispatch: with the flag on, a ``partial`` task whose own SHA git
-    shows landed surfaces an ``undercredited_landing`` finding into the journal
-    and ``open_questions``."""
-    agent = make_agent()
-    agent.config.undercredited_landing_enabled = True
-    _seed_undercredited_landing(agent)
-    monkeypatch.setattr(
-        "maestro.audit_checks_phantom.is_branch_merged_into_main",
-        lambda sha: True,
-    )
-
-    await agent._audit_self_model(iteration=9)
-
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any(
-        "[undercredited_landing]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] undercredited_landing:")
-        for q in reloaded.open_questions
-    )
-    assert any(
-        "ac48a769" in q
-        for q in reloaded.open_questions
-        if q.startswith("[audit] undercredited_landing:")
-    )
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_undercredited_landing_disabled(
-    make_agent,  # type: ignore[no-untyped-def]
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With the rule-20 master switch off (the default), the same landed-SHA
-    scenario surfaces nothing — the flag is the single dispatch gate. The git
-    oracle is patched to a no-network stub so the phase never shells out."""
-    agent = make_agent()
-    assert agent.config.undercredited_landing_enabled is False
-    _seed_undercredited_landing(agent)
-    monkeypatch.setattr(
-        "maestro.audit_checks_phantom.is_branch_merged_into_main",
-        lambda sha: True,
-    )
-
-    await agent._audit_self_model(iteration=10)
-
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert not any(
-        "[undercredited_landing]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] undercredited_landing:")
-        for q in reloaded.open_questions
-    )
 
 
 def _seed_reconcile_near_miss(agent, *, behind: int = 7) -> None:  # type: ignore[no-untyped-def]
@@ -3993,7 +3407,7 @@ def _seed_reconcile_near_miss(agent, *, behind: int = 7) -> None:  # type: ignor
     from maestro.memory import TaskRecord
     from maestro.vcs import PrMergeState
 
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
+    agent.consciousness.save_self_model(SelfModel())
     agent.memory.record_task(TaskRecord(
         task_id="reconcile-task-1",
         goal="Remediate PR #3083",
@@ -4044,7 +3458,7 @@ async def test_audit_self_model_emits_reconcile_near_miss_finding(
     """Rule 21 dispatch: with the flag on, a ``partial`` remediation on a
     git-unlanded own PR measured ≤ max_behind behind origin/main with no
     reconcile SHA surfaces a ``reconcile_near_miss`` finding into the journal,
-    ``open_questions``, and a reconcile-or-close ``next_task_directive``."""
+    naming the reconcile-or-close PR."""
     agent = make_agent()
     agent.config.reconcile_near_miss_enabled = True
     _seed_reconcile_near_miss(agent, behind=7)
@@ -4052,16 +3466,11 @@ async def test_audit_self_model_emits_reconcile_near_miss_finding(
     await agent._audit_self_model(iteration=11)
 
     audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any(
-        "[reconcile_near_miss]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] reconcile_near_miss:")
-        for q in reloaded.open_questions
-    )
-    assert reloaded.next_task_directive
-    assert "#3083" in reloaded.next_task_directive
+    near_miss = [
+        e.content for e in audit_entries if "[reconcile_near_miss]" in e.content
+    ]
+    assert len(near_miss) == 1
+    assert "#3083" in near_miss[0]
 
 
 @pytest.mark.asyncio
@@ -4079,11 +3488,6 @@ async def test_audit_self_model_reconcile_near_miss_disabled(
     audit_entries = agent.journal.read_events_by_type("audit_observation")
     assert not any(
         "[reconcile_near_miss]" in e.content for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] reconcile_near_miss:")
-        for q in reloaded.open_questions
     )
 
 
@@ -4260,30 +3664,37 @@ async def test_audit_self_model_unwinnable_race_window_outlasts_audit_tail(
     assert len(agent.message_store.get_thread("unwinnable-race-3113")) == 1
 
 
-def _seed_settled_phantom_escalation(agent, pr: int = 2579) -> None:  # type: ignore[no-untyped-def]
-    """Seed a phantom-escalation partial on a settled ``Remediate PR #N`` lap.
+def _seed_orphaned_cure_plan(  # type: ignore[no-untyped-def]
+    agent, mem_fs: dict[str, str], pr: int,
+) -> None:
+    """Seed an aged ``implemented`` cure plan whose ``pr_url`` names PR #*pr*.
 
-    A ``partial`` remediation task on PR #*pr* whose summary escalates it with
-    no outbound message (rule 12 fires) and no not-landed / SHA markers (rules
-    10/14 never shell to git); ``is_pr_settled`` is mocked to report the PR
-    settled (merged), so the reconciler records it and the ``settled_prs``
-    pre-filter can darken the finding when the flag is on.
+    The first-seen sidecar stamps the plan at iteration 0, so any audit
+    iteration past rule 11's age threshold flags it as an orphaned cure — unless
+    the ``settled_prs`` pre-filter drops it first.
     """
-    from maestro.consciousness import SelfModel
-    from maestro.memory import TaskRecord
+    from maestro.memory import EvolutionPlan
 
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
-    agent.memory.record_task(TaskRecord(
-        task_id="phantom-esc-task-1",
-        goal=f"Remediate PR #{pr}: fix the gate",
-        plan=[],
-        outcome="partial",
-        result_summary=f"Escalating PR #{pr} once — no reply from Thomas yet.",
-        errors=[],
-        duration_secs=1.0,
-        timestamp="2026-07-15T00:00:00+00:00",
+    agent.memory.save_evolution_plan(EvolutionPlan(
+        plan_id="ep_settled_cure",
+        title="Settled cure",
+        category="capability",
+        rationale="test",
+        proposed_changes=["change"],
+        files_affected=["file.py"],
+        expected_impact="better",
+        status="implemented",
+        created_at="2026-01-01T00:00:00Z",
+        pr_url=f"https://github.com/o/r/pull/{pr}",
     ))
-    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+    mem_fs[str(agent.config.memory_dir / "orphaned_cure_first_seen.json")] = (
+        json.dumps({"ep_settled_cure": 0})
+    )
+
+
+def _settled_merge_truth(pr: int) -> MagicMock:
+    """An ``is_pr_settled`` stub that reports *pr* settled (merged)."""
+    return MagicMock(
         return_value=MergeTruth(
             pr_number=pr,
             settled=True,
@@ -4295,59 +3706,79 @@ def _seed_settled_phantom_escalation(agent, pr: int = 2579) -> None:  # type: ig
     )
 
 
+def _seed_settled_orphaned_cure(  # type: ignore[no-untyped-def]
+    agent, mem_fs: dict[str, str], pr: int = 2579,
+) -> None:
+    """Seed an orphaned cure on a settled ``Remediate PR #N`` lap.
+
+    A ``partial`` remediation task on PR #*pr* (the lap rule 11 counts) plus an
+    aged ``implemented`` cure plan bound to the same PR; ``is_pr_settled`` is
+    mocked to report the PR settled (merged), so the reconciler records it and
+    the ``settled_prs`` pre-filter can darken the finding when the flag is on.
+    """
+    from maestro.consciousness import SelfModel
+    from maestro.memory import TaskRecord
+
+    agent.consciousness.save_self_model(SelfModel())
+    agent.memory.record_task(TaskRecord(
+        task_id="settled-cure-task-1",
+        goal=f"Remediate PR #{pr}: fix the gate",
+        plan=[],
+        outcome="partial",
+        result_summary="Gate still red; another lap owed.",
+        errors=[],
+        duration_secs=1.0,
+        timestamp="2026-07-15T00:00:00+00:00",
+    ))
+    _seed_orphaned_cure_plan(agent, mem_fs, pr)
+    agent.is_pr_settled = _settled_merge_truth(pr)  # type: ignore[method-assign]
+
+
+def _orphaned_cure_surfaced(agent) -> bool:  # type: ignore[no-untyped-def]
+    """Whether the seeded cure surfaced as an ``audit_observation`` event."""
+    audit_entries = agent.journal.read_events_by_type("audit_observation")
+    return any(
+        "[unmerged_work]" in e.content and "ep_settled_cure" in e.content
+        for e in audit_entries
+    )
+
+
 @pytest.mark.asyncio
-async def test_audit_self_model_settlement_reconciler_suppresses_phantom(
+async def test_audit_self_model_settlement_reconciler_suppresses_orphaned_cure(
     make_agent,  # type: ignore[no-untyped-def]
+    mem_fs: dict[str, str],
 ) -> None:
     """Proposal 097 dispatch: with ``settlement_reconciler_enabled`` on, a
     settled PR present in the trailing history is reconciled and threaded into
-    the phantom rules, so a full audit cycle yields zero phantom findings citing
-    that PR — the finding genuinely self-extinguishes."""
+    the orphaned-cure rule, so a full audit cycle yields no finding for the cure
+    bound to that PR — the finding genuinely self-extinguishes."""
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = True
-    _seed_settled_phantom_escalation(agent, pr=2579)
+    _seed_settled_orphaned_cure(agent, mem_fs, pr=2579)
 
     await agent._audit_self_model(iteration=8)
 
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert not any(
-        "[phantom_escalation]" in e.content and "#2579" in e.content
-        for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] phantom_escalation:") and "#2579" in q
-        for q in reloaded.open_questions
-    )
+    assert _orphaned_cure_surfaced(agent) is False
     # The reconciler was consulted for the PR (flag on).
     agent.is_pr_settled.assert_called_with(2579)
 
 
 @pytest.mark.asyncio
-async def test_audit_self_model_settlement_reconciler_off_keeps_phantom(
+async def test_audit_self_model_settlement_reconciler_off_keeps_orphaned_cure(
     make_agent,  # type: ignore[no-untyped-def]
+    mem_fs: dict[str, str],
 ) -> None:
-    """Baseline: with the reconciler flag set off (the committed default is now
+    """Baseline: with the reconciler flag set off (the committed default is
     on, so the test disables it explicitly), the empty ``settled_prs`` is
     threaded everywhere, so the same settled-PR history still surfaces the
-    phantom-escalation finding — byte-identical to pre-change — and
-    ``is_pr_settled`` is never consulted (no ledger observation)."""
+    orphaned-cure finding and ``is_pr_settled`` is never consulted."""
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = False
-    _seed_settled_phantom_escalation(agent, pr=2579)
+    _seed_settled_orphaned_cure(agent, mem_fs, pr=2579)
 
     await agent._audit_self_model(iteration=9)
 
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any(
-        "[phantom_escalation]" in e.content and "#2579" in e.content
-        for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] phantom_escalation:") and "#2579" in q
-        for q in reloaded.open_questions
-    )
+    assert _orphaned_cure_surfaced(agent) is True
     # Flag off ⇒ the reconciler never runs, so ``is_pr_settled`` is untouched.
     agent.is_pr_settled.assert_not_called()
 
@@ -4384,7 +3815,7 @@ async def test_audit_self_model_settlement_record_reconciler_clears_standdown(
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = True
     agent.config.settlement_record_reconciler_enabled = True
-    _seed_settled_phantom_escalation(agent, pr=2579)
+    _seed_settled_orphaned_cure(agent, mem_fs, pr=2579)
     _seed_escalation_standdown(agent, mem_fs, 2579)
     # In production ``reconcile_settled_verdicts`` warms the per-iteration merge-
     # truth memo for every window-named PR by calling the real ``is_pr_settled``;
@@ -4430,7 +3861,7 @@ async def test_audit_self_model_settlement_record_reconciler_off_keeps_standdown
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = True
     agent.config.settlement_record_reconciler_enabled = False
-    _seed_settled_phantom_escalation(agent, pr=2579)
+    _seed_settled_orphaned_cure(agent, mem_fs, pr=2579)
     _seed_escalation_standdown(agent, mem_fs, 2579)
 
     await agent._audit_self_model(iteration=12)
@@ -4982,7 +4413,7 @@ async def test_audit_self_model_record_reconciler_evicts_self_model_rows(
     """Proposal 103 (store 2): with both the 097 and 103 flags on, a full audit
     cycle evicts a settled PR's sole-cited self-model traces — the
     ``[limitation]`` ``open_questions`` row, the ``limitations_known`` source
-    behind it, and a sole-PR ``next_task_directive`` — and lands one
+    behind it — and lands one
     ``self_model`` provenance row in ``settlement_reconciliations.jsonl``. The
     drive runs *after* the audit's own trailing ``save_self_model``, so its disk
     read-modify-write is authoritative and is not clobbered by that save. The
@@ -5004,7 +4435,6 @@ async def test_audit_self_model_record_reconciler_evicts_self_model_rows(
     agent.consciousness.save_self_model(SelfModel(
         limitations_known=["Blocked forever on PR #3131"],
         open_questions=["[limitation] PR #3131 is stuck", "What am I?"],
-        next_task_directive="Finish PR #3131",
     ))
     # Seed three tasks sharing one error fingerprint the seeded limitation does
     # not cover, so rule 3 (``repeated_error_without_limitation``) fires and the
@@ -5047,8 +4477,6 @@ async def test_audit_self_model_record_reconciler_evicts_self_model_rows(
         for q in reloaded.open_questions
     )
     assert "What am I?" in reloaded.open_questions
-    # The sole-PR directive was cleared.
-    assert reloaded.next_task_directive is None
     # One ``self_model`` provenance row landed.
     recon_path = str(
         agent.config.memory_dir / "settlement_reconciliations.jsonl"
@@ -5073,8 +4501,7 @@ async def test_audit_self_model_record_reconciler_preserves_unsettled_multi(
 ) -> None:
     """Proposal 103 guard: the conservative sole-PR rule never over-clears. A
     multi-PR ``limitations_known`` row that includes the settled PR, a
-    ``[limitation]`` row citing a *different* (unsettled) PR, and a directive
-    naming the settled PR *plus* another all survive the audit cycle, and no
+    ``[limitation]`` row citing a *different* (unsettled) PR all survive the audit cycle, and no
     ``self_model`` provenance row is written because nothing changed."""
     from maestro.consciousness import SelfModel
 
@@ -5088,7 +4515,6 @@ async def test_audit_self_model_record_reconciler_preserves_unsettled_multi(
     agent.consciousness.save_self_model(SelfModel(
         limitations_known=["Both #3131 and #4242 pending"],
         open_questions=["[limitation] other PR #4242", "What am I?"],
-        next_task_directive="Land PR #3131 then hand off PR #4242",
     ))
     # Only #3131 is settled + memo-warm; #4242 is neither.
     mem_fs[str(agent.config.memory_dir / "settled_verdicts.jsonl")] = (
@@ -5104,7 +4530,6 @@ async def test_audit_self_model_record_reconciler_preserves_unsettled_multi(
     reloaded = agent.consciousness.load_self_model()
     assert "Both #3131 and #4242 pending" in reloaded.limitations_known
     assert "[limitation] other PR #4242" in reloaded.open_questions
-    assert reloaded.next_task_directive == "Land PR #3131 then hand off PR #4242"
     # Nothing changed, so the record-reconciler ledger is never created.
     recon_path = str(
         agent.config.memory_dir / "settlement_reconciliations.jsonl"
@@ -5267,41 +4692,38 @@ async def test_audit_self_model_record_reconciler_evicts_pr_ledger(
     )
 
 
-def _seed_scrolled_out_phantom_escalation(agent, pr: int = 2579) -> None:  # type: ignore[no-untyped-def]
+def _seed_scrolled_out_orphaned_cure(  # type: ignore[no-untyped-def]
+    agent, mem_fs: dict[str, str], pr: int = 2579,
+) -> None:
     """Seed the scrolled-out shape: a settled PR in the ledger, not the window.
 
-    The escalation-prose ``partial`` carries a **non-remediation** goal, so
-    ``_REMEDIATION_GOAL_PATTERN`` never matches it and the reconciler's trailing
+    The remediation-shaped lap rule 11 counts carries a goal that
+    ``_REMEDIATION_GOAL_PATTERN`` never matches, so the reconciler's trailing
     window contains no ``Remediate PR #N`` record for *pr* — exactly the state
-    reached once the remediation laps scroll off the tail while the claiming
-    record (which keys rule 12 off the *summary*) survives. ``pr`` is present in
-    the durable ``settled_verdicts.jsonl`` ledger from an earlier cycle, so only
-    a ledger-backed pre-filter can darken the finding.
+    reached once the remediation laps scroll off the tail while the cure plan
+    bound to *pr* is still ``implemented``. ``pr`` is present in the durable
+    ``settled_verdicts.jsonl`` ledger from an earlier cycle, so only a
+    ledger-backed pre-filter can darken the finding.
     """
     from maestro.consciousness import SelfModel
     from maestro.memory import TaskRecord
 
-    agent.consciousness.save_self_model(SelfModel())  # empty directive
+    agent.consciousness.save_self_model(SelfModel())
     agent.memory.record_task(TaskRecord(
-        task_id="scrolled-esc-task-1",
-        goal="Investigate the escalation delivery gate",
+        task_id="scrolled-cure-task-1",
+        goal="Remediate the stalled review backlog",
         plan=[],
         outcome="partial",
-        result_summary=f"Escalating PR #{pr} once — no reply from Thomas yet.",
+        result_summary="Backlog still stalled.",
         errors=[],
         duration_secs=1.0,
         timestamp="2026-07-15T00:00:00+00:00",
     ))
-    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
-        return_value=MergeTruth(
-            pr_number=pr,
-            settled=True,
-            state="MERGED",
-            branch_landed=True,
-            source="host_api",
-            observed_at=0.0,
-        ),
+    _seed_orphaned_cure_plan(agent, mem_fs, pr)
+    mem_fs[str(agent.config.memory_dir / "settled_verdicts.jsonl")] = (
+        f'{{"pr_number": {pr}, "settled_at_iteration": 3, "kind": "merged"}}\n'
     )
+    agent.is_pr_settled = _settled_merge_truth(pr)  # type: ignore[method-assign]
 
 
 @pytest.mark.asyncio
@@ -5311,33 +4733,17 @@ async def test_audit_self_model_ledger_prefilter_survives_window_scroll_out(
 ) -> None:
     """Proposal 097 durable dispatch: a PR recorded settled in
     ``settled_verdicts.jsonl`` but **absent** from the current task tail still
-    darkens every phantom finding citing it across a full ``_audit_self_model``
-    cycle.
-
-    Before the durable set, the returned pre-filter was built only from PRs
-    matched in this cycle's window, so the finding re-fired for as many cycles
-    as the claiming record survived. ``is_pr_settled`` is never consulted here —
+    darkens the orphaned-cure finding bound to it across a full
+    ``_audit_self_model`` cycle. ``is_pr_settled`` is never consulted here —
     proving the suppression came from the ledger, not a fresh observation.
     """
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = True
-    _seed_scrolled_out_phantom_escalation(agent, pr=2579)
-    mem_fs[str(agent.config.memory_dir / "settled_verdicts.jsonl")] = (
-        '{"pr_number": 2579, "settled_at_iteration": 3, "kind": "merged"}\n'
-    )
+    _seed_scrolled_out_orphaned_cure(agent, mem_fs, pr=2579)
 
     await agent._audit_self_model(iteration=11)
 
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert not any(
-        "[phantom_escalation]" in e.content and "#2579" in e.content
-        for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] phantom_escalation:") and "#2579" in q
-        for q in reloaded.open_questions
-    )
+    assert _orphaned_cure_surfaced(agent) is False
     # Ledger-backed, not window-bound: no ``Remediate PR #N`` record is in the
     # tail, so the chokepoint is never asked — the set came off disk.
     agent.is_pr_settled.assert_not_called()
@@ -5350,26 +4756,14 @@ async def test_audit_self_model_ledger_prefilter_inert_when_flag_off(
 ) -> None:
     """Flag-off baseline for the scrolled-out shape: the injected ``settled_prs``
     is empty regardless of what the ledger holds, so the same history still
-    surfaces the phantom-escalation finding and the ledger is never read."""
+    surfaces the orphaned-cure finding and the ledger is never read."""
     agent = make_agent()
     agent.config.settlement_reconciler_enabled = False
-    _seed_scrolled_out_phantom_escalation(agent, pr=2579)
-    mem_fs[str(agent.config.memory_dir / "settled_verdicts.jsonl")] = (
-        '{"pr_number": 2579, "settled_at_iteration": 3, "kind": "merged"}\n'
-    )
+    _seed_scrolled_out_orphaned_cure(agent, mem_fs, pr=2579)
 
     await agent._audit_self_model(iteration=12)
 
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any(
-        "[phantom_escalation]" in e.content and "#2579" in e.content
-        for e in audit_entries
-    )
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] phantom_escalation:") and "#2579" in q
-        for q in reloaded.open_questions
-    )
+    assert _orphaned_cure_surfaced(agent) is True
     agent.is_pr_settled.assert_not_called()
 
 
@@ -5387,7 +4781,6 @@ async def test_audit_phase_exception_propagates(make_agent) -> None:  # type: ig
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._audit_self_model = AsyncMock(  # type: ignore[method-assign]
@@ -5409,92 +4802,11 @@ async def test_audit_phase_exception_propagates(make_agent) -> None:  # type: ig
 
 
 @pytest.mark.asyncio
-async def test_contemplate_threads_audit_findings_into_update_self_model(
-    make_agent,
-) -> None:  # type: ignore[no-untyped-def]
-    """Contemplation passes the latest audit findings to ``update_self_model``."""
-    from maestro.audit_checks import AuditFinding
-    from maestro.memory import AuditResult
-
-    agent = make_agent()
-    # Pre-seed an audit result so contemplate picks it up.
-    agent.memory.append_audit_result(AuditResult(
-        iteration=1,
-        timestamp="2026-04-24T00:00:00Z",
-        findings=[
-            AuditFinding(
-                kind="contradicted_claim",
-                statement="claim X",
-                cites=["tA"],
-                rule="success_claim_vs_rate",
-            ),
-        ],
-        rules_fired=["success_claim_vs_rate"],
-    ))
-
-    from maestro.consciousness import SelfModel as _SelfModel
-
-    agent.consciousness.introspect = AsyncMock(return_value="some reflection")  # type: ignore[method-assign]
-    update_mock = AsyncMock(return_value=_SelfModel())
-    agent.consciousness.update_self_model = update_mock  # type: ignore[method-assign]
-
-    await agent.contemplate()
-
-    update_mock.assert_called_once()
-    kwargs = update_mock.call_args.kwargs
-    passed = kwargs.get("recent_audit_findings")
-    assert passed is not None
-    assert len(passed) == 1
-    assert passed[0].kind == "contradicted_claim"
-    assert passed[0].rule == "success_claim_vs_rate"
-
-
-@pytest.mark.asyncio
-async def test_contemplate_passes_none_when_no_audit_history(
-    make_agent,
-) -> None:  # type: ignore[no-untyped-def]
-    """No audit history -> ``recent_audit_findings=None`` on the call."""
-    from maestro.consciousness import SelfModel as _SelfModel
-
-    agent = make_agent()
-    agent.consciousness.introspect = AsyncMock(return_value="some reflection")  # type: ignore[method-assign]
-    update_mock = AsyncMock(return_value=_SelfModel())
-    agent.consciousness.update_self_model = update_mock  # type: ignore[method-assign]
-
-    await agent.contemplate()
-
-    kwargs = update_mock.call_args.kwargs
-    assert kwargs.get("recent_audit_findings") is None
-
-
-@pytest.mark.asyncio
-async def test_contemplate_tolerates_audit_memory_read_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """``get_most_recent_audit`` raising does not abort contemplation."""
-    from maestro.consciousness import SelfModel as _SelfModel
-
-    agent = make_agent()
-    agent.consciousness.introspect = AsyncMock(return_value="reflection text")  # type: ignore[method-assign]
-    update_mock = AsyncMock(return_value=_SelfModel())
-    agent.consciousness.update_self_model = update_mock  # type: ignore[method-assign]
-
-    with patch.object(
-        agent.memory, "get_most_recent_audit",
-        side_effect=RuntimeError("boom"),
-    ):
-        await agent.contemplate()
-
-    update_mock.assert_called_once()
-    # Failure path: ``recent_audit_findings`` stays None rather than crashing.
-    assert update_mock.call_args.kwargs.get("recent_audit_findings") is None
-
-
-@pytest.mark.asyncio
 async def test_audit_self_model_propagates_journal_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Journal write failure propagates — uniform fail-loud with the other persists.
 
-    The audit's three side-effects (``save_self_model``, the per-finding
-    ``audit_observation`` journal writes, and ``append_audit_result``) all
-    fail through the iteration-level handler. A journal I/O error must
+    The audit's side-effects (the per-finding ``audit_observation`` journal
+    writes and ``append_audit_result``) both fail through the iteration-level handler. A journal I/O error must
     surface, not be swallowed — matching the method's docstring and the
     fail-loud invariant.
     """
@@ -5508,7 +4820,7 @@ async def test_audit_self_model_propagates_journal_failure(make_agent) -> None: 
         ),
     ]
     with (
-        patch("maestro.audit_checks.run_all_checks", return_value=findings),
+        patch("maestro.audit_checks.check_evolution_impact_reviews", return_value=findings),
         patch.object(
             agent.journal, "record_event",
             side_effect=RuntimeError("journal down"),
@@ -5518,10 +4830,10 @@ async def test_audit_self_model_propagates_journal_failure(make_agent) -> None: 
     ):
         await agent._audit_self_model(iteration=4)
 
-    # ``save_self_model`` runs before the journal loop, so the [audit]
-    # open_question was persisted before the failure propagated.
+    # The audit makes no self-model write (#4754), so no ``[audit]`` entry
+    # reaches the self-model on this path either.
     model = agent.consciousness.load_self_model()
-    assert any(q.startswith("[audit]") for q in model.open_questions)
+    assert not any(q.startswith("[audit]") for q in model.open_questions)
 
     # ``append_audit_result`` sits after the journal loop and is never
     # reached, so no AuditResult was recorded — the failure propagates
@@ -5530,200 +4842,13 @@ async def test_audit_self_model_propagates_journal_failure(make_agent) -> None: 
 
 
 @pytest.mark.asyncio
-async def test_audit_self_model_saves_before_writing_journal(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Self-model save MUST precede the audit_observation journal writes.
-
-    Cross-file invariant: a crash between the two writes should leave
-    persisted findings without a journal entry rather than the inverse
-    (orphan journal entries citing findings the self-model never
-    recorded). ``atomic_write`` only guarantees per-file atomicity, so
-    ordering is the only lever we have.
-    """
-    from maestro.audit_checks import AuditFinding
-
-    agent = make_agent()
-    findings = [
-        AuditFinding(
-            kind="contradicted_claim", statement="s",
-            cites=["t1"], rule="success_claim_vs_rate",
-        ),
-    ]
-
-    call_order: list[str] = []
-    original_save = agent.consciousness.save_self_model
-    original_write = agent.journal.record_event
-
-    def tracked_save(*args, **kwargs):  # type: ignore[no-untyped-def]
-        call_order.append("save_self_model")
-        return original_save(*args, **kwargs)
-
-    def tracked_write(*args, **kwargs):  # type: ignore[no-untyped-def]
-        call_order.append("record_event")
-        return original_write(*args, **kwargs)
-
-    with (
-        patch("maestro.audit_checks.run_all_checks", return_value=findings),
-        patch.object(
-            agent.consciousness, "save_self_model", side_effect=tracked_save,
-        ),
-        patch.object(
-            agent.journal, "record_event", side_effect=tracked_write,
-        ),
-    ):
-        await agent._audit_self_model(iteration=11)
-
-    save_idx = call_order.index("save_self_model")
-    write_idx = call_order.index("record_event")
-    assert save_idx < write_idx, (
-        f"save_self_model must precede record_event, got order: {call_order}"
-    )
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_skips_stale_entry_corpus_when_flag_off(  # type: ignore[no-untyped-def]
+async def test_audit_self_model_emits_no_retired_stale_entry_finding(  # type: ignore[no-untyped-def]
     make_agent,
 ) -> None:
-    """``audit_stale_entry_enabled=False`` (explicit override) → corpus is None.
-
-    The flag is the single decision point for rule 6: when false, the
-    agent must not pay the corpus-build cost and must pass
-    ``stale_entry_corpus=None`` to ``run_all_checks`` so rule 6 stays
-    silent.
-    """
-    from unittest.mock import MagicMock
-
-    agent = make_agent()
-    agent.config.audit_stale_entry_enabled = False
-
-    spy = MagicMock(return_value=[])
-    with patch("maestro.audit_checks.run_all_checks", side_effect=spy):
-        await agent._audit_self_model(iteration=12)
-
-    spy.assert_called_once()
-    assert spy.call_args.kwargs.get("stale_entry_corpus") is None
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_builds_stale_entry_corpus_when_flag_on(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """Flag on → corpus union of journal / tasks / audits / resolutions.
-
-    Seeds one item per source so a single assertion proves all four
-    feeds reach ``run_all_checks``.
-    """
-    from unittest.mock import MagicMock
-
-    from maestro.audit_checks import AuditFinding
-    from maestro.consciousness import SelfModel
-    from maestro.memory import (
-        AuditResult,
-        PlanStep,
-        QuestionResolution,
-        TaskRecord,
-    )
-
-    agent = make_agent()
-    agent.config.audit_stale_entry_enabled = True
-    # Seed self-model with an entry whose tokens won't appear in the
-    # corpus — but we don't care about rule 6 firing here, just that
-    # the corpus is forwarded.
-    agent.consciousness.save_self_model(SelfModel(
-        capabilities_known=["alpha", "beta", "gamma"],
-    ))
-    agent.journal.write_thought(
-        content="JOURNAL_TOKEN_journal_evidence",
-        entry_type="reflection",
-        triggered_by="agent_tool",
-    )
-    agent.memory.record_task(TaskRecord(
-        task_id="t-stale-1",
-        goal="TASK_TOKEN_task_evidence",
-        plan=[PlanStep(step_id="s1", description="d", status="done")],
-        outcome="success",
-        result_summary="",
-        errors=[],
-        duration_secs=0.1,
-        timestamp="2026-04-26T00:00:00+00:00",
-        key_findings="FINDINGS_TOKEN_findings_evidence",
-    ))
-    agent.memory.append_audit_result(AuditResult(
-        iteration=1,
-        timestamp="2026-04-26T00:00:00+00:00",
-        findings=[AuditFinding(
-            kind="contradicted_claim",
-            statement="AUDIT_TOKEN_audit_evidence",
-            cites=[],
-            rule="success_claim_vs_rate",
-        )],
-        rules_fired=["success_claim_vs_rate"],
-    ))
-    agent.memory.append_question_resolution(QuestionResolution(
-        resolution_id="r1",
-        iteration=1,
-        timestamp="2026-04-26T00:00:00+00:00",
-        question="Probe?",
-        task_id="t1",
-        outcome="success",
-        disposition="kept",
-        finding="RESOLUTION_TOKEN_resolution_evidence",
-    ))
-
-    spy = MagicMock(return_value=[])
-    with patch("maestro.audit_checks.run_all_checks", side_effect=spy):
-        await agent._audit_self_model(iteration=13)
-
-    spy.assert_called_once()
-    corpus = spy.call_args.kwargs.get("stale_entry_corpus")
-    assert corpus is not None
-    joined = "\n".join(corpus)
-    assert "JOURNAL_TOKEN_journal_evidence" in joined
-    assert "TASK_TOKEN_task_evidence" in joined
-    assert "FINDINGS_TOKEN_findings_evidence" in joined
-    assert "AUDIT_TOKEN_audit_evidence" in joined
-    assert "RESOLUTION_TOKEN_resolution_evidence" in joined
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_writes_stale_entry_open_question_when_enabled(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """End-to-end: flag on + stale entry → ``[audit] stale_entry: …`` row."""
+    """The retired ``stale_entry`` rule (169 r2) yields no finding; other rules still run."""
     from maestro.consciousness import SelfModel
 
     agent = make_agent()
-    agent.config.audit_stale_entry_enabled = True
-    # Three capabilities (cardinality floor satisfied), tokens chosen so
-    # they won't accidentally overlap with the empty journal/tasks/audit
-    # corpus the seeded agent has.
-    agent.consciousness.save_self_model(SelfModel(
-        capabilities_known=[
-            "widget polishing",
-            "lawnmower racing",
-            "horseshoe sharpening",
-        ],
-    ))
-
-    await agent._audit_self_model(iteration=14)
-
-    audit_entries = agent.journal.read_events_by_type("audit_observation")
-    assert any("[stale_entry]" in e.content for e in audit_entries)
-    reloaded = agent.consciousness.load_self_model()
-    assert any(
-        q.startswith("[audit] stale_entry:")
-        for q in reloaded.open_questions
-    )
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_no_stale_entry_finding_when_disabled(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """Flag off + same scenario → no ``stale_entry`` finding (other rules still run)."""
-    from maestro.consciousness import SelfModel
-
-    agent = make_agent()
-    agent.config.audit_stale_entry_enabled = False
     agent.consciousness.save_self_model(SelfModel(
         capabilities_known=[
             "widget polishing",
@@ -5734,77 +4859,8 @@ async def test_audit_self_model_no_stale_entry_finding_when_disabled(  # type: i
 
     await agent._audit_self_model(iteration=15)
 
-    reloaded = agent.consciousness.load_self_model()
-    assert not any(
-        q.startswith("[audit] stale_entry:")
-        for q in reloaded.open_questions
-    )
-
-
-@pytest.mark.asyncio
-async def test_audit_self_model_stale_entry_does_not_re_flag_same_entry(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """Rule 6 fires once per stale entry per audit-history window.
-
-    The audit's own outputs feed back into its corpus: the
-    ``audit_observation`` journal entry written on cycle 1 and the
-    matching ``AuditResult.findings[*].statement`` both contain the
-    flagged entry's verbatim text. On the next cycle, that entry's
-    tokens overlap with those corpus items via prefix-match, so the
-    rule classifies the entry *live* and does not re-flag it — even
-    though the LLM has not removed it. The per-rule cap of 1 means
-    cycle 2 surfaces the next stale entry (advancing through the
-    field), and once every stale entry is in audit history the rule
-    falls silent until the audit window rolls past those rows. This
-    is the documented design — the single nag per entry is enough
-    attention; persistent re-firing would burn prompt budget without
-    producing additional verdicts.
-    """
-    from maestro.consciousness import SelfModel
-
-    agent = make_agent()
-    agent.config.audit_stale_entry_enabled = True
-    agent.consciousness.save_self_model(SelfModel(
-        capabilities_known=[
-            "widget polishing",
-            "lawnmower racing",
-            "horseshoe sharpening",
-        ],
-    ))
-
-    # Cycle 1 — per-rule cap = 1, so exactly one stale_entry row.
-    await agent._audit_self_model(iteration=20)
-    after_first = [
-        q for q in agent.consciousness.load_self_model().open_questions
-        if q.startswith("[audit] stale_entry:")
-    ]
-    assert len(after_first) == 1
-    flagged_first = after_first[0]
-    assert "widget polishing" in flagged_first
-
-    # Cycle 2 — LLM has not acted; "widget polishing" now appears in
-    # the audit-observation journal entry and the AuditResult row from
-    # cycle 1, so the feedback path classifies it live. The rule must
-    # not re-flag it; the per-rule cap = 1 means at most one new row,
-    # and that row must reference a *different* entry.
-    await agent._audit_self_model(iteration=21)
-    after_second = [
-        q for q in agent.consciousness.load_self_model().open_questions
-        if q.startswith("[audit] stale_entry:")
-    ]
-    # Exactly one new stale_entry row was added (or zero, if all
-    # remaining entries also classify live somehow); none of them may
-    # repeat the cycle-1 entry text.
-    new_rows = [q for q in after_second if q not in after_first]
-    assert len(new_rows) <= 1
-    assert all("widget polishing" not in q for q in new_rows), (
-        "rule 6 must not re-flag an entry already surfaced on a prior "
-        "cycle — its own audit-history output classifies the entry "
-        "live on the next pass"
-    )
-
-
+    audit_entries = agent.journal.read_events_by_type("audit_observation")
+    assert not any("[stale_entry]" in e.content for e in audit_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -6674,38 +5730,16 @@ async def test_sound_verdict_clears_the_notice_so_a_recurrence_asks_again(make_a
 
 
 @pytest.mark.asyncio
-async def test_environment_hold_writes_a_bounded_repair_directive(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """An empty ``next_task_directive`` is filled with the bounded repair ask."""
-    agent = make_agent()
-    agent.config.gate_environment_oracle_enabled = True
-    _seed_approved_plan(agent, "env_dir", "Env Dir")
-    agent._vcs.rev_parse.return_value = "head0"
-    agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
-
-    with (
-        patch("maestro.loop.plan_holds.gate_environment_verdict", return_value=_unprovisioned()),
-        patch.object(agent, "ask_thomas", AsyncMock(return_value="")),
-    ):
-        await agent._implement_approved_plans(iteration=1)
-
-    directive = agent.consciousness.load_self_model().next_task_directive
-    assert directive is not None
-    assert directive.startswith("Environment repair: UNPROVISIONED")
-    assert len(directive) <= Consciousness.MAX_DIRECTIVE_CHARS
-
-
-@pytest.mark.asyncio
-async def test_environment_hold_does_not_overwrite_occupied_directive(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """First-writer-wins: an occupied directive slot is preserved, and the plan
-    is still held."""
+async def test_environment_hold_holds_without_a_self_model_write(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """The environment hold stamps the plan and asks Thomas without ever
+    reading or writing the self-model."""
     agent = make_agent()
     agent.config.gate_environment_oracle_enabled = True
     _seed_approved_plan(agent, "env_occ", "Env Occ")
     agent._vcs.rev_parse.return_value = "head0"
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "existing directive"
-    agent.consciousness.save_self_model(model)
     agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
+    agent.consciousness.load_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
 
     with (
         patch("maestro.loop.plan_holds.gate_environment_verdict", return_value=_unprovisioned()),
@@ -6713,10 +5747,8 @@ async def test_environment_hold_does_not_overwrite_occupied_directive(make_agent
     ):
         await agent._implement_approved_plans(iteration=1)
 
-    assert (
-        agent.consciousness.load_self_model().next_task_directive
-        == "existing directive"
-    )
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
     plan = agent.memory.get_plan("env_occ")
     assert plan is not None
     assert plan.environment_hold_fingerprint == "fp1"
@@ -6923,7 +5955,6 @@ async def test_no_eligible_plans_pays_for_no_runnability_probe(make_agent) -> No
 
     refresh.assert_not_called()
     ask.assert_not_awaited()
-    assert agent.consciousness.load_self_model().next_task_directive is None
 
 
 @pytest.mark.asyncio
@@ -7081,7 +6112,6 @@ async def test_flag_off_selection_sheds_a_legacy_stamp(make_agent) -> None:  # t
     runs — but a stamp left by an earlier flag-on run must still not outlive its
     hold, and the per-plan release in the selection loop sheds it."""
     agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = False
     agent.config.wip_primacy_enabled = False
     assert agent.config.gate_environment_oracle_enabled is False
     agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
@@ -7126,19 +6156,16 @@ async def test_release_environment_hold_state_does_both_releases(make_agent) -> 
     assert released.environment_hold_fingerprint is None
 
 
-
 @pytest.mark.asyncio
 async def test_implement_approved_plans_environment_oracle_flag_off_is_byte_identical(make_agent) -> None:  # type: ignore[no-untyped-def]
     """133: with the flag off no runnability probe is issued at all — the approved
-    plan is implemented, no directive is written, and no verdict or notice row is
+    plan is implemented, and no verdict or notice row is
     persisted, byte-identical to today.
 
-    Lives here rather than beside its ``pre_mint_gate`` sibling in
-    ``tests/test_agent.py`` because that file carries a shrink-only size pin
-    (``tests/test_source_file_size.py``).
+    Lives here rather than in ``tests/test_agent.py`` because that file
+    carries a shrink-only size pin (``tests/test_source_file_size.py``).
     """
     agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = False
     agent.config.wip_primacy_enabled = False
     assert agent.config.gate_environment_oracle_enabled is False
     agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
@@ -7156,7 +6183,6 @@ async def test_implement_approved_plans_environment_oracle_flag_off_is_byte_iden
     refresh.assert_not_called()
     record.assert_not_called()
     agent.implement_plan.assert_awaited_once_with("flag_off")
-    assert agent.consciousness.load_self_model().next_task_directive is None
 
 @pytest.mark.asyncio
 async def test_dirty_working_tree_refusal_does_not_charge_the_plan(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -7222,8 +6248,7 @@ async def test_environment_terminal_holds_plan_no_demote_no_pr(make_agent) -> No
     """proposal 133: an ``ENVIRONMENT`` convergence terminal (flag on) holds the
     plan ``approved`` — the branch is cleaned up, no PR opens, no issue is filed,
     ``failure_count`` stays 0, ``inherited_hold_count`` is untouched, the
-    verdict's fingerprint is stamped, and the repair directive fills the empty
-    slot."""
+    verdict's fingerprint is stamped, and no self-model state is written."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     agent.config.gate_environment_oracle_enabled = True
@@ -7285,9 +6310,6 @@ async def test_environment_terminal_holds_plan_no_demote_no_pr(make_agent) -> No
     assert stored.inherited_hold_main_sha is None
     assert stored.environment_hold_fingerprint == "env-fp"
 
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive.startswith("Environment repair:")
-
 
 @pytest.mark.asyncio
 async def test_environment_terminal_flag_off_demotes_as_before(make_agent) -> None:  # type: ignore[no-untyped-def]
@@ -7338,15 +6360,14 @@ async def test_environment_terminal_flag_off_demotes_as_before(make_agent) -> No
 
 
 @pytest.mark.asyncio
-async def test_environment_terminal_leaves_an_occupied_directive_slot(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """The repair directive is a bridge into an *empty* slot, never an overwrite."""
+async def test_environment_terminal_writes_no_self_model(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """The mid-attempt environment hold never reads or writes the self-model."""
     agent = make_agent()
     agent.config.gate_observation_enabled = True
     agent.config.gate_environment_oracle_enabled = True
     _seed_approved_plan(agent, "env_hold_occ", "Env Hold Occupied")
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "Already here"
-    agent.consciousness.save_self_model(model)
+    agent.consciousness.load_self_model = MagicMock()  # type: ignore[method-assign]
+    agent.consciousness.save_self_model = MagicMock()  # type: ignore[method-assign]
 
     red = _red_observation("file.py")
     pre_fix = QualityGateResult(
@@ -7380,7 +6401,8 @@ async def test_environment_terminal_leaves_an_occupied_directive_slot(make_agent
     ):
         await agent.implement_plan("env_hold_occ")
 
-    assert agent.consciousness.load_self_model().next_task_directive == "Already here"
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -7657,7 +6679,6 @@ async def test_environment_terminal_without_a_verdict_preserves_a_prior_stamp(ma
     assert stored.status == "approved"
     assert stored.failure_count == 0
     assert stored.environment_hold_fingerprint == "prior-fp"
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 # ── plan_holds.stamp_terminal_environment_hold, directly (proposal 133) ─────────

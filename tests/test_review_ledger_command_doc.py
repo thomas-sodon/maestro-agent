@@ -382,3 +382,38 @@ def test_review_changes_nulls_plan_path_for_unrelated_plan() -> None:
     assert "or when Synthesize found it unrelated to this diff" in persist, (
         "Persist must null plan_path for a same-repo plan unrelated to this diff."
     )
+
+
+def test_ledger_declined_status_never_flips() -> None:
+    doc = _REVIEW_DOC.read_text(encoding="utf-8")
+    section = _section_between(doc, "## Review-findings ledger", "## What to skip")
+    assert "new | open | fixed | declined" in section
+    assert "never flip declined → fixed and never reopen it" in section
+    assert '"declined (carried)"' in section
+    assert "`--declined <json-file>`" in doc
+    assert "declined_reason" in section
+    assert "declined_by" in section
+
+
+def test_polish_gate_memo_uses_side_index() -> None:
+    doc = _POLISH_DOC.read_text(encoding="utf-8")
+    assert "GIT_INDEX_FILE=$idx git add -A" in doc
+    assert "GIT_INDEX_FILE=$idx git write-tree" in doc
+    assert "last_green_tree" in doc
+    assert "last_green_scope" in doc
+    assert "gates_green: true (memo)" in doc
+    assert "git add -N" not in doc
+    assert "A scoped green never satisfies a `full` round." in doc
+
+
+def test_polish_gates_scoped_uses_gate_scope() -> None:
+    doc = _POLISH_DOC.read_text(encoding="utf-8")
+    assert "`--gates scoped|full`" in doc
+    assert "python3.14 -m maestro.cli gate-scope --json" in doc
+    assert "`selected`" in doc
+    assert "--no-cov" in doc
+
+
+def test_polish_out_of_lane_ledger_issue_is_declined() -> None:
+    doc = _POLISH_DOC.read_text(encoding="utf-8")
+    assert "`declined_reason` `out-of-lane`" in doc

@@ -1,0 +1,14 @@
+{
+  "id": "B1_propose_plan_grounded_paths",
+  "tier": "B",
+  "caller": "propose_plan",
+  "k": 3,
+  "need": 2,
+  "max_usd": 9.0,
+  "input": {
+    "issue_number": 9002,
+    "title": "maestro:capability — `maestro cost-report --json` omits the billing method",
+    "body": "The JSON form of cost-report does not say whether spend was API-key metered or an OAuth estimate."
+  },
+  "oracles": ["plan_parses", "files_affected_exist"]
+}

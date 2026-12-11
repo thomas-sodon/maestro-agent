@@ -1,6 +1,6 @@
 """Proposal 140 step 4 — the SDK seam resolves effort from the call-policy registry.
 
-Under ``[sdk] call_policy_resolution_enabled`` the public ``query`` /
+Unconditionally (proposal 161 step 4) the public ``query`` /
 ``create_session`` / ``query_on_session`` delegators replace the call site's
 effort with ``call_policy.tier_effort(caller)``, refuse a missing or
 unregistered caller, tag each session with its resolved effort, and refuse a
@@ -17,7 +17,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro import sdk
+from maestro.call_policy import CALL_POLICIES
+from maestro.config import Config
 from maestro.sdk import QueryOptions, QueryResult
+from maestro.tool_surface import SHELL_CAPABLE_BUILTINS
 
 
 class _Session:
@@ -38,10 +41,20 @@ def provider() -> Iterator[MagicMock]:
         yield mock
 
 
-@pytest.fixture
-def enabled() -> None:
-    """Turn the seam resolution on (the conftest owner restores it)."""
-    sdk.configure_call_policy_resolution(True)
+_HOOKS: dict[str, Any] = {"PreToolUse": [object()]}
+
+
+@pytest.fixture(autouse=True)
+def configured() -> None:
+    """Bind the seam's tool-surface config (the conftest owner restores it)."""
+    sdk.configure_tool_surface_config(Config())
+
+
+def _opts(caller: str, **kwargs: Any) -> QueryOptions:
+    """Options a caller's own surface admits (hooks on a shell-capable one)."""
+    surface = CALL_POLICIES[caller].surface
+    hooks = _HOOKS if surface.builtins & SHELL_CAPABLE_BUILTINS else None
+    return QueryOptions(caller=caller, hooks=hooks, **kwargs)
 
 
 def _sent_options(mock: AsyncMock) -> Any:
@@ -49,7 +62,6 @@ def _sent_options(mock: AsyncMock) -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 @pytest.mark.parametrize(
     ("caller", "effort"),
     [("execute_step", "low"), ("self_review", "high"), ("propose_plan", "medium")],
@@ -57,7 +69,7 @@ def _sent_options(mock: AsyncMock) -> Any:
 async def test_query_resolves_tier_effort(
     provider: MagicMock, caller: str, effort: str,
 ) -> None:
-    options = QueryOptions(caller=caller)
+    options = _opts(caller)
     await sdk.query("p", options=options)
     sent = _sent_options(provider.query)
     assert sent.effort == effort
@@ -66,7 +78,6 @@ async def test_query_resolves_tier_effort(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 @pytest.mark.parametrize(
     ("caller", "effort"),
     [("execute_step", "low"), ("self_review", "high"), ("propose_plan", "medium")],
@@ -74,7 +85,7 @@ async def test_query_resolves_tier_effort(
 async def test_create_session_resolves_and_tags(
     provider: MagicMock, caller: str, effort: str,
 ) -> None:
-    options = QueryOptions(caller=caller, effort="max")
+    options = _opts(caller, effort="max")
     session = await sdk.create_session(options=options)
     assert _sent_options(provider.create_session).effort == effort
     assert session.__dict__[sdk._SESSION_EFFORT_ATTR] == effort
@@ -82,26 +93,24 @@ async def test_create_session_resolves_and_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 @pytest.mark.parametrize(
     "options", [None, QueryOptions(), QueryOptions(caller="not_a_registered_caller")],
 )
 async def test_unresolvable_call_is_refused(
     provider: MagicMock, options: QueryOptions | None,
 ) -> None:
-    with pytest.raises(ValueError, match="call_policy_resolution_enabled"):
+    with pytest.raises(ValueError, match="call_policy"):
         await sdk.query("p", options=options)
-    with pytest.raises(ValueError, match="call_policy_resolution_enabled"):
+    with pytest.raises(ValueError, match="call_policy"):
         await sdk.create_session(options=options)
     provider.query.assert_not_called()
     provider.create_session.assert_not_called()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 async def test_matching_turn_dispatches(provider: MagicMock) -> None:
     session = await sdk.create_session(
-        options=QueryOptions(caller="implement_plan"),
+        options=_opts("implement_plan"),
     )
     result = await sdk.query_on_session(session, "p", caller="auto_fix")
     assert result.response == "turn"
@@ -109,10 +118,9 @@ async def test_matching_turn_dispatches(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 async def test_mismatched_turn_raises(provider: MagicMock) -> None:
     session = await sdk.create_session(
-        options=QueryOptions(caller="implement_plan"),
+        options=_opts("implement_plan"),
     )
     with pytest.raises(ValueError, match="self_review"):
         await sdk.query_on_session(session, "p", caller="self_review")
@@ -120,10 +128,9 @@ async def test_mismatched_turn_raises(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 async def test_none_caller_turn_raises(provider: MagicMock) -> None:
     session = await sdk.create_session(
-        options=QueryOptions(caller="implement_plan"),
+        options=_opts("implement_plan"),
     )
     with pytest.raises(ValueError, match="no caller tag"):
         await sdk.query_on_session(session, "p")
@@ -131,51 +138,35 @@ async def test_none_caller_turn_raises(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 @pytest.mark.parametrize("session", [_Session(), MagicMock(), object()])
 async def test_untagged_session_raises(provider: MagicMock, session: Any) -> None:
+    with pytest.raises(ValueError, match="no surface tag"):
+        await sdk.query_on_session(session, "p", caller="auto_fix")
+    provider.query_on_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_effort_untagged_session_raises(provider: MagicMock) -> None:
+    from maestro.tool_surface import effective_surface
+
+    session = _Session()
+    setattr(
+        session, sdk._SESSION_SURFACE_ATTR,
+        effective_surface("auto_fix", grounded=False),
+    )
     with pytest.raises(ValueError, match="opened at None"):
         await sdk.query_on_session(session, "p", caller="auto_fix")
     provider.query_on_session.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_flag_off_passes_options_through(provider: MagicMock) -> None:
-    options = QueryOptions(caller="execute_step", effort="max")
-    await sdk.query("p", options=options)
-    assert _sent_options(provider.query) is options
-    session = await sdk.create_session(options=options)
-    assert _sent_options(provider.create_session) is options
-    assert sdk._SESSION_EFFORT_ATTR not in session.__dict__
-    await sdk.query_on_session(session, "p", caller="self_review")
-    provider.query_on_session.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_flag_off_none_options_session_untagged(provider: MagicMock) -> None:
-    session = await sdk.create_session()
-    assert sdk._SESSION_EFFORT_ATTR not in session.__dict__
-    await sdk.query("p")
-    assert _sent_options(provider.query) is None
-
-
-def test_configure_toggles_global() -> None:
-    sdk.configure_call_policy_resolution(True)
-    assert sdk._call_policy_resolution_enabled is True
-    sdk.configure_call_policy_resolution(False)
-    assert sdk._call_policy_resolution_enabled is False
-
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
 async def test_single_use_call_resolves_to_tier_and_dispatches(
     provider: MagicMock,
 ) -> None:
-    from maestro.call_policy import CALL_POLICIES, single_use_call
+    from maestro.call_policy import single_use_call
 
     provider.disconnect_session = AsyncMock()
-    assert CALL_POLICIES["propose_plan"].effort == "high"
+    assert CALL_POLICIES["propose_plan"].effort == "medium"
     result = await single_use_call("propose_plan", "p", system=None)
     assert result.response == "turn"
     assert _sent_options(provider.create_session).effort == "medium"

@@ -14,14 +14,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro.ci_diagnosis import CheckRun
-from maestro.evolution_fuel import DetectorOutcome
+from maestro.evolution_fuel import (
+    DetectorOutcome,
+    format_gap_decision_ask,
+    gap_decision_closed_row,
+    gap_issue_url,
+)
 from maestro.gap_store import (
     GapStore,
     GapStoreSchemaError,
     build_gap_store,
 )
 from maestro.issues import IssueTracker
+from maestro.journal import Journal
 from maestro.loop import plan_holds, self_health
+from maestro.messaging import Message
 from maestro.vcs import RefCheckRuns
 from tests.component.mock_vcs import MockCodeHost
 
@@ -167,18 +174,18 @@ def test_open_inherited_gate_uses_the_stamped_head() -> None:
 
 
 def _hold_agent() -> Any:
-    agent = MagicMock()
-    agent.consciousness.load_self_model.return_value = MagicMock(next_task_directive="")
-    return agent
+    return MagicMock()
 
 
 def test_record_inherited_hold_opens_gate_once() -> None:
     agent = _hold_agent()
     plan = MagicMock(plan_id="p1", title="t")
     with patch.object(self_health, "open_inherited_gate") as gate:
-        plan_holds.record_inherited_hold(agent, plan, "ids", 1, SHA)
+        plan_holds.record_inherited_hold(agent, plan, "ids", SHA)
     gate.assert_called_once_with(agent, plan, "ids", SHA)
-    agent.consciousness.save_self_model.assert_called_once()
+    agent.journal.record_event.assert_called_once()
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 def test_record_inherited_hold_survives_gate_store_error(
@@ -193,11 +200,10 @@ def test_record_inherited_hold_survives_gate_store_error(
         ),
         caplog.at_level(logging.WARNING, logger="maestro"),
     ):
-        plan_holds.record_inherited_hold(agent, plan, "ids", 1, SHA)
+        plan_holds.record_inherited_hold(agent, plan, "ids", SHA)
     assert "Could not open the maestro:gate issue" in caplog.text
     agent.journal.record_event.assert_called_once()
-    model = agent.consciousness.save_self_model.call_args.args[0]
-    assert model.next_task_directive.startswith("Base repair:")
+    agent.consciousness.save_self_model.assert_not_called()
 
 
 def test_record_inherited_hold_survives_gap_store_schema_error(
@@ -212,10 +218,9 @@ def test_record_inherited_hold_survives_gap_store_schema_error(
         ),
         caplog.at_level(logging.WARNING, logger="maestro"),
     ):
-        plan_holds.record_inherited_hold(agent, plan, "ids", 1, SHA)
+        plan_holds.record_inherited_hold(agent, plan, "ids", SHA)
     assert "Could not open the maestro:gate issue" in caplog.text
-    model = agent.consciousness.save_self_model.call_args.args[0]
-    assert model.next_task_directive.startswith("Base repair:")
+    agent.journal.record_event.assert_called_once()
 
 
 def test_prestep_starts_no_subprocess_and_no_gate() -> None:
@@ -404,9 +409,30 @@ def test_reply_build_applies_and_is_consumed() -> None:
     agent.message_store.get_thread.assert_called_once_with("q1")
 
 
+def test_apply_gap_decision_reply_threads_store() -> None:
+    """The open GapStore is threaded into ``apply_gap_decision`` and closed."""
+    question = _msg("q1", "maestro", "[gap-decision #7] x")
+    reply = _msg("r1", "thomas", "build scope it to the cli", "q1")
+    agent = _thread_agent(question, reply)
+    store = MagicMock()
+    with (
+        patch.object(self_health, "build_gap_store", return_value=store) as build,
+        patch.object(
+            self_health, "apply_gap_decision", return_value=True,
+        ) as applied,
+    ):
+        assert asyncio.run(self_health.apply_gap_decision_reply(agent, reply)) is True
+    build.assert_called_once_with(agent.config)
+    store.close.assert_called_once_with()
+    kwargs = applied.call_args.kwargs
+    assert kwargs["store"] is store
+    assert kwargs["reply_id"] == "r1"
+    assert kwargs["note"] == "scope it to the cli"
+
+
 def test_second_reply_is_ignored() -> None:
     question = _msg("q1", "maestro", "[gap-decision #7] x")
-    first, second = _msg("r1", "thomas", "buy", "q1"), _msg("r2", "thomas", "build", "q1")
+    first, second = _msg("r1", "thomas", "park", "q1"), _msg("r2", "thomas", "build", "q1")
     agent = _thread_agent(question, first, second)
     assert asyncio.run(self_health.apply_gap_decision_reply(agent, second)) is True
     agent.issues.remove_label.assert_not_called()
@@ -423,7 +449,8 @@ def test_unparseable_reply_is_consumed_without_a_write() -> None:
     assert stamp == "gap-decision-noop #7: r1"
     told = agent.ask_thomas.await_args.args[0]
     assert told.startswith("[gap-decision #7] ")
-    assert "build or buy" in told
+    assert "build or park" in told
+    assert "buy" not in told
 
 
 def test_redrained_no_option_reply_is_not_nagged_twice() -> None:
@@ -549,3 +576,109 @@ def test_redrained_applied_reply_is_not_reapplied() -> None:
     assert asyncio.run(self_health.apply_gap_decision_reply(agent, reply)) is True
     agent.issues.remove_label.assert_called_once_with(7, "needs-decision")
     agent.ask_thomas.assert_not_awaited()
+
+
+def test_redrained_reply_with_a_legacy_buy_row_is_not_reapplied() -> None:
+    question = _msg("q1", "maestro", "[gap-decision #7] x")
+    reply = _msg("r1", "thomas", "buy", "q1")
+    agent = _thread_agent(question, reply)
+    agent.journal.read_events_by_type.return_value = [
+        MagicMock(content=(
+            "gap-decision #7: buy (reply r1) — stays parked until its opener's "
+            "closer closes it"
+        )),
+    ]
+    assert asyncio.run(self_health.apply_gap_decision_reply(agent, reply)) is True
+    agent.journal.record_event.assert_not_called()
+    agent.ask_thomas.assert_not_awaited()
+
+
+def test_legacy_buy_reply_applies_as_park() -> None:
+    question = _msg("q1", "maestro", "[gap-decision #7] x")
+    reply = _msg("r1", "thomas", "buy - we license it", "q1")
+    agent = _thread_agent(question, reply)
+    assert asyncio.run(self_health.apply_gap_decision_reply(agent, reply)) is True
+    agent.issues.remove_label.assert_not_called()
+    row = agent.journal.record_event.call_args.args[0]
+    assert row.startswith("gap-decision #7: park (reply r1) — stays parked")
+    assert "we license it" in row
+
+
+@pytest.mark.parametrize(("own", "configured"), [("Maestro-Bot", "maestro-bot"), ("maestro-bot", "Maestro-Bot")])
+def test_select_fuel_never_ranks_own_login_as_operator(own: str, configured: str) -> None:
+    """AC3 (proposal 162): an issue the loop's own login wrote and labelled is never class 2."""
+    from maestro.issues import Issue
+
+    agent = _agent()
+    agent.config.evolution_fuel_operator_github_logins = [configured]
+    agent.config.evolution_fuel_max_plans_per_gap = 2
+    agent.config.max_implementation_attempts = 0
+    agent.memory.get_all_plans.return_value = []
+    agent.evolution.code_host = MagicMock()
+    agent.evolution.code_host.resolve_owner.return_value = own
+    issue = Issue(9, "need a thing", ["gap:maestro"], "b", "2026-10-01", own)
+    agent.issues = MagicMock()
+    agent.issues.list_open_or_none.side_effect = lambda labels, page_size: (
+        [issue] if labels[0] == "gap:maestro" else []
+    )
+    agent.issues.label_actor.return_value = own
+    agent.journal.read_events_by_type.return_value = []
+    store = _store()
+    with patch.object(self_health, "build_gap_store", return_value=store):
+        selection = self_health.select_fuel(agent, _report(), NOW)
+    assert selection.selected is None
+
+
+def _withdraw_agent(msgs: list[Message]) -> Any:
+    agent = _agent()
+    agent.message_store.get_all.return_value = msgs
+    agent.journal = Journal(Path("/fake/withdraw"))
+    return agent
+
+
+def _ask_msg(mid: str, number: int) -> Message:
+    return Message(
+        message_id=mid, timestamp="t", sender="maestro", message_type="question",
+        content=format_gap_decision_ask(number, gap_issue_url("o/r", number)),
+    )
+
+
+def _closed_rows(agent: Any) -> list[str]:
+    return [
+        e.content for e in agent.journal.read_events_by_type("audit_observation")
+        if e.content.startswith("gap-decision-closed")
+    ]
+
+
+def test_closed_gap_ask_is_withdrawn_once(mem_fs: dict[str, str]) -> None:
+    agent = _withdraw_agent([_ask_msg("q1", 7), _ask_msg("q2", 9)])
+    self_health.withdraw_closed_gap_asks(agent, frozenset({9}))
+    self_health.withdraw_closed_gap_asks(agent, frozenset({9}))
+    assert _closed_rows(agent) == [gap_decision_closed_row(7, "q1")]
+
+
+@pytest.mark.parametrize("parked_gaps", [None, frozenset({7})])
+def test_unknown_or_open_gap_withdraws_nothing(
+    mem_fs: dict[str, str], parked_gaps: frozenset[int] | None,
+) -> None:
+    agent = _withdraw_agent([_ask_msg("q1", 7)])
+    self_health.withdraw_closed_gap_asks(agent, parked_gaps)
+    assert _closed_rows(agent) == []
+
+
+def test_no_message_store_withdraws_nothing() -> None:
+    agent = _agent()
+    agent.message_store = None
+    self_health.withdraw_closed_gap_asks(agent, frozenset())
+    agent.journal.record_event.assert_not_called()
+
+
+def test_select_fuel_withdraws_closed_asks() -> None:
+    agent = _agent()
+    with (
+        patch.object(self_health, "build_gap_store", return_value=_store()),
+        patch.object(self_health, "select_evolution_fuel") as select,
+        patch.object(self_health, "withdraw_closed_gap_asks") as withdraw,
+    ):
+        self_health.select_fuel(agent, _report(), NOW)
+    withdraw.assert_called_once_with(agent, select.return_value.parked_gaps)

@@ -12,6 +12,7 @@ import contextvars
 import copy
 import errno
 import functools
+import hashlib
 import importlib.metadata
 import json
 import logging
@@ -82,7 +83,18 @@ from maestro.fileutil import atomic_write
 # The ``[1m]`` pricing label, owned by the model profile registry so the
 # label cannot drift from the ``sdk_pricing`` projection. ``model_profiles``
 # imports nothing from maestro, so this import is acyclic.
-from maestro.model_profiles import LONG_CONTEXT_PRICING_SUFFIX
+from maestro.model_profiles import (
+    CACHE_WRITE_1H_INPUT_MULTIPLIER,
+    LONG_CONTEXT_PRICING_SUFFIX,
+)
+
+# The static identity slab (proposal 170). ``prompts.defaults`` imports only
+# ``maestro.types`` / ``maestro.work_target``, so this import is acyclic.
+from maestro.prompts.defaults import IDENTITY_SLAB
+
+# Per-caller setting sources (proposal 162 step 3). ``setting_sources`` imports
+# ``sdk`` only under ``TYPE_CHECKING``, so this import is acyclic.
+from maestro.setting_sources import resolve_setting_sources
 
 # Call-level taint (proposal 150). ``taint`` is a leaf module, so this is acyclic.
 from maestro.taint import derive_taint, prompt_holds_untrusted
@@ -153,6 +165,28 @@ _SDK_CHILD_OWNER: contextvars.ContextVar[object | None] = contextvars.ContextVar
 # Sidecar attribute carrying a session's owner token from
 # ``_create_session_impl`` to ``_disconnect_session_impl``.
 _SESSION_CHILD_OWNER_ATTR = "_maestro_sdk_child_owner"
+
+# Sidecar attribute carrying a session's call provenance (proposal 160) from
+# ``_create_session_impl`` to each ``_query_on_session_impl`` sidecar header.
+_SESSION_PROVENANCE_ATTR = "_maestro_call_provenance"
+
+# The first line of the static ``IDENTITY_SLAB``; its presence in a system
+# prompt marks the identity slab as sent.
+_IDENTITY_SLAB_MARKER = IDENTITY_SLAB.partition("\n")[0]
+
+
+def _call_provenance(
+    system: str | None, setting_sources: list[str] | None,
+) -> tuple[str | None, bool, list[str] | None]:
+    """``(system sha256 hex, identity slab present, setting_sources copy)``."""
+    if system is None:
+        sha = None
+        slab = False
+    else:
+        sha = hashlib.sha256(system.encode("utf-8")).hexdigest()
+        slab = _IDENTITY_SLAB_MARKER in system
+    sources = list(setting_sources) if setting_sources is not None else None
+    return sha, slab, sources
 
 
 @contextlib.contextmanager
@@ -522,9 +556,14 @@ class SDKError(Exception):
         exit_code: int | None = None,
         caller: str | None = None,
         session_reusable: bool = True,
+        resets_at: int | None = None,
     ) -> None:
         super().__init__(message)
         self.original = original
+        # Epoch seconds the rate-limit window resets, when the rejected
+        # ``RateLimitEvent`` reported it; ``None`` for every other error and
+        # for a rate limit known only from stderr keywords.
+        self.resets_at = resets_at
         self.stderr = stderr
         self.category = category
         self.retries_attempted = retries_attempted
@@ -841,6 +880,9 @@ _cost_sample_backend: CostSampleBackend | None = None
 _cost_sample_auth_method: str | None = None
 _concurrency_semaphore: asyncio.Semaphore | None = None
 _usage_sink: Callable[[QueryUsage], None] | None = None
+# Liveness callback ticked between chunks of a long in-query retry sleep
+# (rate-limit / warning-throttle); set by :func:`set_heartbeat_sink`.
+_heartbeat_sink: Callable[[], None] | None = None
 # Per-model pricing table for cost estimation when ``ResultMessage`` never
 # arrives (early-exit predicate path in ``_finalize_usage``). Populated by
 # :func:`configure_sdk_pricing` from ``Config.sdk_pricing`` (the
@@ -852,6 +894,43 @@ _sdk_pricing: dict[str, Pricing] = {}
 # Per-process set of models we have already warned about missing pricing
 # for. Avoids spamming the log once per call when a model has no entry.
 _pricing_warned: set[str] = set()
+# Per-process set of callers whose early-exit output floor already warned, so
+# the floor canary logs once per caller rather than once per call.
+_output_floor_warned: set[str] = set()
+
+#: Characters per token the early-exit output floor assumes. Deliberately
+#: generous (prose averages about four), so the floor stays a lower bound.
+_OUTPUT_FLOOR_CHARS_PER_TOKEN = 4
+
+#: The workflow run the current task's SDK calls belong to (proposal 161).
+#: Context-scoped: ``asyncio`` tasks copy it at creation, so a fan-out's node
+#: tasks inherit it. A ``ContextVar`` is not a ``global`` rebinding, so it sits
+#: outside ``_RUNTIME_GLOBALS``.
+_RUN_LABEL: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "maestro_run_label", default=None,
+)
+_RUN_LABEL_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+
+
+@contextlib.contextmanager
+def run_label_scope(label: str) -> Iterator[None]:
+    """Stamp every SDK call made inside the block with *label*.
+
+    Raises ``ValueError`` for a label outside ``[A-Za-z0-9._:-]{1,64}``. The
+    previous label is restored on exit, so scopes nest.
+    """
+    if not _RUN_LABEL_PATTERN.fullmatch(label):
+        raise ValueError(f"invalid run label: {label!r}")
+    token = _RUN_LABEL.set(label)
+    try:
+        yield
+    finally:
+        _RUN_LABEL.reset(token)
+
+
+def current_run_label() -> str | None:
+    """Return the run label in effect for this context, or ``None``."""
+    return _RUN_LABEL.get()
 
 _MAX_RETRIES = 3
 _RETRY_BASE_DELAY = 1.0
@@ -896,7 +975,6 @@ _INTERRUPT_DRAIN_IDLE_TIMEOUT = 2.0  # seconds between consecutive drained messa
 _INTERRUPT_DRAIN_MAX_MESSAGES = 50  # hard cap on drained message count
 
 
-
 # ---------------------------------------------------------------------------
 # Sticky ``allowed_warning`` throttle — per-SDK-call state machine.
 #
@@ -924,7 +1002,7 @@ _INTERRUPT_DRAIN_MAX_MESSAGES = 50  # hard cap on drained message count
 #
 # This used to live in ``MaestroAgent.run_loop()`` as a between-iteration
 # sleep multiplier; moving it here means a warning observed during
-# ``contemplate`` also slows down ``evolve`` and later phases within the same
+# ``respond_to_messages`` also slows down ``evolve`` and later phases within the same
 # iteration, not just the next iteration.
 _WARNING_THROTTLE_MAX_MULTIPLIER = 16
 _WARNING_THROTTLE_MAX_SLEEP_SECONDS = 1800  # 30 minutes
@@ -1434,6 +1512,9 @@ class Pricing:
     output: float = 0.0
     cache_creation: float = 0.0
     cache_read: float = 0.0
+    # The 1-hour-TTL cache-write rate (2x input); the 5-minute bucket stays
+    # on ``cache_creation`` (1.25x input).
+    cache_creation_1h: float = 0.0
 
 
 def configure_sdk_pricing(
@@ -1458,6 +1539,9 @@ def configure_sdk_pricing(
             output=float(rates.get("output", 0.0)),
             cache_creation=float(rates.get("cache_creation", 0.0)),
             cache_read=float(rates.get("cache_read", 0.0)),
+            cache_creation_1h=(
+                float(rates.get("input", 0.0)) * CACHE_WRITE_1H_INPUT_MULTIPLIER
+            ),
         )
         for name, rates in pricing.items()
     }
@@ -1487,9 +1571,59 @@ def _estimate_cost_usd(usage: QueryUsage) -> float | None:
     return (
         usage.input_tokens * rates.input
         + usage.output_tokens * rates.output
-        + usage.cache_creation_tokens * rates.cache_creation
+        + _cache_creation_5m_tokens(usage) * rates.cache_creation
+        + _cache_creation_1h_tokens(usage) * rates.cache_creation_1h
         + usage.cache_read_tokens * rates.cache_read
     ) / 1_000_000
+
+
+def _cache_creation_5m_tokens(usage: QueryUsage) -> int:
+    """The 5-minute-TTL share of *usage*'s cache writes, floored at zero."""
+    return max(0, usage.cache_creation_tokens - usage.cache_creation_1h_tokens)
+
+
+def _cache_creation_1h_tokens(usage: QueryUsage) -> int:
+    """The 1-hour-TTL share of *usage*'s cache writes, capped at the total."""
+    return min(usage.cache_creation_1h_tokens, usage.cache_creation_tokens)
+
+
+def _capture_cache_ttl_split(usage: QueryUsage, raw: Mapping[str, Any]) -> None:
+    """Record the 1-hour-TTL cache-write count from a raw usage block.
+
+    Reads ``raw["cache_creation"]["ephemeral_1h_input_tokens"]`` when the
+    nested split is a dict. A block that sets ``cache_creation_input_tokens``
+    without the split resets the count to zero, so a stale 1h figure never
+    outlives the total it was a share of; a block carrying neither leaves it.
+    """
+    split = raw.get("cache_creation")
+    if isinstance(split, dict) and "ephemeral_1h_input_tokens" in split:
+        usage.cache_creation_1h_tokens = _coerce_int(
+            split["ephemeral_1h_input_tokens"],
+        )
+    elif "cache_creation_input_tokens" in raw:
+        usage.cache_creation_1h_tokens = 0
+
+
+def _apply_output_floor(usage: QueryUsage, text: str) -> None:
+    """Book at least ``ceil(len(text) / 4)`` output tokens on an early exit.
+
+    The streamed assistant usage carries a partial ``output_tokens``; the text
+    the caller received is a floor on what was really produced. Warns once per
+    caller per process when the floor lifts the count (the floor canary).
+    """
+    global _output_floor_warned
+    floor = -(-len(text) // _OUTPUT_FLOOR_CHARS_PER_TOKEN)
+    if floor <= usage.output_tokens:
+        return
+    caller = usage.caller or "unknown"
+    if caller not in _output_floor_warned:
+        _output_floor_warned = _output_floor_warned | {caller}
+        logger.warning(
+            "Early-exit output floor applied: caller=%s reported=%d floor=%d",
+            caller, usage.output_tokens, floor,
+        )
+    usage.output_tokens = floor
+    usage.output_floor_applied = True
 
 
 def configure_sdk_fallback_model(model: str | None) -> None:
@@ -1549,6 +1683,39 @@ def clear_usage_sink() -> None:
     _usage_sink = None
 
 
+#: Largest single sleep between heartbeat ticks during an in-query retry wait;
+#: well under the 600 s Docker healthcheck window and equal to
+#: ``loop.iteration._STANDBY_MAX_SLEEP_SECONDS`` (not imported: cycle).
+_HEARTBEAT_SLEEP_CHUNK_SECONDS = 300.0
+
+
+def set_heartbeat_sink(sink: Callable[[], None]) -> None:
+    """Register the liveness callback ticked during long in-query sleeps.
+
+    The sink must not raise: it is called directly, so an exception
+    propagates out of the sleeping query.  Calling again replaces it.
+    """
+    global _heartbeat_sink
+    _heartbeat_sink = sink
+
+
+def clear_heartbeat_sink() -> None:
+    """Remove the active heartbeat sink (if any)."""
+    global _heartbeat_sink
+    _heartbeat_sink = None
+
+
+async def _sleep_with_heartbeat(seconds: float) -> None:
+    """Sleep ``seconds`` total in bounded chunks, ticking the heartbeat sink."""
+    remaining = seconds
+    while remaining > 0:
+        chunk = min(remaining, _HEARTBEAT_SLEEP_CHUNK_SECONDS)
+        await asyncio.sleep(chunk)
+        if _heartbeat_sink is not None:
+            _heartbeat_sink()
+        remaining -= chunk
+
+
 # Every module global assigned under a ``global`` statement — the process-wide
 # runtime sinks and defaults the ``configure_*`` calls set. The test suite's
 # autouse owner snapshots and restores exactly this set around every test so a
@@ -1562,10 +1729,12 @@ _RUNTIME_GLOBALS: tuple[str, ...] = (
     "_structured_transcripts_enabled",
     "_transcript_content_max",
     "_usage_sink",
+    "_heartbeat_sink",
     "_sdk_model",
     "_sdk_fallback_model",
     "_sdk_pricing",
     "_pricing_warned",
+    "_output_floor_warned",
     "_sdk_task_budget_tokens",
     "_sdk_stream_idle_timeout_seconds",
     "_concurrency_semaphore",
@@ -1579,31 +1748,18 @@ _RUNTIME_GLOBALS: tuple[str, ...] = (
     "_sdk_warning_hold_min_utilization",
     "_warning_last_resets_at",
     "_anyio_format_verified",
-    "_call_policy_resolution_enabled",
-    "_enforced_tool_surface_config",
+    "_tool_surface_config",
 )
 
-#: ``[sdk] call_policy_resolution_enabled`` (proposal 140 step 4) — when on,
-#: the public seam resolves every call's effort from
-#: :func:`maestro.call_policy.tier_effort` instead of the call site's literal.
-_call_policy_resolution_enabled: bool = False
+#: The config the seam resolves tool surfaces against (proposal 142). ``None``
+#: until a CLI command configures the seam; an external-MCP call then refuses.
+_tool_surface_config: Config | None = None
 
 
-def configure_call_policy_resolution(enabled: bool) -> None:
-    """Toggle seam-side effort resolution from the call-policy registry."""
-    global _call_policy_resolution_enabled
-    _call_policy_resolution_enabled = enabled
-
-
-#: ``[sdk] enforced_tool_surface_enabled`` (proposal 142) — the config the
-#: seam resolves tool surfaces against; ``None`` means the flag is off.
-_enforced_tool_surface_config: Config | None = None
-
-
-def configure_enforced_tool_surface(config: Config | None) -> None:
-    """Enable seam-side tool-surface resolution against *config* (``None`` = off)."""
-    global _enforced_tool_surface_config
-    _enforced_tool_surface_config = config
+def configure_tool_surface_config(config: Config) -> None:
+    """Bind the config the seam resolves every call's tool surface against."""
+    global _tool_surface_config
+    _tool_surface_config = config
 
 
 def _copy_container(value: object) -> object:
@@ -1978,6 +2134,38 @@ class SessionLogger:
             return
         self._transcript_record.mcp_servers_advertised = list(servers)
 
+    def set_call_provenance(
+        self,
+        *,
+        system_sha256: str | None,
+        identity_slab_present: bool,
+        untrusted_input: bool,
+        setting_sources: list[str] | None,
+    ) -> None:
+        """Stamp the call's provenance into the sidecar header (proposal 160).
+
+        Modelled on :meth:`set_tools_advertised`: the ``.log`` line is written
+        either way, the sidecar fields only when transcripts are enabled.
+        """
+        # One vocabulary with ``logs._format_transcript_turns``: ``[]`` renders
+        # ``none``; ``None`` (the CLI's default sources) renders ``default``.
+        sources = (
+            "default" if setting_sources is None else ",".join(setting_sources) or "none"
+        )
+        self.log(
+            f"Call provenance: system_sha256={system_sha256} "
+            f"identity_slab={identity_slab_present} untrusted={untrusted_input} "
+            f"setting_sources={sources}"
+        )
+        if self._transcript_record is None:
+            return
+        self._transcript_record.system_sha256 = system_sha256
+        self._transcript_record.identity_slab_present = identity_slab_present
+        self._transcript_record.untrusted_fence = untrusted_input
+        self._transcript_record.setting_sources = (
+            list(setting_sources) if setting_sources is not None else None
+        )
+
     def close(self) -> None:
         if not self._file.closed:
             self.log("SDK session ended")
@@ -2072,6 +2260,8 @@ def _log_sdk_call(usage: QueryUsage) -> None:
     success, or by :func:`_book_unbooked_error_result` on a categorized raise
     (#4306, #4572): every received ``ResultMessage`` is booked exactly once.
     """
+    if usage.run_label is None:
+        usage.run_label = _RUN_LABEL.get()
     cost = usage.total_cost_usd if usage.total_cost_usd is not None else 0.0
     caller = usage.caller or "unknown"
     logger.info(
@@ -2109,6 +2299,9 @@ def _log_sdk_call(usage: QueryUsage) -> None:
                 effort=usage.effort or "default",
                 model=usage.model if isinstance(usage.model, str) else None,
                 billing=resolve_billing(usage.provider, _cost_sample_auth_method),
+                run_label=usage.run_label,
+                cache_creation_1h_tokens=usage.cache_creation_1h_tokens,
+                output_floor_applied=usage.output_floor_applied,
             )
             # Cost-sample telemetry is best-effort — a write failure must never
             # crash the SDK result path. ``sqlite3.Error`` joins ``OSError`` now
@@ -2239,6 +2432,13 @@ class QueryUsage:
     # whose spend is unknown-by-design. ``None`` only for rows built outside
     # a provider path (tests, hand-rolled usages).
     provider: str | None = None
+    # The workflow run this call belongs to, stamped from
+    # :func:`run_label_scope` by :func:`_log_sdk_call` (proposal 161).
+    run_label: str | None = None
+    # The 1-hour-TTL share of ``cache_creation_tokens``; the rest is 5-minute.
+    cache_creation_1h_tokens: int = 0
+    # ``True`` when the early-exit output floor lifted ``output_tokens``.
+    output_floor_applied: bool = False
 
 
 #: SDK beta string that enables Anthropic's 1M-token context window.
@@ -2351,7 +2551,7 @@ class QueryOptions:
     the beta list empty.
     """
     caller: str | None = None
-    """Logical name of the call site (e.g. ``"contemplate"``, ``"propose_plan"``).
+    """Logical name of the call site (e.g. ``"propose_plan"``).
 
     Used purely for telemetry — does **not** flow into the underlying
     ``ClaudeAgentOptions``.  Diagnostics aggregate per-call SDK usage
@@ -2374,6 +2574,21 @@ class QueryOptions:
     probe still observes warnings and contributes to the decay counter,
     which is what allows the hold gate to clear.
     """
+    rate_limit_fail_fast: bool = False
+    """Raise ``SDKError(category=RATE_LIMIT)`` on a rate limit instead of sleeping.
+
+    Off (the default), a rate-limited one-shot call sleeps toward the reset
+    window and retries. On, both rate-limit arms raise at once, stamping the
+    rejected event's ``resets_at`` (``None`` for a stderr-keyword rate limit),
+    so a deploy smoke can report "inconclusive" within seconds instead of
+    outliving its timeout. Telemetry-adjacent like ``bypass_warning_throttle``:
+    it does **not** flow into ``ClaudeAgentOptions``, and only the Anthropic
+    one-shot path (``query``) honours it.
+    """
+    setting_sources: list[str] | None = None
+    """Filesystem setting sources: ``None`` = CLI default (user/project/local),
+    ``[]`` = isolation, ``"project"`` carries CLAUDE.md. Stamped by the seam from
+    ``maestro/setting_sources.py``, never set at the call site."""
 
 
 # Sentinel distinguishing "no structured output was produced" from a produced
@@ -2584,7 +2799,7 @@ def _process_content_blocks(
 ) -> None:
     """Process content blocks from assistant or user messages."""
     # Promote the first thinking/text block per batch to INFO so long
-    # think-only spans (esp. propose_plan's high-effort adaptive thinking) don't look hung
+    # long adaptive-thinking spans (e.g. propose_plan) don't look hung
     # in maestro.log; subsequent blocks in the same batch stay at DEBUG.
     saw_thinking = False
     saw_text = False
@@ -2699,31 +2914,12 @@ def message_has_tool_use(message: Any) -> bool:
     """True when *message* is an assistant message carrying a ``ToolUseBlock``.
 
     Vendor-neutral (like :func:`_extract_assistant_text`): a non-
-    :class:`AssistantMessage`, or one with no content, yields ``False``. Shared
-    by :func:`_consume_messages`' stream fingerprint and the priced-reflection
-    early-exit predicates — the latter must return ``False`` while a tool call is
-    still pending so the stream is not broken mid-tool-loop (proposal 132).
+    :class:`AssistantMessage`, or one with no content, yields ``False``. Used
+    by :func:`_consume_messages`' stream fingerprint.
     """
     if not isinstance(message, AssistantMessage):
         return False
     return any(isinstance(b, ToolUseBlock) for b in (message.content or []))
-
-
-def json_complete_tool_loop_safe(message: Any, accumulated_text: str) -> bool:
-    """Tool-loop-safe :func:`json_complete` for sessions that carry tools.
-
-    A JSON caller whose session carries bounded read-only tools — slot A's
-    ``update_self_model`` under grounded reflection (proposal 132), the
-    ``propose_plan`` tree session under grounded planning (proposal 143) —
-    must never early-exit the stream while a tool call is pending: breaking
-    mid-tool-loop drops the tool result and corrupts the turn. So a message
-    carrying a ``ToolUseBlock`` returns ``False`` outright; otherwise it
-    delegates to :func:`json_complete`, which is left unchanged so the
-    tool-free callers stay byte-identical.
-    """
-    if message_has_tool_use(message):
-        return False
-    return json_complete(message, accumulated_text)
 
 
 async def _consume_messages(
@@ -2951,7 +3147,7 @@ async def _consume_messages(
                 last_session_id = sid
             # Capture cumulative token counts and the served model from
             # every AssistantMessage so the early-exit predicate path
-            # (pure-text callers like introspect / update_self_model that
+            # (pure-text callers with an early-exit predicate that
             # never see TaskProgressMessage or ResultMessage) still has
             # real numbers for ``_estimate_cost_usd`` to price against.
             raw_msg_usage = message.usage
@@ -2968,6 +3164,7 @@ async def _consume_messages(
                     usage.cache_creation_tokens = _coerce_int(
                         raw_msg_usage["cache_creation_input_tokens"],
                     )
+                _capture_cache_ttl_split(usage, raw_msg_usage)
                 if "cache_read_input_tokens" in raw_msg_usage:
                     usage.cache_read_tokens = _coerce_int(
                         raw_msg_usage["cache_read_input_tokens"],
@@ -3034,6 +3231,7 @@ async def _consume_messages(
                 usage.cache_creation_tokens = _coerce_int(
                     msg_usage["cache_creation_input_tokens"],
                 )
+            _capture_cache_ttl_split(usage, msg_usage)
             if "cache_read_input_tokens" in msg_usage:
                 usage.cache_read_tokens = _coerce_int(
                     msg_usage["cache_read_input_tokens"],
@@ -3242,8 +3440,7 @@ async def _consume_messages(
             # above (its ``overloaded`` keyword matches, but the cost clause
             # rejects it), so without this branch the error prose flows on to
             # ``_finalize_usage`` as a productive QueryResult and crashes the
-            # first JSON-bound caller (``update_self_model`` via
-            # ``contemplate``) on ``parse_json``. Inspect the SDK's own
+            # first JSON-bound caller on ``parse_json``. Inspect the SDK's own
             # terminal error state instead of guessing from cost
             # (``_error_result_is_transient``): a transient overload/5xx status
             # — or, when no HTTP status is emitted, overload/quota prose in
@@ -3345,6 +3542,7 @@ async def _consume_messages(
             f"(resets_at={rejected_resets_at}, {fingerprint})",
             category=ErrorCategory.RATE_LIMIT,
             caller=caller,
+            resets_at=rejected_resets_at,
         )
         # ``last`` may be None (early-exit) — only a received result is billed.
         if last is not None:
@@ -3507,6 +3705,7 @@ def _project_result_usage(
             cr.usage.cache_creation_tokens = _coerce_int(
                 last_usage_d["cache_creation_input_tokens"],
             )
+        _capture_cache_ttl_split(cr.usage, last_usage_d)
         if "cache_read_input_tokens" in last_usage_d:
             cr.usage.cache_read_tokens = _coerce_int(
                 last_usage_d["cache_read_input_tokens"],
@@ -3598,6 +3797,7 @@ def _finalize_usage(
         # from those via :func:`_estimate_cost_usd` so the burn-rate gate
         # (which reads ``cost_samples.jsonl``) doesn't undercount.
         if cr.early_exit:
+            _apply_output_floor(cr.usage, cr.text_buffer)
             if cr.usage.total_cost_usd in (None, 0.0):
                 estimated = _estimate_cost_usd(cr.usage)
                 if estimated is not None:
@@ -3608,7 +3808,7 @@ def _finalize_usage(
                 # turn ran even though no ResultMessage arrived to report it.
                 # Stamp a floor of 1 so per_caller_turns / total_turns
                 # (Agent._on_query_usage) don't under-count early-exit callers
-                # (introspect, update_self_model). Guard on == 0 so a real
+                # (any ``complete_on`` caller). Guard on == 0 so a real
                 # count is never clobbered.
                 cr.usage.num_turns = 1
             # Carry the session the same way the normal path does
@@ -3705,6 +3905,8 @@ def _build_sdk_options(
             sdk_opts["allowed_tools"] = options.allowed_tools
         if options.tools is not None:
             sdk_opts["tools"] = options.tools
+        if options.setting_sources is not None:
+            sdk_opts["setting_sources"] = list(options.setting_sources)
         if options.cwd is not None:
             sdk_opts["cwd"] = options.cwd
         if options.max_turns is not None:
@@ -3792,8 +3994,8 @@ def _build_sdk_options(
     # Enable partial-message streaming so the SDK emits ``StreamEvent``
     # objects with raw Anthropic API delta events during the response
     # stream.  Without this, ``AssistantMessage`` only arrives after a
-    # content block completes, which means a long think-only span (e.g.
-    # propose_plan's high-effort adaptive thinking) produces no log output for tens of
+    # content block completes, which means a long adaptive-thinking
+    # span (e.g. propose_plan) produces no log output for tens of
     # seconds.  ``_consume_messages`` throttles the emission so log volume
     # stays bounded.
     sdk_opts.setdefault("include_partial_messages", True)
@@ -3885,7 +4087,7 @@ async def _query_impl(
     *complete_on* is an optional in-stream predicate. When supplied, the
     function evaluates it after each :class:`AssistantMessage` and stops
     consuming the stream as soon as it returns ``True`` — useful for phases
-    that only need a single substantive reply (e.g. ``introspect``) and can
+    that only need a single substantive reply (a text-only early-exit caller) and can
     short-circuit before the model decides to wrap up. The returned
     :class:`QueryResult` carries the accumulated assistant text in
     ``.response`` and zero usage (the SDK never emitted a ``ResultMessage``).
@@ -3902,6 +4104,9 @@ async def _query_impl(
     sdk_opts, caller = _build_sdk_options(options, system)
     bypass_warning_throttle = bool(
         options is not None and options.bypass_warning_throttle
+    )
+    rate_limit_fail_fast = bool(
+        options is not None and options.rate_limit_fail_fast
     )
     sdk_kwargs: dict[str, Any] = {"prompt": prompt}
     # Capture CLI stderr so subprocess errors are visible in logs.
@@ -3964,6 +4169,15 @@ async def _query_impl(
     try:
         session_log = open_session_logger(caller)
         if session_log is not None:
+            sha, slab, sources = _call_provenance(
+                system, sdk_opts.get("setting_sources"),
+            )
+            session_log.set_call_provenance(
+                system_sha256=sha,
+                identity_slab_present=slab,
+                untrusted_input=prompt_holds_untrusted(prompt, system),
+                setting_sources=sources,
+            )
             session_log.log(f"Prompt: {_truncate(prompt, 1000)}")
             session_log.add_turn("prompt", "user", prompt)
 
@@ -4042,7 +4256,7 @@ async def _query_impl(
                             f"Warning throttle: x{_warning_throttle_multiplier} "
                             f"sleep={int(sleep_s)}s caller={caller or 'unknown'}"
                         )
-                    await asyncio.sleep(sleep_s)
+                    await _sleep_with_heartbeat(sleep_s)
 
                 # Hoist the generator into a local so we own its lifecycle
                 # and can ``aclose()`` it inside this task — see the
@@ -4259,7 +4473,7 @@ async def _query_impl(
                         attempt=attempt + 1,
                         resets_at=rejected_resets_at,
                     )
-                    if attempt >= _MAX_RETRIES:
+                    if rate_limit_fail_fast or attempt >= _MAX_RETRIES:
                         stderr_text = getattr(exc, "stderr", None)
                         if isinstance(stderr_text, bytes):
                             stderr_text = stderr_text.decode(errors="replace")
@@ -4269,8 +4483,9 @@ async def _query_impl(
                             stderr=stderr_text,
                             category=ErrorCategory.RATE_LIMIT,
                             retries_attempted=attempt,
-                            retries_exhausted=True,
+                            retries_exhausted=attempt >= _MAX_RETRIES,
                             exit_code=_exit_code_of(exc),
+                            resets_at=rejected_resets_at,
                         ) from exc
                     wait_s = _rate_limit_sleep_seconds(
                         rejected_resets_at, caller,
@@ -4279,7 +4494,7 @@ async def _query_impl(
                         session_log.log(
                             f"Rate limited — sleeping {int(wait_s)}s",
                         )
-                    await asyncio.sleep(wait_s)
+                    await _sleep_with_heartbeat(wait_s)
                     _slept_for_rate_limit = True
                     attempt += 1
                     continue  # retry after rate limit sleep
@@ -4289,7 +4504,7 @@ async def _query_impl(
                 # it).  Use a much longer backoff than the generic transient
                 # path to respect the API's rate-limit window.
                 if _classify_error(exc) == ErrorCategory.RATE_LIMIT:
-                    if attempt >= _RATE_LIMIT_MAX_RETRIES:
+                    if rate_limit_fail_fast or attempt >= _RATE_LIMIT_MAX_RETRIES:
                         stderr_text = getattr(exc, "stderr", None)
                         if isinstance(stderr_text, bytes):
                             stderr_text = stderr_text.decode(errors="replace")
@@ -4299,7 +4514,7 @@ async def _query_impl(
                             stderr=stderr_text,
                             category=ErrorCategory.RATE_LIMIT,
                             retries_attempted=attempt,
-                            retries_exhausted=True,
+                            retries_exhausted=attempt >= _RATE_LIMIT_MAX_RETRIES,
                             exit_code=_exit_code_of(exc),
                         ) from exc
                     rate_limit_delay = min(
@@ -4322,7 +4537,7 @@ async def _query_impl(
                             f"(attempt {attempt + 1}/"
                             f"{_RATE_LIMIT_MAX_RETRIES})"
                         )
-                    await asyncio.sleep(rate_limit_delay)
+                    await _sleep_with_heartbeat(rate_limit_delay)
                     _slept_for_rate_limit = True
                     attempt += 1
                     continue
@@ -4384,6 +4599,7 @@ async def _connect_with_resume_fallback(
     sdk_opts.pop("resume", None)
     fresh = ClaudeSDKClient(options=ClaudeAgentOptions(**sdk_opts))
     setattr(fresh, _SESSION_CHILD_OWNER_ATTR, child_owner)
+    setattr(fresh, _SESSION_PROVENANCE_ATTR, getattr(client, _SESSION_PROVENANCE_ATTR, None))
     await fresh.connect(initial_prompt)
     return fresh
 
@@ -4484,6 +4700,11 @@ async def _create_session_impl(
     with _sdk_child_owner_scope() as child_owner:
         client = ClaudeSDKClient(options=ClaudeAgentOptions(**sdk_opts))
         setattr(client, _SESSION_CHILD_OWNER_ATTR, child_owner)
+        setattr(
+            client,
+            _SESSION_PROVENANCE_ATTR,
+            _call_provenance(system, sdk_opts.get("setting_sources")),
+        )
         resume_active = resume_session_id is not None
         # Diagnostic probe for #1643: any pending athrow task here is a
         # candidate for the CancelledError that crashes the connect scope.
@@ -4605,6 +4826,27 @@ async def _create_session_impl(
     return client
 
 
+def _stamp_session_provenance(session_log: SessionLogger, client: object) -> None:
+    """Stamp *client*'s ``_create_session_impl`` provenance tag, if any.
+
+    Read through the instance ``__dict__`` so an untagged ``MagicMock``
+    session stamps nothing and reads its taint as ``False``.
+    """
+    session_dict = getattr(client, "__dict__", None)
+    if not isinstance(session_dict, dict):
+        return
+    tag = session_dict.get(_SESSION_PROVENANCE_ATTR)
+    if not isinstance(tag, tuple):
+        return
+    sha, slab, sources = tag
+    session_log.set_call_provenance(
+        system_sha256=sha,
+        identity_slab_present=slab,
+        untrusted_input=session_dict.get(_SESSION_TAINT_ATTR) is True,
+        setting_sources=sources,
+    )
+
+
 async def _query_on_session_impl(
     client: ClaudeSDKClient,
     prompt: str,
@@ -4645,6 +4887,7 @@ async def _query_on_session_impl(
     try:
         session_log = open_session_logger(caller)
         if session_log is not None:
+            _stamp_session_provenance(session_log, client)
             session_log.log(f"Session follow-up: {_truncate(prompt, 1000)}")
             session_log.add_turn("prompt", "user", prompt)
 
@@ -4706,7 +4949,7 @@ async def _query_on_session_impl(
                             f"Warning throttle: x{_warning_throttle_multiplier} "
                             f"sleep={int(sleep_s)}s caller={caller or 'unknown'}"
                         )
-                    await asyncio.sleep(sleep_s)
+                    await _sleep_with_heartbeat(sleep_s)
 
                 await client.query(prompt)
                 # The prompt is now committed to the session's conversation
@@ -4962,6 +5205,7 @@ async def _query_on_session_impl(
                         category=ErrorCategory.RATE_LIMIT,
                         retries_attempted=attempt,
                         exit_code=_exit_code_of(exc),
+                        resets_at=rejected_resets_at,
                     ) from exc
                 if _classify_error(exc) == ErrorCategory.RATE_LIMIT:
                     if attempt >= _RATE_LIMIT_MAX_RETRIES:
@@ -4993,7 +5237,7 @@ async def _query_on_session_impl(
                             f"(attempt {attempt + 1}/"
                             f"{_RATE_LIMIT_MAX_RETRIES})"
                         )
-                    await asyncio.sleep(rate_limit_delay)
+                    await _sleep_with_heartbeat(rate_limit_delay)
                     _slept_for_rate_limit = True
                     attempt += 1
                     continue
@@ -5196,7 +5440,7 @@ async def _disconnect_session_impl(client: ClaudeSDKClient) -> None:
 # ``create_session`` then *tags* the returned session with the provider that
 # built it (``_SESSION_PROVIDER_ATTR``); ``query_on_session`` /
 # ``disconnect_session`` read that tag via ``_provider_for_session`` so a
-# follow-up turn (or a cross-phase teardown — e.g. the contemplation session
+# follow-up turn (or a cross-phase teardown — e.g. a planning session
 # disconnected during the implementation phase) always routes back to the same
 # provider, independent of which phase is current when it runs.
 
@@ -5208,13 +5452,13 @@ async def _disconnect_session_impl(client: ClaudeSDKClient) -> None:
 #: and cli_paced's ``_CLISession`` dataclass) accept attribute assignment.
 _SESSION_PROVIDER_ATTR = "_maestro_provider"
 
-#: Sidecar attribute recording the effort a session was opened with under
-#: ``[sdk] call_policy_resolution_enabled``. Provider-agnostic, distinct from
+#: Sidecar attribute recording the tier effort a session was opened with
+#: (proposal 140). Provider-agnostic, distinct from
 #: the Anthropic-only ``_maestro_effort`` the cost-sample writer reads.
 _SESSION_EFFORT_ATTR = "_maestro_policy_effort"
 
 #: Sidecar attribute recording the effective :class:`ToolSurface` a session
-#: was opened with under ``[sdk] enforced_tool_surface_enabled``.
+#: was opened with (proposal 142).
 _SESSION_SURFACE_ATTR = "_maestro_policy_surface"
 
 #: Sticky sidecar attribute: True once any prompt on the session held an
@@ -5258,48 +5502,56 @@ def _policy_effort(caller: str | None) -> str:
 
     if caller is None:
         raise ValueError(
-            "call_policy_resolution_enabled: SDK call carries no caller tag"
+            "call_policy: SDK call carries no caller tag"
         )
     try:
         return tier_effort(caller)
     except KeyError:
         raise ValueError(
-            f"call_policy_resolution_enabled: caller {caller!r} is not "
+            f"call_policy: caller {caller!r} is not "
             "registered in CALL_POLICIES"
         ) from None
 
 
-def _resolve_policy_options(options: QueryOptions | None) -> QueryOptions | None:
-    """Return *options* with effort resolved from the registry under the flag.
+def _resolve_policy_options(options: QueryOptions | None) -> QueryOptions:
+    """Return a copy of *options* whose effort is the caller's tier effort.
 
-    Flag off → *options* unchanged (same object). Flag on → a copy whose
-    ``effort`` is the caller's tier effort; a missing options object, a missing
-    caller, or an unregistered caller raises ``ValueError`` before dispatch.
+    A missing options object, a missing caller, or an unregistered caller
+    raises ``ValueError`` before dispatch.
     """
-    if not _call_policy_resolution_enabled:
-        return options
     if options is None:
         raise ValueError(
-            "call_policy_resolution_enabled: SDK call carries no QueryOptions"
+            "call_policy: SDK call carries no QueryOptions"
         )
     return replace(options, effort=_policy_effort(options.caller))
 
 
 def _resolve_tool_surface_options(
     options: QueryOptions | None,
-) -> QueryOptions | None:
+) -> QueryOptions:
     """Return *options* with ``tools`` derived from the caller's surface.
 
-    Flag off → *options* unchanged (same object). Flag on → the copy
-    :func:`maestro.tool_surface.resolve_call_options` returns, which raises
-    ``ValueError`` before dispatch for a call its surface does not admit.
+    Returns the copy :func:`maestro.tool_surface.resolve_call_options`
+    returns, which raises ``ValueError`` before dispatch for a call its
+    surface does not admit.
     """
-    if _enforced_tool_surface_config is None:
-        return options
     # Lazy: ``tool_surface`` reads ``call_policy``, which imports this module.
     from maestro.tool_surface import resolve_call_options
 
-    return resolve_call_options(options, _enforced_tool_surface_config)
+    return resolve_call_options(options, _tool_surface_config)
+
+
+def _session_policy_tag(client: object, attr: str) -> Any:
+    """Return the policy tag *attr* :func:`create_session` stamped on *client*.
+
+    Read from the instance ``__dict__`` so an auto-vivifying ``MagicMock``
+    double reads ``None`` rather than a child mock; a slotted session (no
+    ``__dict__``) reads the tag ``create_session`` set through its slot.
+    """
+    instance_dict = getattr(client, "__dict__", None)
+    if isinstance(instance_dict, dict):
+        return instance_dict.get(attr)
+    return getattr(client, attr, None)
 
 
 def _check_session_surface(client: object, caller: str | None) -> None:
@@ -5307,19 +5559,14 @@ def _check_session_surface(client: object, caller: str | None) -> None:
     from maestro.call_policy import CALL_POLICIES
     from maestro.tool_surface import RUNTIME_GROUNDED_SURFACES, effective_surface
 
-    prefix = "enforced_tool_surface_enabled"
+    prefix = "tool_surface"
     if caller is None:
         raise ValueError(f"{prefix}: session turn carries no caller tag")
     if caller not in CALL_POLICIES:
         raise ValueError(
             f"{prefix}: caller {caller!r} is not registered in CALL_POLICIES"
         )
-    instance_dict = getattr(client, "__dict__", None)
-    tagged = (
-        instance_dict.get(_SESSION_SURFACE_ATTR)
-        if isinstance(instance_dict, dict)
-        else None
-    )
+    tagged = _session_policy_tag(client, _SESSION_SURFACE_ATTR)
     if tagged is None:
         raise ValueError(
             f"{prefix}: caller {caller!r} turn on a session with no surface tag"
@@ -5380,7 +5627,9 @@ async def query(
 
     options = _resolve_policy_options(options)
     options = _resolve_tool_surface_options(options)
-    result = await get_phase_provider(phase).query(
+    provider = get_phase_provider(phase)
+    options = resolve_setting_sources(options, provider.capabilities)
+    result = await provider.query(
         prompt,
         options=options,
         system=system,
@@ -5415,6 +5664,7 @@ async def create_session(
     options = _resolve_policy_options(options)
     options = _resolve_tool_surface_options(options)
     provider = get_phase_provider(phase)
+    options = resolve_setting_sources(options, provider.capabilities)
     session = await provider.create_session(
         initial_prompt,
         options=options,
@@ -5435,17 +5685,15 @@ async def create_session(
     if resume_session_id is not None:
         setattr(session, _SESSION_RESUME_SID_ATTR, resume_session_id)
     _record_session_taint(session, session_tainted)
-    if options is not None and _call_policy_resolution_enabled:
-        setattr(session, _SESSION_EFFORT_ATTR, options.effort)
-    if options is not None and _enforced_tool_surface_config is not None:
-        from maestro.tool_surface import call_effective_surface
+    setattr(session, _SESSION_EFFORT_ATTR, options.effort)
+    from maestro.tool_surface import call_effective_surface
 
-        # ``resolve_call_options`` already refused a missing/unregistered caller.
-        setattr(
-            session,
-            _SESSION_SURFACE_ATTR,
-            call_effective_surface(cast(str, options.caller), options),
-        )
+    # ``resolve_call_options`` already refused a missing/unregistered caller.
+    setattr(
+        session,
+        _SESSION_SURFACE_ATTR,
+        call_effective_surface(cast(str, options.caller), options),
+    )
     return cast(ClaudeSDKClient, session)
 
 
@@ -5469,29 +5717,20 @@ async def query_on_session(
     must-finish grind skips the soft per-call warning-throttle sleep. Only the
     Anthropic provider drives that throttle; the others accept and ignore it.
 
-    Under ``[sdk] call_policy_resolution_enabled`` a turn whose caller is
-    missing or unregistered, or whose tier effort differs from the effort the
-    session was tagged with at open (or an untagged session), raises
-    ``ValueError`` before dispatch instead of silently running at the
-    session's effort. Likewise under ``[sdk] enforced_tool_surface_enabled``
-    for a turn whose caller's effective tool surface differs from the one the
-    session was opened with.
+    A turn whose caller is missing or unregistered, or whose tier effort
+    differs from the effort the session was tagged with at open (or an
+    untagged session), raises ``ValueError`` before dispatch instead of
+    silently running at the session's effort; likewise a turn whose caller's
+    effective tool surface differs from the one the session was opened with.
     """
-    if _enforced_tool_surface_config is not None:
-        _check_session_surface(client, caller)
-    if _call_policy_resolution_enabled:
-        effort = _policy_effort(caller)
-        instance_dict = getattr(client, "__dict__", None)
-        tagged = (
-            instance_dict.get(_SESSION_EFFORT_ATTR)
-            if isinstance(instance_dict, dict)
-            else None
+    _check_session_surface(client, caller)
+    effort = _policy_effort(caller)
+    tagged = _session_policy_tag(client, _SESSION_EFFORT_ATTR)
+    if tagged != effort:
+        raise ValueError(
+            f"call_policy: caller {caller!r} declares "
+            f"effort {effort!r} but its session was opened at {tagged!r}"
         )
-        if tagged != effort:
-            raise ValueError(
-                f"call_policy_resolution_enabled: caller {caller!r} declares "
-                f"effort {effort!r} but its session was opened at {tagged!r}"
-            )
     # Stamp the sticky tag before dispatch: a turn that raises after its
     # fenced prompt was sent still leaves the conversation holding the fence,
     # and resume-in-place reuses this client. Read and write via the instance

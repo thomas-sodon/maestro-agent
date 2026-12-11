@@ -4,7 +4,7 @@ This command is **proactive diagnosis** — it does not wait for a failure to oc
 
 `$ARGUMENTS` is a space-separated list of tokens. Recognized tokens:
 
-- `--area=<module>` — restrict the hunt to one module (e.g. `--area=agent`, `--area=memory`). The value resolves to the first of `maestro/<value>.py`, `maestro/<value>/`, or a top-level package directory `<value>/` (e.g. `--area=maestro_sdk`, `--area=maestro_review`) that exists on disk. A value resolving to no existing path is rejected with `error=invalid_argument`, naming the unresolved value. May appear multiple times. If omitted, all modules are in scope.
+- `--area=<module>` — restrict the hunt to one module (e.g. `--area=agent`, `--area=memory`). The value resolves to the first of `maestro/<value>.py`, `maestro/<value>/`, or a top-level package directory `<value>/` (e.g. `--area=maestro_sdk`) that exists on disk. A value resolving to no existing path is rejected with `error=invalid_argument`, naming the unresolved value. May appear multiple times. If omitted, all modules are in scope.
 - `--focus=<category>` — restrict to one finding category: `bugs`, `architecture`, or `inconsistencies`. May appear multiple times. A `--focus` value that is not one of those three categories is rejected with `error=invalid_argument`, naming the unrecognized value and listing the three valid categories. Defaults to all three.
 - `--dry-run` — print every confirmed finding's draft title and body to stdout (each separated by a distinctive `===== FINDING <n>/<total> =====` header line, not `---`, per step 10); do not create any GitHub issue, and change no git state (the merged-branch switch and the on-`main` refresh below are both skipped, per *Switch to main if on a merged branch*).
 - *(no tokens)* — full-scope hunt across all modules and all three finding categories.
@@ -33,7 +33,7 @@ Concrete defect patterns to look for, in priority order. Stop adding to the cand
 
 2. **Invariant documented but not tested** — CLAUDE.md states a behavioral rule (e.g., "X always does Y", "Z is bounded by N") but no test in `tests/` asserts it. Use Grep to find the invariant's key terms in test files; if no match, it is a gap. Do not report rule-body prose from CLAUDE.md that is inherently non-testable (architectural principles, stage descriptions).
 
-3. **Gate-chain bypass** — A path in `generate_task()` or `_run_task_phase()` that can skip one or more entries in `GATE_CHAIN` (`maestro/task_gates.py`) without recording a `log_gate_activation()` call. The gate must fire and log or be explicitly skipped; a silent bypass is a gap.
+3. **Gate-chain bypass** — A path in `_run_task_phase()` that can skip one or more entries in `_DEQUEUE_GATE_TABLE` (`maestro/loop/pr_remediation.py`) when dequeuing a remediation, so a merged, landed or stood-down PR is re-lapped. Every dequeue must walk the table in order; a silent bypass is a gap.
 
 4. **Provider-capability guard missing** — A mutating phase (branch push, PR open, merge) that routes through the SDK without a `validate_action_gate_coverage` check, violating the "fail loud on missing capabilities or guard-less mutating-phase routing" invariant.
 
@@ -216,8 +216,8 @@ The switch never discards commits (it fires only when the branch adds nothing to
 
 **Title format:** `[bug-hunt] <module>: <one-line symptom>`. Examples:
 - `[bug-hunt] memory: archive() appends without file_lock — corruption risk`
-- `[bug-hunt] agent: bare query() in contemplate() breaks session-attachment`
-- `[bug-hunt] task_gates: gate_activations.jsonl append bypasses atomic_write`
+- `[bug-hunt] agent: bare query() in _respond_to_messages() skips the session`
+- `[bug-hunt] pr_remediation: dequeue gate skipped for a re-routed PR`
 
 Keep titles under 80 characters. No emoji. No iteration numbers.
 
@@ -240,7 +240,7 @@ Allowed: fix the upstream defect at `file:line`; add an `assert` / type narrowin
 - Test-coverage gaps alone (no untested code path without an accompanying defect) — surface as a `Regression test needed: yes` addendum to a real finding, not as a standalone issue.
 - Speculation without a `file:line` anchor. Every candidate must have a concrete code location before it enters the scoring pool.
 - Findings in `artifacts/`, `.git/`, generated files, or vendored dependencies.
-- Anything in `maestro_review/` or `maestro_sdk/` unless `--area` explicitly names that package directory (`--area=maestro_review` or `--area=maestro_sdk`).
+- Anything in `maestro_sdk/` unless `--area` explicitly names that package directory (`--area=maestro_sdk`).
 
 ## Safety
 

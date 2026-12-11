@@ -230,6 +230,7 @@ class Executor:
     ) -> None:
         self._notifier = notifier
         self._message_store = message_store
+        self._message_reply_to: str | None = None
         self._mcp_servers = mcp_servers
         self._agent_tools = agent_tools
         self._loop_detect_repeats = loop_detect_repeats
@@ -356,6 +357,10 @@ class Executor:
         self._ensure_tool_cache()
         return self._cached_mcp_servers
 
+    def set_message_reply_to(self, message_id: str | None) -> None:
+        """Set the id ``send_message_to_thomas`` threads to (``None`` = unthreaded)."""
+        self._message_reply_to = message_id
+
     def _build_messaging_options(self) -> tuple[list[str], dict[str, Any]]:
         """Build extra allowed_tools and mcp_servers for messaging if available.
 
@@ -365,7 +370,10 @@ class Executor:
         if self._notifier is None or self._message_store is None:
             return [], {}
 
-        server = create_messaging_server(self._notifier, self._message_store)
+        server = create_messaging_server(
+            self._notifier, self._message_store,
+            reply_to=lambda: self._message_reply_to,
+        )
         extra_tools = [
             "mcp__messaging__send_message_to_thomas",
             "mcp__messaging__read_messages_from_thomas",

@@ -1,13 +1,12 @@
 """Record-assembly stages carved out of ``maestro.agent`` (proposal 106).
 
-Holds the five stages ``MaestroAgent.run`` executes once every step group has
+Holds the four stages ``MaestroAgent.run`` executes once every step group has
 run and the branch is committed — the tail that turns a finished lap into a
 persisted ``TaskRecord`` and its aftermath: the capped ``result_summary``
-composition, the best-effort findings distillation (``# 5b.``), the
-``TaskRecord`` assembly, the clean-branch promotion directive (``# 5g.``), and
-the post-task reflection journal entry plus completion notice (``# 6.``). They
-form one concern — summary → findings → record → post-record steering →
-reflection — and ``run`` is their sole caller.
+composition, the deterministic step digest that becomes the findings (``# 5b.``), the
+``TaskRecord`` assembly, and the post-task reflection journal entry plus
+completion notice (``# 6.``). They form one concern — summary → findings →
+record → reflection — and ``run`` is their sole caller.
 
 The extraction is behaviour-preserving: the same bodies, the same call order,
 the same effects — only the receiver changed from ``self`` to a first
@@ -28,11 +27,9 @@ from typing import TYPE_CHECKING
 
 from maestro.consciousness import Consciousness
 from maestro.memory import PlanStep, TaskRecord
-from maestro.sdk import SDKError
 
 if TYPE_CHECKING:
     from maestro.agent import MaestroAgent
-    from maestro.providers.base import Session
     from maestro.types import TaskOutcome, TaskSource
 
 logger = logging.getLogger("maestro")
@@ -69,47 +66,32 @@ def compose_task_summary(
     return agent._cap_task_summary(joined, branch_suffix, note_reserve)
 
 
-async def distill_task_findings(
-    agent: MaestroAgent,
-    *,
-    goal: str,
-    steps: list[PlanStep],
-    outcome: TaskOutcome,
-    run_session: Session | None,
-) -> str | None:
-    """Distill key findings best-effort — the verbatim lift of ``run``'s
-    ``# 5b.`` block (proposal 106).
+_PER_STEP_RESULT_CAP = 200
+_FINDINGS_CAP = 1000
+#: Step statuses rendered in the digest under a keyword-free label: ``done``
+#: is a ``narration_cues.RESOLUTION_KEYWORDS`` word, so writing it verbatim
+#: would hand the CI red-read bind a completion claim the agent never made.
+_DIGEST_STATUS_LABELS = {"done": "completed"}
 
-    A behaviour-preserving delegate: it reads every run-scoped value as a
-    keyword param, reassigns none of the caller's locals, and returns the
-    ``key_findings`` value (or ``None``) the enclosing scope reads back.
 
-    Enrichment runs after every step has executed and the branch is
-    committed, so ANY SDK failure here must not abort record-construction
-    downstream — that would permanently discard the completed task's
-    outcome, errors, duration, and artifacts along with its already-popped
-    queue slot. The catch is deliberately category-blind (not just the
-    transient categories): the record must survive regardless of why the
-    cosmetic enrichment failed.
-    ``_distill_findings`` keeps its own ``except SDKError: raise``
-    (fail-loud for its direct callers); this caller degrades to ``None``,
-    the documented default. Nothing is swallowed for good — a persistent
-    fault re-surfaces at the next SDK call, where the loop's
-    resume-in-place and crash machinery handles it on its merits.
+def distill_task_findings(*, steps: list[PlanStep]) -> str | None:
+    """Digest the steps into ``key_findings`` — pure, sync and deterministic.
 
-    The ``session=run_session`` forwarding is preserved exactly, since it
-    is asserted by the session-lifecycle regression tests.
+    One ``- [status] description: result`` line per step (each result capped
+    at :data:`_PER_STEP_RESULT_CAP` chars), the whole capped at
+    :data:`_FINDINGS_CAP`; ``None`` with no steps. It reads only the fields
+    :func:`compose_task_summary`'s step output reads, so the push-truth
+    scrub, the CI red-read bind and the remediation framing downstream see
+    no new claim class, and no SDK failure can cost the record its findings.
     """
-    try:
-        return await agent._distill_findings(
-            goal, steps, outcome, session=run_session,
-        )
-    except SDKError:
-        logger.warning(
-            "Findings distillation failed; recording task without "
-            "key_findings", exc_info=True,
-        )
+    if not steps:
         return None
+    lines = [
+        f"- [{_DIGEST_STATUS_LABELS.get(s.status, s.status)}] {s.description}: "
+        f"{(s.result or '')[:_PER_STEP_RESULT_CAP]}"
+        for s in steps
+    ]
+    return "\n".join(lines).strip()[:_FINDINGS_CAP]
 
 
 def assemble_task_record(
@@ -128,15 +110,12 @@ def assemble_task_record(
     artifacts_path: Path,
     replans: int,
     linked_question: str | None,
-    criteria_verdicts: list[dict[str, str]] | None,
     pr_head_sha_stamp: str | None,
     base_head_sha_stamp: str | None,
     merge_clean: bool | None,
     pr_readiness_snapshot_stamp: dict[str, object] | None,
     push_delivered: bool | None,
     push_error: str | None,
-    workspace_moment_id: str | None,
-    workspace_item_ids: list[str] | None,
 ) -> TaskRecord:
     """Assemble the completed run's ``TaskRecord`` — ``run``'s inline
     ``record = TaskRecord(...)`` block, extracted verbatim (proposal 106).
@@ -159,8 +138,8 @@ def assemble_task_record(
     (``tests/test_agent_task_branch.py``'s ``record.*`` assertions) proves the block's
     behaviour is unchanged.
 
-    Precondition: *duration* is captured by the caller before the distillation
-    LLM call and the record-time actuators, so ``duration_secs`` measures the
+    Precondition: *duration* is captured by the caller before the findings
+    digest and the record-time actuators, so ``duration_secs`` measures the
     task's work, not the post-run bookkeeping — capturing it here would fold
     that tail into the figure, a behaviour change.
     """
@@ -179,46 +158,13 @@ def assemble_task_record(
         artifacts_dir=str(artifacts_path),
         replans=replans,
         linked_question=linked_question,
-        criteria_verdicts=criteria_verdicts,
         pr_head_sha=pr_head_sha_stamp,
         base_head_sha=base_head_sha_stamp,
         merge_clean=merge_clean,
         pr_readiness_snapshot=pr_readiness_snapshot_stamp,
         push_delivered=push_delivered,
         push_error=push_error,
-        workspace_moment_id=workspace_moment_id,
-        workspace_item_ids=workspace_item_ids,
     )
-
-
-def apply_merge_clean_promotion_directive(
-    agent: MaestroAgent,
-    *,
-    merge_clean: bool | None,
-    kept_branch: str | None,
-    task_id: str,
-) -> None:
-    """Steer the next ``generate_task`` to promote a cleanly-mergeable kept
-    branch — ``run``'s ``# 5g.`` block, extracted verbatim.
-
-    Runs after the ``TaskRecord`` is persisted, so a self-model write can
-    never drop the task record. It reads run-scoped values only (all passed
-    in as keyword params), reassigns none of them, and touches no checkpoint
-    or outcome machinery — a behaviour-preserving delegate, not a new stage.
-    Gated by the branch-promotion-pressure master switch, it fills *only* an
-    empty ``next_task_directive`` slot, so it defers to any directive another
-    bridge already queued (e.g. the ``wip_primacy`` finish/hand-off
-    directive for an open own PR). ``merge_clean`` is clean-mergeability,
-    NOT landing.
-    """
-    if merge_clean is True and agent.config.branch_promotion_pressure_enabled:
-        model = agent.consciousness.load_self_model()
-        if not model.next_task_directive:
-            model.next_task_directive = (
-                f"Branch {kept_branch} merges cleanly — "
-                f"promote via source_task_id={task_id}"
-            )
-            agent.consciousness.save_self_model(model)
 
 
 # Producer-side caps on the reflection entry (Context bloat caps).

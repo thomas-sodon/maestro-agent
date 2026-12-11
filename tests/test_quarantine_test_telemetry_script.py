@@ -94,11 +94,11 @@ def test_derive_test_only_callers_excludes_names_shared_with_maestro(q: Any, mem
 
 
 def test_derive_keeps_production_strings_against_the_real_tree(q: Any, mem_fs: dict[str, str]) -> None:
-    """Regression: ``"unknown"`` (the sdk fallback) and ``"contemplate"`` are
+    """Regression: ``"unknown"`` (the sdk fallback) and ``"process_messages"`` are
     production strings that are never a ``caller=`` literal in ``maestro/``."""
     real = Path(__file__).resolve().parent.parent / "maestro"
     tests_file = _REPO / "tests" / "test_x.py"
-    mem_fs[str(tests_file)] = 'f(caller="unknown")\nf(caller="contemplate")\nf(caller="zz_fixture")\n'
+    mem_fs[str(tests_file)] = 'f(caller="unknown")\nf(caller="process_messages")\nf(caller="zz_fixture")\n'
     repo = {_REPO / "tests": [tests_file], _REPO / "maestro": [real / "sdk.py", real / "loop" / "iteration.py"]}
     with patch.object(q, "_iter_py", side_effect=lambda root: repo.get(root, [])):
         callers = q.derive_test_only_callers(_REPO)

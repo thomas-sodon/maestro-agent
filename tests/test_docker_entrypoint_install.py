@@ -89,7 +89,7 @@ class TestEntrypointStructure:
                 for i, line in enumerate(lines)
                 if not line.lstrip().startswith("#")
                 and "rm -rf /workspace/maestro.egg-info" in line
-                and "maestro_review.egg-info" in line
+                and "maestro_sdk.egg-info" in line
             ),
             None,
         )

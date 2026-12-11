@@ -1,7 +1,7 @@
 """Home for the small, frozen, provenance-stamped PR-fact observations.
 
 Maestro turns raw git/host signals into small, frozen facts that the loop reads
-to make PR-servicing decisions. This module is their shared home. It holds eight
+to make PR-servicing decisions. This module is their shared home. It holds seven
 things:
 
 * :class:`TimestampedObservation` — the freshness mixin the *stamped* facts
@@ -38,12 +38,6 @@ things:
   drives an idempotent, re-observed-every-lap mechanical catch-up merge), so it
   carries no freshness stamp and does *not* inherit
   :class:`TimestampedObservation`; it sits here as a sibling frozen fact.
-* the **blocker-severity algebra** — the total order
-  ``GREEN < THREADS_UNRESOLVED < CI_FAILING < CONFLICTING/DIRTY`` over the
-  merge-blocker classes and its one pure function :func:`greenness_delta`, whose
-  strictly-positive value distinguishes a real rotation toward code-clearable
-  work from same-class churn. These constants are unstamped siblings of
-  :class:`PrStaleness` and do *not* inherit :class:`TimestampedObservation`.
 * the **live-plan projection** — :data:`LIVE_STATUSES` (the single named owner of
   the ``pending_review``/``approved``/``implemented`` live-status set), the frozen
   :class:`LivePlan` view, and the pure :func:`select_live_plans` oracle that
@@ -399,86 +393,6 @@ def observe_pr_staleness(
     )
 
 
-# --- Blocker-severity total order — the mechanical spine of "strictly greener" ---
-#
-# The bind-the-act-to-blocker-green rule requires that a re-routed cure's new
-# blocker be *strictly greener* than the old one, and the
-# ``blocker-rotation-not-clearance`` limitation is the exact gap it closes:
-# nothing computed greenness, so a 40-lap ``CONFLICTING → CONFLICTING`` churn (a
-# genuine stall) and a real ``CONFLICTING → CI_FAILING`` rotation *toward*
-# code-clearable work read as the same undifferentiated "partial, awaiting
-# merge."
-#
-# The severity algebra below supplies the missing total order over the
-# merge-blocker classes the loop already names, from greenest (clear) to reddest
-# (conflicting):
-#
-#     GREEN  <  THREADS_UNRESOLVED  <  CI_FAILING  <  CONFLICTING / DIRTY
-#
-# and one pure function over it — ``greenness_delta`` (signed severity movement:
-# positive when the blocker moved toward clear). It is a self-contained severity
-# algebra: it knows nothing about readiness snapshots, task history, or git —
-# callers map their own state onto the class strings and ask. Pure,
-# deterministic, zero SDK cost. Unstamped siblings of :class:`PrStaleness`, none
-# of these touch :class:`TimestampedObservation`.
-
-#: The merge-blocker severity classes, greenest first. The string values are the
-#: canonical ``MERGE_BLOCK_*`` codes (see :mod:`maestro.remediation_tracker`) so a
-#: caller holding a classified blocker code can pass it straight through. ``GREEN``
-#: names the cleared state (no code-clearable blocker) that
-#: :data:`~maestro.remediation_tracker.MERGE_BLOCK_NONE` represents.
-GREEN = "GREEN"
-THREADS_UNRESOLVED = "THREADS_UNRESOLVED"
-CI_FAILING = "CI_FAILING"
-CONFLICTING = "CONFLICTING"
-#: The raw ``mergeable_state`` GitHub reports for a conflicting branch; it maps to
-#: the same severity as :data:`CONFLICTING` so a caller reading either the
-#: classified code or the raw host state agrees.
-DIRTY = "DIRTY"
-
-#: Severity rank per blocker class — lower is greener. The load-bearing total
-#: order: ``GREEN`` (cleared) is 0; a conflicting/dirty branch (the reddest,
-#: needing LLM conflict resolution before any CI result is meaningful) is the max.
-_SEVERITY: dict[str, int] = {
-    GREEN: 0,
-    THREADS_UNRESOLVED: 1,
-    CI_FAILING: 2,
-    CONFLICTING: 3,
-    DIRTY: 3,
-}
-
-#: Severity assigned to an unrecognised class. An unknown blocker is treated as
-#: maximally red (never greener than a known one), so a mislabelled or novel
-#: blocker can never be mistaken for progress toward clear.
-_MAX_SEVERITY = max(_SEVERITY.values())
-
-
-def _severity(blocker_class: str) -> int:
-    """Return the severity rank of *blocker_class* (lower is greener).
-
-    Casing and surrounding whitespace are normalised before lookup, so a raw
-    ``" dirty "`` ranks the same as the canonical :data:`DIRTY`, mirroring the
-    :func:`maestro.remediation_tracker.classify_blocker_ownership` convention.
-    An unrecognised class defaults to :data:`_MAX_SEVERITY` — treated as the
-    reddest, never greener than a known blocker. Pure.
-    """
-    return _SEVERITY.get((blocker_class or "").strip().upper(), _MAX_SEVERITY)
-
-
-def greenness_delta(before: str, after: str) -> int:
-    """Return the signed greenness movement from *before* to *after*.
-
-    ``severity(before) - severity(after)``: **positive** when the blocker moved
-    toward clear (got greener — e.g. ``CONFLICTING → CI_FAILING`` yields ``+1``),
-    zero when it stayed in the same severity class (``CONFLICTING → CONFLICTING``),
-    and negative on a regression (``CI_FAILING → CONFLICTING`` yields ``-1``).
-    A **strictly positive** delta is the mechanical form of the "the new blocker
-    must be strictly greener than the old" clause — the blocker moved down the
-    total order toward ``GREEN``. Pure, deterministic, zero SDK cost.
-    """
-    return _severity(before) - _severity(after)
-
-
 # --- Live-plan projection — one pure owner of "which plans are live right now?" ---
 #
 # The loop mints new evolution plans at submission time, and several guards try to
@@ -585,9 +499,8 @@ def select_live_plans(plans: list[EvolutionPlan]) -> list[LivePlan]:
 # write set. :func:`verify_push_advanced_remote_head` binds a delivery claim to a
 # physical ``origin/<branch>`` advance; the push-delivery path reads that
 # verification. Both keep all git I/O in injected seams, so they stay pure and
-# directly unit-testable — unstamped siblings of :class:`PrStaleness`, the live-plan
-# projection, and the severity algebra that do *not* inherit
-# :class:`TimestampedObservation`.
+# directly unit-testable — unstamped siblings of :class:`PrStaleness` and the
+# live-plan projection that do *not* inherit :class:`TimestampedObservation`.
 
 #: Prefix marking a branch as an evolution-PR head — mirrors the shape produced
 #: by :func:`maestro.vcs.evolution_branch`. Provenance lives in the name.

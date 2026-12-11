@@ -16,7 +16,17 @@ import re
 
 from maestro.loop.lifecycle import _FOCUS_SUPPRESSED_PHASES
 from tests.test_module_doc_coverage import _MAESTRO_ROOT, _MODULES_DOC, _REPO_ROOT
-from tests.test_reflection_retrieval_doc import _method_docstring
+
+
+def _method_docstring(source: str, class_name: str, method: str) -> str:
+    """Return ``class_name.method``'s docstring, or ``""`` when absent."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == method:
+                    return ast.get_docstring(item) or ""
+    return ""
+
 
 _ROW = re.compile(r"^\|\s*`maestro/work_target\.py`.*$", re.MULTILINE)
 _INERT = re.compile(r"inert|nothing reads|land later|later increment", re.IGNORECASE)
@@ -84,7 +94,7 @@ def test_work_target_modules_row_claims_no_inert_facet() -> None:
     assert match is not None
     row = match.group(0)
     assert _INERT.search(row) is None
-    for reader in ("_FOCUS_SUPPRESSED_PHASES", "select_task_generation_prompt"):
+    for reader in ("_FOCUS_SUPPRESSED_PHASES",):
         assert reader in row
 
 

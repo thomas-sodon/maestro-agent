@@ -10,29 +10,37 @@ store and close it in a ``finally``; neither runs a gate subprocess nor an SDK
 call, and both return before any read when no GitHub repo is configured.
 
 Step 4 makes fuel evolve's first act: :func:`admitted_evolution_fuel` runs the
-detectors, :func:`select_fuel` picks one trusted gap issue, and the WIP and
-pre-mint gates follow (a red gate bypasses both) — all at zero SDK cost, so a
-tick without fuel opens no session and runs no gate subprocess.
+detectors, :func:`select_fuel` picks one trusted gap issue, and proposal 165's
+:func:`~maestro.planning.plan_admission.admit_mint` decides next (throttle, one
+live plan per gap, live mint slots, then WIP primacy for non-red fuel); each
+selected fuel writes one ``fuel_selections.jsonl`` row — all at zero SDK cost, so a tick
+without fuel opens no session and runs no gate subprocess.
 :func:`evolve_with_fuel` then plans and submits the gap.
 
 Step 5's stuck-gap tripwire: :func:`select_fuel` queues each gap the selection
 labelled ``needs-decision``, :func:`deliver_gap_decision_asks` asks Thomas
 once per gap with a plain marked question, and
 :func:`apply_gap_decision_reply` applies the first threaded reply.
+
+Proposal 163's mint parks the gaps it abstains on through the same channel:
+a B1 abstention, an M1 ``needs_human`` or an M3 ``no_plan`` is labelled
+``needs-decision`` by :func:`~maestro.evolution_fuel.park_abstained_gap` and
+asked about once; a gap parked this episode whose ``needs-decision`` removal
+is a recorded decision (Thomas's ``build``, or an operator's removal) is
+*invited*, skipping B1 and M1's vagueness refusal.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from maestro import conscious_workspace
 from maestro.evolution import ProposalParseError, pin_gap_plan
 from maestro.evolution_fuel import (
     RED_MAIN_REF,
     DetectorOutcome,
+    EvolutionFuel,
     FuelSelection,
     RedMainReading,
     SelfHealthReport,
@@ -40,10 +48,14 @@ from maestro.evolution_fuel import (
     effective_operator_logins,
     format_gap_decision_ask,
     format_gap_decision_followup,
+    gap_decision_closed_row,
     gap_decision_note,
     gap_decision_reply_stamp,
+    gap_invited_this_episode,
     gap_issue_url,
+    gap_parked_this_episode,
     open_gate_for_inherited_hold,
+    park_abstained_gap,
     parse_gap_decision_question,
     parse_gap_decision_reply,
     record_detector_outcome,
@@ -51,15 +63,21 @@ from maestro.evolution_fuel import (
     run_self_health_detectors,
     select_evolution_fuel,
 )
+from maestro.gap_decision_inbox import open_gap_decisions
 from maestro.gap_store import build_gap_store
-from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
 from maestro.loop import plan_holds
 from maestro.messaging import Message
+from maestro.planning.lenses import B1Abstention, describe_grounds
+from maestro.planning.plan_admission import (
+    FUEL_SELECTIONS_FILENAME,
+    admit_mint,
+    record_fuel_selection,
+)
+from maestro.planning.plan_workflow import MintOutcome, MintVerdict
 from maestro.source_budget import read_source_budget, scan_target
 
 if TYPE_CHECKING:
     from maestro.agent import MaestroAgent
-    from maestro.consciousness import SelfModel
     from maestro.memory import EvolutionPlan
     from maestro.providers.base import Session
 
@@ -180,7 +198,36 @@ def select_fuel(
     finally:
         store.close()
     agent._pending_gap_asks.extend(selection.tripped)
+    withdraw_closed_gap_asks(agent, selection.parked_gaps)
     return selection
+
+
+def withdraw_closed_gap_asks(agent: MaestroAgent, parked_gaps: frozenset[int] | None) -> None:
+    """Journal a ``gap-decision-closed`` row per open ask whose gap is no longer parked.
+
+    A drop (the operator closes the issue), a resolve (``close_gap_issue``) or
+    an operator removing ``needs-decision`` on GitHub writes nothing the
+    Decisions fold reads, so this tick's complete parked-gap read stands in.
+    ``None`` (unreadable or cut-off read) withdraws nothing; a withdrawn ask leaves the fold, so it is journalled once.
+    """
+    store = agent.message_store
+    if parked_gaps is None or store is None:
+        return
+    asks = open_gap_decisions(
+        store.get_all(),
+        lambda: [
+            e.content
+            for e in agent.journal.read_split_events_by_type("audit_observation")
+        ],
+        repo=None,
+    )
+    for ask in asks:
+        if ask.issue_number not in parked_gaps:
+            agent.journal.record_event(
+                gap_decision_closed_row(ask.issue_number, ask.question_id),
+                entry_type="audit_observation",
+                triggered_by="evolution_fuel",
+            )
 
 
 async def deliver_gap_decision_asks(agent: MaestroAgent) -> None:
@@ -206,6 +253,7 @@ async def deliver_gap_decision_asks(agent: MaestroAgent) -> None:
         message_id = await agent.ask_thomas(
             format_gap_decision_ask(
                 trip.issue_number, gap_issue_url(repo, trip.issue_number),
+                attempts=trip.attempts,
             ),
         )
         if not message_id:
@@ -226,7 +274,7 @@ async def apply_gap_decision_reply(agent: MaestroAgent, msg: Message) -> bool:
 
     ``False`` when *msg* does not reply to one (the caller handles it as
     before). ``True`` means consumed, never enqueued: the first Thomas reply
-    to the question that names build or buy is applied (an earlier
+    to the question that names build or park is applied (an earlier
     unparseable, unapplied or ``drop`` reply does not block a corrective one);
     a later one, or an unparseable word, is only logged. Text after the
     decision word is journaled with it. A reply already journalled as applied
@@ -285,16 +333,22 @@ async def apply_gap_decision_reply(agent: MaestroAgent, msg: Message) -> bool:
         await agent.ask_thomas(format_gap_decision_followup(
             number,
             f"Your reply on gap #{number} names no option. Reply to this message "
-            "with build or buy.",
+            "with build or park.",
         ))
         return True
     if decision != "drop" and first is not None and first.message_id != msg.message_id:
         logger.info("Gap #%d decision already answered; ignoring %s", number, msg.message_id)
         return True
-    if not apply_gap_decision(
-        agent.issues, agent.journal, number, decision,
-        note=gap_decision_note(msg.content), reply_id=msg.message_id,
-    ):
+    gap_store = build_gap_store(agent.config)
+    try:
+        applied = apply_gap_decision(
+            agent.issues, agent.journal, number, decision,
+            note=gap_decision_note(msg.content), reply_id=msg.message_id,
+            store=gap_store,
+        )
+    finally:
+        gap_store.close()
+    if not applied:
         # A failed write must not win the thread: a repeated reply applies.
         agent.journal.record_event(
             f"{unapplied_head}{msg.message_id} — host write failed; a repeated "
@@ -305,31 +359,25 @@ async def apply_gap_decision_reply(agent: MaestroAgent, msg: Message) -> bool:
         await agent.ask_thomas(format_gap_decision_followup(
             number,
             f"Your '{decision}' on gap #{number} did not apply (the issue label "
-            "could not be changed). Reply to this message with build or buy to retry.",
+            "could not be changed). Reply to this message with build or park to retry.",
         ))
     elif decision == "drop":
         await agent.ask_thomas(format_gap_decision_followup(
             number,
             f"'drop' on gap #{number} changes nothing by itself: close issue "
             f"#{number} yourself to drop it, or reply to this message with "
-            "build or buy.",
+            "build or park.",
         ))
     return True
-
-
-def _live_backlog_saturated(agent: MaestroAgent) -> bool:
-    """Whether the door's ``pending_plan_submit_block_threshold`` would refuse a mint."""
-    cap = agent.config.loop_pending_plan_submit_block_threshold
-    return cap > 0 and len(agent.memory.get_live_plan_records()) >= cap
 
 
 def admitted_evolution_fuel(agent: MaestroAgent, now: datetime) -> FuelSelection | None:
     """Evolve's zero-SDK first act: detectors, fuel, then the mint gates.
 
-    ``None`` means stand down this tick — no fuel, or (unless the fuel is a
-    red gate, which bypasses all three) WIP primacy owns the slot, the pre-mint
-    gate refuses, or the live backlog is saturated. A pre-mint refusal fills an empty ``next_task_directive``
-    with the stand-down directive, as before.
+    ``None`` means stand down this tick — no fuel (no row written), or a
+    refusal: :func:`~maestro.planning.plan_admission.admit_mint` (``throttled``,
+    ``gap-live``, ``slots-full``, ``wip-primacy``). Each selected fuel writes one
+    ``fuel_selections.jsonl`` row carrying the verdict.
     """
     selection = select_fuel(agent, run_evolve_prestep(agent, now), now)
     fuel = selection.selected
@@ -339,38 +387,125 @@ def admitted_evolution_fuel(agent: MaestroAgent, now: datetime) -> FuelSelection
             len(selection.skipped),
         )
         return None
-    if fuel.bypasses_gates:
-        return selection
-    if agent._wip_owns_slot():
+    config = agent.config
+    actor = agent.issues.label_actor(fuel.issue.number, fuel.label)
+    admission = admit_mint(
+        fuel, plans=agent.memory.get_all_plans(),
+        cap=config.evolution_fuel_max_live_mints,
+        retry_budget=config.max_implementation_attempts,
+        throttled=agent.budget_throttle_active,
+        wip_owns_slot=agent._wip_owns_slot,
+    )
+    reason: str | None = admission.reason
+    if reason == "wip-primacy":
         logger.info(
             "WIP primacy: owned work is pending (%r) — deferring gap #%d",
             agent._current_task_focus(), fuel.issue.number,
         )
-        return None
-    verdict = agent._pre_mint_generation_verdict()
-    if verdict is not None and not verdict.admit:
+    elif reason is not None:
         logger.info(
-            "Pre-mint generation gate refused a net-new mint (%s) — deferring gap #%d",
-            verdict.reason, fuel.issue.number,
+            "Mint admission refused gap #%d (%s, %d live slots)",
+            fuel.issue.number, reason, admission.live_slots,
         )
-        agent.consciousness.mutate_self_model(_arm_standdown_directive)
-        return None
-    if _live_backlog_saturated(agent):
-        # Runs after the pre-mint verdict (which owns the stand-down
-        # directive) so it only matters with that gate off. Zero-SDK mirror
-        # of the door's submit-block: deferring here keeps a saturated
-        # backlog from re-paying a refused propose_plan every tick.
-        logger.info(
-            "Live-work backlog saturated — deferring gap #%d", fuel.issue.number,
-        )
-        return None
-    return selection
+    record_fuel_selection(
+        config.memory_dir / FUEL_SELECTIONS_FILENAME, fuel,
+        label_actor=actor if isinstance(actor, str) else None,
+        admitted=reason is None, reason=reason, now=now,
+    )
+    return selection if reason is None else None
 
 
-def _arm_standdown_directive(model: SelfModel) -> None:
-    """Fill an empty ``next_task_directive`` with the generation stand-down."""
-    if not model.next_task_directive:
-        model.next_task_directive = GENERATION_STANDDOWN_DIRECTIVE
+def _gap_invited(agent: MaestroAgent, number: int) -> bool | Literal["unread"]:
+    """Whether Thomas's recorded decision re-fuelled gap *number* after a park.
+
+    ``"unread"`` when the host's label events could not be read, or when the
+    own login is unresolved: without it Maestro's own corroborated ``build``
+    removal cannot be told from a drive-by, and re-labelling on that guess
+    would silently undo Thomas's decision (the selector's ``owner-unresolved``).
+    """
+    own_login = agent.evolution.code_host.resolve_owner()
+    if not own_login:
+        return "unread"
+    store = build_gap_store(agent.config)
+    try:
+        return gap_invited_this_episode(
+            agent.journal, number, store=store, tracker=agent.issues,
+            operator_logins=effective_operator_logins(agent.config, own_login),
+            own_login=own_login,
+        )
+    finally:
+        store.close()
+
+
+class _InviteMemo:
+    """One park and invitation read per tick, shared by the mint's check and the park."""
+
+    def __init__(self, agent: MaestroAgent, number: int) -> None:
+        self._agent, self._number = agent, number
+        self._value: bool | Literal["unread"] | None = None
+        self._parked: bool | None = None
+
+    def parked(self) -> bool:
+        """Whether the gap was parked or tripped this episode."""
+        if self._parked is None:
+            store = build_gap_store(self._agent.config)
+            try:
+                self._parked = gap_parked_this_episode(
+                    self._agent.journal, self._number, store=store,
+                )
+            finally:
+                store.close()
+        return self._parked
+
+    def read(self) -> bool | Literal["unread"]:
+        if self._value is None:
+            self._value = _gap_invited(self._agent, self._number)
+        return self._value
+
+    def invited(self) -> bool:
+        """A settled invitation only; an unread one lifts no refusal."""
+        return self.read() is True
+
+
+def _park(
+    agent: MaestroAgent, fuel: EvolutionFuel, step: Literal["B1", "M1", "M3"], text: str,
+    memo: _InviteMemo,
+) -> None:
+    """Park *fuel*'s gap after a mint abstention and queue its one ask.
+
+    A gap already parked this episode whose removal was no recorded decision
+    is only re-labelled (AC11: a park is never repeated in its episode); an
+    invited gap whose fresh mint abstains again parks with a new ask. When the
+    label events are unreadable nothing is written: re-labelling blind could
+    undo Thomas's own removal, so the park is retried next tick.
+    """
+    number = fuel.issue.number
+    parked = memo.parked()
+    invited = memo.read() if parked else False
+    if invited == "unread":
+        logger.info(
+            "Gap #%d abstained at %s but its label events are unreadable; park deferred",
+            number, step,
+        )
+        return
+    trip = park_abstained_gap(
+        number, step, text, tracker=agent.issues, journal=agent.journal,
+        already_asked=parked and not invited,
+    )
+    if trip is not None:
+        agent._pending_gap_asks.append(trip)
+
+
+def _park_mint_abstention(
+    agent: MaestroAgent, fuel: EvolutionFuel, outcome: MintOutcome | B1Abstention,
+    memo: _InviteMemo,
+) -> None:
+    if isinstance(outcome, B1Abstention):
+        _park(agent, fuel, "B1", describe_grounds(outcome.route), memo)
+    elif outcome.verdict is MintVerdict.NO_PLAN and outcome.abstention == "needs_human":
+        _park(agent, fuel, "M1", "too vague", memo)
+    elif outcome.verdict is MintVerdict.NO_PLAN and outcome.abstention == "no_plan":
+        _park(agent, fuel, "M3", outcome.no_plan_reason or "no plan", memo)
 
 
 async def evolve_with_fuel(
@@ -380,8 +515,13 @@ async def evolve_with_fuel(
 
     One ``propose_plan`` (or, under ``multi_pr_proposals_enabled``,
     ``propose_plan_chain``) call over the capped gap block; every plan it
-    returns is pinned to the gap, and the lone plan's conscious-access
-    citation is re-checked (proposal 130) before ``submit_for_review``.
+    returns is pinned to the gap before ``submit_for_review``. Under
+    ``plan_workflow_enabled`` (proposal 163) it instead awaits
+    ``mint_gap_plan`` (never ``propose_plan_chain``) and submits only a
+    ``PLAN`` outcome, or, under ``multi_pr_proposals_enabled``, a
+    ``PROPOSAL`` chain through ``submit_proposal_chain``; an invalid or a halted mint submits nothing, and a
+    B1 abstention or a ``NO_PLAN`` (M1 ``needs_human`` / M3 ``no_plan``) parks
+    the gap ``needs-decision`` and delivers one ask in this same tick.
     """
     fuel = selection.selected
     if fuel is None:
@@ -391,26 +531,24 @@ async def evolve_with_fuel(
     def tr(caller: str) -> bool:  # proposal 143
         return evolution.tree_reads_for(caller, throttled=agent.budget_throttle_active)
 
-    cited_moment: conscious_workspace.ConsciousMoment | None = None
+    mint_outcome: MintOutcome | B1Abstention | None = None
+    invite_memo = _InviteMemo(agent, fuel.issue.number)
     try:
-        if agent.config.multi_pr_proposals_enabled:
+        if agent.config.plan_workflow_enabled:
+            mint_outcome = await evolution.mint_gap_plan(
+                fuel, tree_reads=tr("propose_plan"),
+                throttled=lambda: agent.budget_throttle_active,
+                invited=invite_memo.invited,
+            )
+        elif agent.config.multi_pr_proposals_enabled:
             block = render_gap_block(fuel, evolution._gap_context_inputs(fuel))
             result = await evolution.propose_plan_chain(
                 f"Close this capability gap:\n{block}", session=session,
                 tree_reads=tr("propose_plan_chain"), gap_pinned=True,
             )
         else:
-            # Deliver the active moment (proposal 130): a triple only when
-            # broadcast is on and a moment is active.
-            delivery = agent._deliver_moment_to_consumer("evolution")
-            moment, moment_id, admitted = "", None, frozenset[str]()
-            if delivery is not None:
-                moment, cited_moment, admitted = delivery
-                moment_id = cited_moment.moment_id
             result = await evolution.propose_plan(
-                gap=fuel, session=session,
-                workspace_moment=moment, workspace_moment_id=moment_id,
-                admitted_item_ids=admitted, tree_reads=tr("propose_plan"),
+                gap=fuel, session=session, tree_reads=tr("propose_plan"),
             )
     except ProposalParseError as exc:
         logger.warning("Evolution proposal parse failure — skipping submission: %s", exc)
@@ -424,32 +562,24 @@ async def evolve_with_fuel(
         )
         return
 
+    if mint_outcome is not None:
+        if isinstance(mint_outcome, B1Abstention) or mint_outcome.verdict is MintVerdict.NO_PLAN:
+            _park_mint_abstention(agent, fuel, mint_outcome, invite_memo)
+            # Deliver in the tick that parked: the park's event already fences
+            # a re-ask, so an in-memory ask held to the next tick is lost on a
+            # restart.
+            await deliver_gap_decision_asks(agent)
+        elif mint_outcome.verdict is MintVerdict.PLAN and mint_outcome.plan is not None:
+            await evolution.submit_for_review(mint_outcome.plan, self_initiated=True)
+        elif mint_outcome.verdict is MintVerdict.PROPOSAL and mint_outcome.proposal is not None:
+            # The slices were minted gap-pinned and linked by mint_gap_plan.
+            await evolution.submit_proposal_chain(
+                mint_outcome.proposal, list(mint_outcome.slices),
+            )
+        return
     if isinstance(result, tuple):
         proposal, slices = result
-        await evolution.submit_proposal_chain(
-            proposal, [pin_gap_plan(s, fuel) for s in slices],
-            exempt_saturation=fuel.bypasses_gates,
-        )
+        await evolution.submit_proposal_chain(proposal, [pin_gap_plan(s, fuel) for s in slices])
         return
     plan = pin_gap_plan(result, fuel)
-    # Fail-closed citation guard (proposal 130): an invalid citation is
-    # nulled, never a reason to drop the plan.
-    if cited_moment is not None:
-        verdict = conscious_workspace.validate_citation(
-            moment_id=plan.workspace_moment_id,
-            item_ids=plan.workspace_item_ids,
-            moment=cited_moment,
-            consumer="evolution",
-        )
-        if verdict.valid:
-            agent._active_cited_plan_ids.append(plan.plan_id)
-        else:
-            logger.warning(
-                "Nulling invalid conscious-access citation on plan %s "
-                "(reason=%s); plan submitted uncited", plan.plan_id, verdict.reason,
-            )
-            plan = replace(plan, workspace_moment_id=None, workspace_item_ids=None)
-    await evolution.submit_for_review(
-        plan, self_initiated=True,
-        exempt_saturation=fuel.bypasses_gates,
-    )
+    await evolution.submit_for_review(plan, self_initiated=True)

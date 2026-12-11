@@ -171,6 +171,20 @@ def test_checkout_new_branch() -> None:
     assert cmd == ["git", "checkout", "-b", "feature/x"]
 
 
+def test_checkout_new_branch_with_start_point_uses_no_track() -> None:
+    vcs = SubprocessVCS(FAKE_DIR)
+    with patch("maestro.vcs.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="",
+        )
+        vcs.checkout_new_branch("feature/x", start_point="origin/main")
+
+    cmd = mock_run.call_args[0][0]
+    assert cmd == [
+        "git", "checkout", "--no-track", "-b", "feature/x", "origin/main",
+    ]
+
+
 def test_checkout_new_branch_exists() -> None:
     vcs = SubprocessVCS(FAKE_DIR)
     with patch("maestro.vcs.subprocess.run") as mock_run:

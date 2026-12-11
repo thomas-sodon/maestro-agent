@@ -1,4 +1,4 @@
-"""Version, rejection, review, publication, audit-history, question-resolution and
+"""Version, rejection, audit-history, question-resolution and
 document records; split out of ``tests/test_memory.py``.
 """
 
@@ -16,9 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from maestro.memory import (
-    ArtifactReview,
     DocumentRecord,
-    DuplicateProposalError,
     JsonlVersionArchiveLedger,
     Memory,
     RejectionRecord,
@@ -27,7 +25,6 @@ from maestro.memory import (
 from tests.test_memory import (
     FAKE_DIR,
     _make_memory,
-    _make_proposal,
 )
 
 # ---------------------------------------------------------------------------
@@ -402,7 +399,6 @@ _STAMP_BASELINE = {
 }
 
 
-
 # ---------------------------------------------------------------------------
 # RejectionRecord persistence
 # ---------------------------------------------------------------------------
@@ -693,263 +689,6 @@ def test_injected_rejection_history_backend_is_used(
 
 
 # ---------------------------------------------------------------------------
-# ArtifactReview
-# ---------------------------------------------------------------------------
-
-
-def _make_review(
-    *,
-    review_id: str = "r1",
-    task_id: str = "t1",
-    verdict: str = "publish",
-    bundle_file_names: list[str] | None = None,
-) -> ArtifactReview:
-    return ArtifactReview(
-        review_id=review_id,
-        task_id=task_id,
-        verdict=verdict,  # type: ignore[arg-type]
-        title="A nice thing",
-        reasoning="Worth sharing",
-        bundle_file_names=bundle_file_names if bundle_file_names is not None else ["README.md"],
-        proposed_name="nice-thing",
-        proposed_description="a thing",
-        timestamp="2026-04-23T00:00:00Z",
-    )
-
-
-def test_write_artifact_review_round_trip(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review())
-    [loaded] = mem._load_all_reviews()
-    assert loaded.review_id == "r1"
-    assert loaded.task_id == "t1"
-    assert loaded.bundle_file_names == ["README.md"]
-
-
-def test_write_artifact_review_empty_review_id_raises(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    with pytest.raises(ValueError, match="review_id"):
-        mem.write_artifact_review(_make_review(review_id=""))
-
-
-def test_load_all_reviews_drops_empty_review_id(
-    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
-) -> None:
-    mem = _make_memory(mem_fs)
-    empty = json.dumps({
-        "review_id": "",
-        "task_id": "t_empty",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    })
-    valid = json.dumps({
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "artifact_reviews.jsonl")] = empty + "\n" + valid + "\n"
-
-    with caplog.at_level("WARNING", logger="maestro"):
-        reviews = mem._load_all_reviews()
-
-    assert [r.review_id for r in reviews] == ["r1"]
-    assert any("empty review_id" in r.message for r in caplog.records)
-
-
-def test_get_reviewed_task_ids_excludes_empty_review_id(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    empty = json.dumps({
-        "review_id": "",
-        "task_id": "t_empty",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    })
-    valid = json.dumps({
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "artifact_reviews.jsonl")] = empty + "\n" + valid + "\n"
-
-    assert mem.get_reviewed_task_ids() == {"t1"}
-
-
-def test_write_artifact_review_append_only(mem_fs: dict[str, str]) -> None:
-    """Subsequent writes append to the JSONL file rather than replacing it."""
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review(review_id="r1"))
-    mem.write_artifact_review(_make_review(review_id="r2", task_id="t2"))
-
-    reviews = mem._load_all_reviews()
-    assert [r.review_id for r in reviews] == ["r1", "r2"]
-
-
-def test_write_artifact_review_uses_file_lock(mem_fs: dict[str, str]) -> None:
-    """The append serializes on the same lock the rewrite path holds.
-
-    Without the lock an append interleaving with
-    ``update_artifact_review_verdict``'s load-then-rewrite is clobbered by
-    the atomic rename. Mirrors ``test_write_publication_proposal_uses_file_lock``.
-    """
-    mem = _make_memory(mem_fs)
-
-    called_with: list[Any] = []
-
-    @contextmanager
-    def tracking_lock(path: Any) -> Iterator[None]:
-        called_with.append(path)
-        yield
-
-    with patch("maestro.memory.file_lock", tracking_lock):
-        mem.write_artifact_review(_make_review())
-
-    assert len(called_with) == 1
-    assert str(called_with[0]).endswith("artifact_reviews.jsonl")
-
-
-def test_get_artifact_reviews_returns_tail(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    for i in range(5):
-        mem.write_artifact_review(_make_review(review_id=f"r{i}", task_id=f"t{i}"))
-
-    last_two = mem.get_artifact_reviews(n=2)
-    assert [r.review_id for r in last_two] == ["r3", "r4"]
-
-
-def test_get_artifact_reviews_zero_returns_empty(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review())
-    assert mem.get_artifact_reviews(n=0) == []
-
-
-def test_get_artifact_reviews_default_n_returns_last_30(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    for i in range(35):
-        mem.write_artifact_review(_make_review(review_id=f"r{i:02d}", task_id=f"t{i}"))
-
-    tail = mem.get_artifact_reviews()
-    assert len(tail) == 30
-    assert tail[0].review_id == "r05"
-    assert tail[-1].review_id == "r34"
-
-
-def test_get_reviewed_task_ids(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review(review_id="r1", task_id="t1"))
-    mem.write_artifact_review(_make_review(review_id="r2", task_id="t2"))
-    # Same task reviewed twice — the set collapses
-    mem.write_artifact_review(_make_review(review_id="r3", task_id="t1"))
-
-    assert mem.get_reviewed_task_ids() == {"t1", "t2"}
-
-
-def test_get_reviewed_task_ids_empty(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    assert mem.get_reviewed_task_ids() == set()
-
-
-def test_load_all_reviews_missing_file(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    assert mem._load_all_reviews() == []
-
-
-def test_load_all_reviews_skips_corrupt_and_blank_lines(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    valid = json.dumps({
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "artifact_reviews.jsonl")] = (
-        valid + "\n" + "corrupt\n" + "\n" + valid.replace("r1", "r2") + "\n"
-    )
-    assert len(mem._load_all_reviews()) == 2
-
-
-def test_load_all_reviews_drops_unknown_fields(mem_fs: dict[str, str]) -> None:
-    """Forward-compat: unknown JSON fields are silently dropped."""
-    mem = _make_memory(mem_fs)
-    row = {
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "bundle_file_names": ["a"],
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-        "future_unknown_field": "ignored",
-    }
-    mem_fs[str(FAKE_DIR / "artifact_reviews.jsonl")] = json.dumps(row) + "\n"
-
-    reviews = mem._load_all_reviews()
-    assert len(reviews) == 1
-    assert reviews[0].review_id == "r1"
-
-
-def test_load_all_reviews_coerces_bundle_file_names(mem_fs: dict[str, str]) -> None:
-    """Malformed ``bundle_file_names`` (null, string, non-strings) are coerced."""
-    mem = _make_memory(mem_fs)
-    base = {
-        "review_id": "r1",
-        "task_id": "t1",
-        "verdict": "publish",
-        "title": "x",
-        "reasoning": "y",
-        "proposed_name": "n",
-        "proposed_description": "d",
-        "timestamp": "2026-04-23T00:00:00Z",
-    }
-    null_row = dict(base, review_id="r-null", bundle_file_names=None)
-    str_row = dict(base, review_id="r-str", bundle_file_names="a\nb")
-    mixed_row = dict(base, review_id="r-mixed", bundle_file_names=["a", 42, "b"])
-    noncoercible_row = dict(base, review_id="r-bad", bundle_file_names=123)
-
-    mem_fs[str(FAKE_DIR / "artifact_reviews.jsonl")] = (
-        json.dumps(null_row) + "\n"
-        + json.dumps(str_row) + "\n"
-        + json.dumps(mixed_row) + "\n"
-        + json.dumps(noncoercible_row) + "\n"
-    )
-
-    reviews = mem._load_all_reviews()
-    by_id = {r.review_id: r for r in reviews}
-    assert by_id["r-null"].bundle_file_names == []
-    assert by_id["r-str"].bundle_file_names == ["a", "b"]
-    assert by_id["r-mixed"].bundle_file_names == ["a", "b"]
-    assert by_id["r-bad"].bundle_file_names == []
-
-
-# ---------------------------------------------------------------------------
 # Memory._coerce_str_list (defensive list[str] coercion)
 # ---------------------------------------------------------------------------
 
@@ -980,462 +719,6 @@ def test_coerce_str_list_other_types_return_empty() -> None:
     assert Memory._coerce_str_list(None) == []
     assert Memory._coerce_str_list(42) == []
     assert Memory._coerce_str_list({}) == []
-
-
-def test_update_artifact_review_verdict_mutates_row(
-    mem_fs: dict[str, str],
-) -> None:
-    """Demoting a publish row clears publish-only fields and rewrites the file."""
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(
-        _make_review(review_id="r-pub", task_id="t1", verdict="publish"),
-    )
-    mem.write_artifact_review(
-        _make_review(review_id="r-skp", task_id="t2", verdict="skip"),
-    )
-
-    changed = mem.update_artifact_review_verdict(
-        "r-pub", "improve",
-        "original reason [scrub_blocked:anthropic_key]",
-    )
-    assert changed is True
-
-    reviews = {r.review_id: r for r in mem._load_all_reviews()}
-    demoted = reviews["r-pub"]
-    untouched = reviews["r-skp"]
-
-    assert demoted.verdict == "improve"
-    assert demoted.reasoning == "original reason [scrub_blocked:anthropic_key]"
-    assert demoted.proposed_name is None
-    assert demoted.proposed_description is None
-    assert demoted.proposed_readme is None
-    # Other rows must be preserved verbatim.
-    assert untouched.verdict == "skip"
-    assert untouched.proposed_name == "nice-thing"
-
-
-def test_update_artifact_review_verdict_returns_false_when_missing(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review(review_id="r-known"))
-    assert (
-        mem.update_artifact_review_verdict(
-            "r-unknown", "improve", "x",
-        )
-        is False
-    )
-    # Existing row is not mutated.
-    [r] = mem._load_all_reviews()
-    assert r.verdict == "publish"
-
-
-def test_update_artifact_review_verdict_type_error_on_non_string(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_artifact_review(_make_review(review_id="r-pub"))
-    with pytest.raises(TypeError, match="reasoning"):
-        mem.update_artifact_review_verdict(
-            "r-pub", "improve", None,  # type: ignore[arg-type]
-        )
-
-
-def test_write_publication_proposal_round_trip(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal())
-
-    proposals = mem._load_all_proposals()
-    assert len(proposals) == 1
-    assert proposals[0].proposal_id == "p1"
-    assert proposals[0].status == "pending_approval"
-
-
-def test_write_publication_proposal_empty_id_raises(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    with pytest.raises(ValueError, match="proposal_id"):
-        mem.write_publication_proposal(_make_proposal(proposal_id=""))
-
-
-def test_write_publication_proposal_duplicate_raises(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="dup-id"))
-
-    with pytest.raises(DuplicateProposalError, match="dup-id"):
-        mem.write_publication_proposal(_make_proposal(proposal_id="dup-id", task_id="t2"))
-
-    # File still contains only one entry
-    assert sum(1 for p in mem._load_all_proposals() if p.proposal_id == "dup-id") == 1
-
-
-def test_write_publication_proposal_skips_blank_lines_in_dup_check(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    proposals_path = str(FAKE_DIR / "publication_proposals.jsonl")
-    mem_fs[proposals_path] = "\n   \n"
-
-    mem.write_publication_proposal(_make_proposal(proposal_id="p-new"))
-    assert mem.get_proposal("p-new") is not None
-
-
-def test_write_publication_proposal_skips_corrupt_in_dup_check(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    proposals_path = str(FAKE_DIR / "publication_proposals.jsonl")
-    mem_fs[proposals_path] = "NOT JSON\n"
-
-    mem.write_publication_proposal(_make_proposal(proposal_id="p-new"))
-    assert mem.get_proposal("p-new") is not None
-
-
-def test_load_all_proposals_missing_file(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    assert mem._load_all_proposals() == []
-
-
-def test_load_all_proposals_drops_unknown_fields(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    raw = {
-        "proposal_id": "p1",
-        "task_id": "t1",
-        "review_id": "r1",
-        "proposed_name": "nice-thing",
-        "description": "a thing",
-        "proposed_readme": None,
-        "publishable_files": ["README.md"],
-        "status": "pending_approval",
-        "created_at": "2026-04-23T00:00:00Z",
-        "legacy_unused_field": "ignored",
-    }
-    mem_fs[str(FAKE_DIR / "publication_proposals.jsonl")] = json.dumps(raw) + "\n"
-    [p] = mem._load_all_proposals()
-    assert p.proposal_id == "p1"
-
-
-def test_load_all_proposals_skips_corrupt_and_blank_lines(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    valid = json.dumps({
-        "proposal_id": "p1",
-        "task_id": "t1",
-        "review_id": "r1",
-        "proposed_name": "nice-thing",
-        "description": "a thing",
-        "proposed_readme": None,
-        "publishable_files": ["README.md"],
-        "status": "pending_approval",
-        "created_at": "2026-04-23T00:00:00Z",
-    })
-    mem_fs[str(FAKE_DIR / "publication_proposals.jsonl")] = (
-        valid + "\n" + "corrupt\n" + "\n" + valid.replace("p1", "p2") + "\n"
-    )
-    assert len(mem._load_all_proposals()) == 2
-
-
-def test_load_all_proposals_coerces_list_fields(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    base = {
-        "proposal_id": "p-coerce",
-        "task_id": "t1",
-        "review_id": "r1",
-        "proposed_name": "nice-thing",
-        "description": "a thing",
-        "proposed_readme": None,
-        "status": "pending_approval",
-        "created_at": "2026-04-23T00:00:00Z",
-        "publishable_files": None,
-        "scrub_findings": "finding-a\nfinding-b",
-    }
-    mem_fs[str(FAKE_DIR / "publication_proposals.jsonl")] = json.dumps(base) + "\n"
-
-    [p] = mem._load_all_proposals()
-    assert p.publishable_files == []
-    assert p.scrub_findings == ["finding-a", "finding-b"]
-
-
-def test_load_all_proposals_drops_empty_proposal_id(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    raw = {
-        "proposal_id": "",
-        "task_id": "t1",
-        "review_id": "r1",
-        "proposed_name": "nice-thing",
-        "description": "a thing",
-        "proposed_readme": None,
-        "publishable_files": [],
-        "status": "pending_approval",
-        "created_at": "2026-04-23T00:00:00Z",
-    }
-    mem_fs[str(FAKE_DIR / "publication_proposals.jsonl")] = json.dumps(raw) + "\n"
-
-    assert mem._load_all_proposals() == []
-
-
-def test_get_publication_proposals_no_filter_returns_all(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    for i in range(3):
-        mem.write_publication_proposal(_make_proposal(proposal_id=f"p{i}"))
-
-    proposals = mem.get_publication_proposals()
-    assert [p.proposal_id for p in proposals] == ["p0", "p1", "p2"]
-
-
-def test_get_publication_proposals_filters_by_status(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    mem.write_publication_proposal(_make_proposal(proposal_id="p2"))
-    mem.update_proposal_status("p1", "approved")
-
-    pending = mem.get_publication_proposals(status_filter="pending_approval")
-    approved = mem.get_publication_proposals(status_filter="approved")
-    rejected = mem.get_publication_proposals(status_filter="rejected")
-
-    assert [p.proposal_id for p in pending] == ["p2"]
-    assert [p.proposal_id for p in approved] == ["p1"]
-    assert rejected == []
-
-
-def test_get_publication_proposals_n_tails(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    for i in range(5):
-        mem.write_publication_proposal(_make_proposal(proposal_id=f"p{i}"))
-
-    tail = mem.get_publication_proposals(n=2)
-    assert [p.proposal_id for p in tail] == ["p3", "p4"]
-
-
-def test_get_publication_proposals_n_zero_returns_empty(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal())
-    assert mem.get_publication_proposals(n=0) == []
-
-
-def test_get_proposal_returns_match(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    mem.write_publication_proposal(_make_proposal(proposal_id="p2"))
-
-    p = mem.get_proposal("p2")
-    assert p is not None
-    assert p.proposal_id == "p2"
-
-
-def test_get_proposal_returns_none_for_unknown(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal())
-    assert mem.get_proposal("missing") is None
-
-
-def test_update_proposal_status_mutates_each_field(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-
-    assert mem.update_proposal_status(
-        "p1",
-        "executing",
-        reviewed_at="2026-04-23T01:00:00Z",
-        rejection_reason=None,
-        executing_started_at="2026-04-23T01:01:00Z",
-        published_url=None,
-        scrub_findings=["finding-1"],
-        error=None,
-    )
-
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.status == "executing"
-    assert p.reviewed_at == "2026-04-23T01:00:00Z"
-    assert p.executing_started_at == "2026-04-23T01:01:00Z"
-    assert p.scrub_findings == ["finding-1"]
-
-
-def test_update_proposal_status_published(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    assert mem.update_proposal_status(
-        "p1",
-        "published",
-        published_url="https://github.com/thomas-sodon/nice-thing",
-    )
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.status == "published"
-    assert p.published_url == "https://github.com/thomas-sodon/nice-thing"
-
-
-def test_update_proposal_status_failed(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    assert mem.update_proposal_status("p1", "failed", error="push failed")
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.status == "failed"
-    assert p.error == "push failed"
-
-
-def test_update_proposal_status_rejected_with_reason(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    assert mem.update_proposal_status("p1", "rejected", rejection_reason="not ready")
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.status == "rejected"
-    assert p.rejection_reason == "not ready"
-
-
-def test_update_proposal_status_leaves_unset_fields_unchanged(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    mem.update_proposal_status("p1", "rejected", rejection_reason="bad")
-
-    # Approve it now without passing rejection_reason — it should persist.
-    mem.update_proposal_status("p1", "pending_approval")
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.rejection_reason == "bad"
-
-
-def test_update_proposal_status_unknown_id_returns_false(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    assert mem.update_proposal_status("missing", "approved") is False
-
-
-def test_update_proposal_status_expect_status_match_succeeds(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    assert mem.update_proposal_status(
-        "p1", "approved", expect_status="pending_approval",
-    ) is True
-    p = mem.get_proposal("p1")
-    assert p is not None and p.status == "approved"
-
-
-def test_update_proposal_status_expect_status_mismatch_returns_false(
-    mem_fs: dict[str, str],
-) -> None:
-    """Lock-checked status mismatch returns False without mutating the row."""
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    # First surface wins: pending_approval → approved.
-    assert mem.update_proposal_status(
-        "p1", "approved", expect_status="pending_approval",
-        reviewed_at="2026-04-25T00:00:00+00:00",
-    ) is True
-    # Second surface tries to flip to rejected, expecting still-pending.
-    assert mem.update_proposal_status(
-        "p1", "rejected", expect_status="pending_approval",
-        rejection_reason="too late",
-        reviewed_at="2026-04-25T00:00:01+00:00",
-    ) is False
-    # Earlier write is preserved verbatim — no rejection_reason leaked.
-    p = mem.get_proposal("p1")
-    assert p is not None
-    assert p.status == "approved"
-    assert p.rejection_reason is None
-
-
-def test_update_proposal_status_expect_status_unknown_id_returns_false(
-    mem_fs: dict[str, str],
-) -> None:
-    """Missing row returns False even with expect_status set — no exception."""
-    mem = _make_memory(mem_fs)
-    assert mem.update_proposal_status(
-        "no-such-id", "approved", expect_status="pending_approval",
-    ) is False
-
-
-def test_update_proposal_status_rejects_non_string_reviewed_at(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="reviewed_at"):
-        mem.update_proposal_status("p1", "approved", reviewed_at=42)  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_rejects_non_string_rejection_reason(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="rejection_reason"):
-        mem.update_proposal_status("p1", "rejected", rejection_reason=42)  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_rejects_non_string_executing_started_at(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="executing_started_at"):
-        mem.update_proposal_status("p1", "executing", executing_started_at=42)  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_rejects_non_string_published_url(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="published_url"):
-        mem.update_proposal_status("p1", "published", published_url=42)  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_rejects_bad_scrub_findings(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="scrub_findings"):
-        mem.update_proposal_status("p1", "approved", scrub_findings=["ok", 42])  # type: ignore[list-item]
-    with pytest.raises(TypeError, match="scrub_findings"):
-        mem.update_proposal_status("p1", "approved", scrub_findings="not a list")  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_rejects_non_string_error(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-    with pytest.raises(TypeError, match="error"):
-        mem.update_proposal_status("p1", "failed", error=42)  # type: ignore[arg-type]
-
-
-def test_update_proposal_status_uses_file_lock(mem_fs: dict[str, str]) -> None:
-    """update_proposal_status acquires the publication_proposals file lock."""
-    mem = _make_memory(mem_fs)
-    mem.write_publication_proposal(_make_proposal(proposal_id="p1"))
-
-    called_with: list[Any] = []
-
-    @contextmanager
-    def tracking_lock(path: Any) -> Iterator[None]:
-        called_with.append(path)
-        yield
-
-    with patch("maestro.memory.file_lock", tracking_lock):
-        mem.update_proposal_status("p1", "approved")
-
-    assert len(called_with) == 1
-    assert str(called_with[0]).endswith("publication_proposals.jsonl")
-
-
-def test_write_publication_proposal_uses_file_lock(mem_fs: dict[str, str]) -> None:
-    mem = _make_memory(mem_fs)
-
-    called_with: list[Any] = []
-
-    @contextmanager
-    def tracking_lock(path: Any) -> Iterator[None]:
-        called_with.append(path)
-        yield
-
-    with patch("maestro.memory.file_lock", tracking_lock):
-        mem.write_publication_proposal(_make_proposal())
-
-    assert len(called_with) == 1
-    assert str(called_with[0]).endswith("publication_proposals.jsonl")
 
 
 # ---------------------------------------------------------------------------
@@ -1657,7 +940,7 @@ def test_get_most_recent_audit_skips_corrupt_rows(mem_fs: dict[str, str]) -> Non
     mem = _make_memory(mem_fs)
     mem.append_audit_result(AuditResult(iteration=1, timestamp="t1"))
     # Append a corrupted line between two valid rows.
-    path = str(mem._audit_history_path)
+    path = "/fake/mem/audit_history.jsonl"
     mem_fs[path] += "{not-valid-json\n"
     mem.append_audit_result(AuditResult(iteration=3, timestamp="t3"))
 
@@ -1686,41 +969,29 @@ def test_get_most_recent_audit_returns_none_on_empty_file(
     assert mem.get_most_recent_audit() is None
 
 
-def test_get_recent_audit_results_returns_newest_last_in_file_order(
+def test_audit_history_load_all_returns_newest_last_in_file_order(
     mem_fs: dict[str, str],
 ) -> None:
-    """Returned list preserves file order (newest-last) within the limit window."""
+    """Returned list preserves file order (newest-last)."""
     from maestro.memory import AuditResult
 
     mem = _make_memory(mem_fs)
     for i in range(1, 6):
         mem.append_audit_result(AuditResult(iteration=i, timestamp=f"t{i}"))
 
-    rows = mem.get_recent_audit_results(3)
-    assert [r.iteration for r in rows] == [3, 4, 5]
+    rows = mem._audit_history.load_all()
+    assert [r.iteration for r in rows] == [1, 2, 3, 4, 5]
 
 
-def test_get_recent_audit_results_empty_when_missing(
+def test_audit_history_load_all_empty_when_missing(
     mem_fs: dict[str, str],
 ) -> None:
     """Missing file → ``[]`` (mirrors ``get_most_recent_audit``'s ``None``)."""
     mem = _make_memory(mem_fs)
-    assert mem.get_recent_audit_results(10) == []
+    assert mem._audit_history.load_all() == []
 
 
-def test_get_recent_audit_results_zero_limit_returns_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    """``limit <= 0`` short-circuits without reading the file."""
-    from maestro.memory import AuditResult
-
-    mem = _make_memory(mem_fs)
-    mem.append_audit_result(AuditResult(iteration=1, timestamp="t1"))
-    assert mem.get_recent_audit_results(0) == []
-    assert mem.get_recent_audit_results(-3) == []
-
-
-def test_get_recent_audit_results_skips_corrupt_rows(
+def test_audit_history_load_all_skips_corrupt_rows(
     mem_fs: dict[str, str],
 ) -> None:
     """Corrupt JSONL rows are skipped; the surviving rows still come back."""
@@ -1728,38 +999,27 @@ def test_get_recent_audit_results_skips_corrupt_rows(
 
     mem = _make_memory(mem_fs)
     mem.append_audit_result(AuditResult(iteration=1, timestamp="t1"))
-    path = str(mem._audit_history_path)
+    path = "/fake/mem/audit_history.jsonl"
     mem_fs[path] += "{not-valid-json\n"
     mem.append_audit_result(AuditResult(iteration=3, timestamp="t3"))
 
-    rows = mem.get_recent_audit_results(5)
+    rows = mem._audit_history.load_all()
     assert [r.iteration for r in rows] == [1, 3]
 
 
-def test_get_recent_audit_results_blank_lines_ignored(
+def test_audit_history_load_all_blank_lines_ignored(
     mem_fs: dict[str, str],
 ) -> None:
     """Blank-only files yield ``[]`` like ``get_most_recent_audit``."""
     path = "/fake/mem/audit_history.jsonl"
     mem_fs[path] = "\n   \n\t\n"
     mem = _make_memory(mem_fs)
-    assert mem.get_recent_audit_results(10) == []
+    assert mem._audit_history.load_all() == []
 
 
-def test_get_recent_audit_results_limit_exceeds_history(
-    mem_fs: dict[str, str],
-) -> None:
-    """``limit`` larger than the file: every row comes back, newest-last."""
-    from maestro.memory import AuditResult
-
-    mem = _make_memory(mem_fs)
-    mem.append_audit_result(AuditResult(iteration=10, timestamp="t10"))
-    mem.append_audit_result(AuditResult(iteration=11, timestamp="t11"))
-    rows = mem.get_recent_audit_results(50)
-    assert [r.iteration for r in rows] == [10, 11]
 
 
-def test_get_recent_audit_results_returns_empty_on_os_error(
+def test_audit_history_load_all_returns_empty_on_os_error(
     mem_fs: dict[str, str],
 ) -> None:
     """OSError reading the file is swallowed and ``[]`` returned."""
@@ -1772,10 +1032,10 @@ def test_get_recent_audit_results_returns_empty_on_os_error(
         raise OSError("simulated")
 
     with patch.object(Path, "read_text", _boom):
-        assert mem.get_recent_audit_results(5) == []
+        assert mem._audit_history.load_all() == []
 
 
-def test_get_recent_audit_results_skips_non_dict_finding_entry(
+def test_audit_history_load_all_skips_non_dict_finding_entry(
     mem_fs: dict[str, str],
 ) -> None:
     """Non-dict entries inside ``findings`` are silently dropped, row survives."""
@@ -1794,7 +1054,7 @@ def test_get_recent_audit_results_skips_non_dict_finding_entry(
         ],
     }) + "\n"
     mem = _make_memory(mem_fs)
-    rows = mem.get_recent_audit_results(5)
+    rows = mem._audit_history.load_all()
     assert len(rows) == 1
     assert len(rows[0].findings) == 1
     assert rows[0].findings[0].statement == "valid"
@@ -1838,13 +1098,12 @@ def test_get_most_recent_audit_returns_none_on_os_error(
         assert mem.get_most_recent_audit() is None
 
 
-def test_parse_audit_line_valid_row(mem_fs: dict[str, str]) -> None:
-    """``_parse_audit_line`` round-trips a valid JSON row into an AuditResult."""
+def test_parse_audit_dict_valid_row() -> None:
+    """``_parse_audit_dict`` round-trips a valid decoded row into an AuditResult."""
     from maestro.audit_checks import AuditFinding
-    from maestro.memory import AuditResult
+    from maestro.memory import AuditResult, _parse_audit_dict
 
-    mem = _make_memory(mem_fs)
-    row = json.dumps({
+    data = {
         "iteration": 7,
         "timestamp": "2026-04-27T00:00:00Z",
         "findings": [
@@ -1856,8 +1115,8 @@ def test_parse_audit_line_valid_row(mem_fs: dict[str, str]) -> None:
             },
         ],
         "rules_fired": ["success_claim_vs_rate"],
-    })
-    result = mem._parse_audit_line(row)
+    }
+    result = _parse_audit_dict(data)
     assert result is not None
     assert isinstance(result, AuditResult)
     assert result.iteration == 7
@@ -1871,27 +1130,17 @@ def test_parse_audit_line_valid_row(mem_fs: dict[str, str]) -> None:
     assert result.rules_fired == ["success_claim_vs_rate"]
 
 
-def test_parse_audit_line_corrupt_row_returns_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """``_parse_audit_line`` returns ``None`` on unparseable input."""
-    mem = _make_memory(mem_fs)
-    assert mem._parse_audit_line("{not-valid-json") is None
-    assert mem._parse_audit_line("") is None
+def test_parse_audit_dict_non_dict_payload_returns_none() -> None:
+    """A non-mapping decoded payload is corrupt → ``None``.
 
-
-def test_parse_audit_line_non_dict_payload_returns_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """A valid-JSON but non-dict row (bare int / string) is corrupt → ``None``.
-
-    ``json.loads`` succeeds, so the wrapper delegates to ``_parse_audit_dict``
-    whose structural ``except`` fires — ``.get`` on a non-mapping raises
-    ``AttributeError`` — and the row is skipped rather than crashing the reader.
+    ``_parse_audit_dict``'s structural ``except`` fires — ``.get`` on a
+    non-mapping raises ``AttributeError`` — and the row is skipped rather than
+    crashing the reader.
     """
-    mem = _make_memory(mem_fs)
-    assert mem._parse_audit_line("42") is None
-    assert mem._parse_audit_line('"just a string"') is None
+    from maestro.memory import _parse_audit_dict
+
+    assert _parse_audit_dict(42) is None  # type: ignore[arg-type]
+    assert _parse_audit_dict("just a string") is None  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -2026,7 +1275,7 @@ def test_injected_audit_history_backend_is_used(mem_fs: dict[str, str]) -> None:
     r = AuditResult(iteration=4, timestamp="t4")
     mem.append_audit_result(r)
     assert mem.get_most_recent_audit() == r
-    assert mem.get_recent_audit_results(5) == [r]
+    assert mem._audit_history.load_all() == [r]
     # Routed through the injected backend, not the JSONL sidecar.
     assert sqlite.load_all() == [r]
     assert str(FAKE_DIR / "audit_history.jsonl") not in mem_fs
@@ -2064,16 +1313,16 @@ def _make_resolution(
 
 
 def test_question_resolution_roundtrip(mem_fs: dict[str, str]) -> None:
-    """append_question_resolution + get_recent_question_resolutions roundtrip."""
+    """append_question_resolution + backend ``load_all`` roundtrip."""
     mem = _make_memory(mem_fs)
     row = _make_resolution()
     mem.append_question_resolution(row)
 
-    path = str(mem._question_resolutions_path)
+    path = "/fake/mem/question_resolutions.jsonl"
     assert path in mem_fs
     assert "What am I capable of?" in mem_fs[path]
 
-    rows = mem.get_recent_question_resolutions(10)
+    rows = mem._question_resolutions.load_all()
     assert len(rows) == 1
     assert rows[0].resolution_id == "r1"
     assert rows[0].disposition == "removed"
@@ -2098,7 +1347,7 @@ def test_append_question_resolution_truncates_long_finding(
     long_finding = "A" * (_QUESTION_RESOLUTION_FINDING_MAX_CHARS + 200)
     mem.append_question_resolution(_make_resolution(finding=long_finding))
 
-    rows = mem.get_recent_question_resolutions(1)
+    rows = mem._question_resolutions.load_all()
     assert len(rows[0].finding) == _QUESTION_RESOLUTION_FINDING_MAX_CHARS
 
 
@@ -2119,7 +1368,7 @@ def test_append_question_resolution_truncates_long_refined_to(
         refined_to=long_successor,
     ))
 
-    rows = mem.get_recent_question_resolutions(1)
+    rows = mem._question_resolutions.load_all()
     assert (
         len(rows[0].refined_to or "")
         == _QUESTION_RESOLUTION_FINDING_MAX_CHARS
@@ -2136,7 +1385,7 @@ def test_append_question_resolution_preserves_refined_to_when_short(
         refined_to="Successor question?",
     ))
 
-    rows = mem.get_recent_question_resolutions(1)
+    rows = mem._question_resolutions.load_all()
     assert rows[0].refined_to == "Successor question?"
 
 
@@ -2146,9 +1395,8 @@ def test_append_question_resolution_truncates_long_question(
     """``question`` over the cap is head-truncated on append.
 
     Symmetric with the ``finding`` and ``refined_to`` caps so a
-    pathological caller cannot break ``lineage_keys`` by writing a
-    ``refined_to`` (truncated) that fails to match a successor's
-    ``question`` (previously verbatim).
+    pathological caller cannot write a ``refined_to`` (truncated) that
+    fails to match a successor's ``question`` (previously verbatim).
     """
     from maestro.memory import _QUESTION_RESOLUTION_FINDING_MAX_CHARS
 
@@ -2156,7 +1404,7 @@ def test_append_question_resolution_truncates_long_question(
     long_question = "Q" * (_QUESTION_RESOLUTION_FINDING_MAX_CHARS + 50)
     mem.append_question_resolution(_make_resolution(question=long_question))
 
-    rows = mem.get_recent_question_resolutions(1)
+    rows = mem._question_resolutions.load_all()
     assert len(rows[0].question) == _QUESTION_RESOLUTION_FINDING_MAX_CHARS
 
 
@@ -2169,41 +1417,10 @@ def test_append_question_resolution_preserves_question_when_short(
         question="Short question?",
     ))
 
-    rows = mem.get_recent_question_resolutions(1)
+    rows = mem._question_resolutions.load_all()
     assert rows[0].question == "Short question?"
 
 
-def test_get_recent_question_resolutions_zero_returns_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    mem.append_question_resolution(_make_resolution())
-    assert mem.get_recent_question_resolutions(0) == []
-
-
-def test_get_recent_question_resolutions_missing_file(
-    mem_fs: dict[str, str],
-) -> None:
-    mem = _make_memory(mem_fs)
-    assert mem.get_recent_question_resolutions(10) == []
-
-
-def test_get_recent_question_resolutions_skips_corrupt_rows(
-    mem_fs: dict[str, str],
-) -> None:
-    """Corrupt JSON lines, blank lines, and structurally bad rows are filtered out."""
-    mem = _make_memory(mem_fs)
-    mem.append_question_resolution(_make_resolution(resolution_id="r1"))
-    # Append blank lines, an unparseable line, and a row missing required fields.
-    path = str(mem._question_resolutions_path)
-    mem_fs[path] += "\n   \n"
-    mem_fs[path] += "{not json\n"
-    mem_fs[path] += json.dumps({"resolution_id": "rX"}) + "\n"
-    mem.append_question_resolution(_make_resolution(resolution_id="r3"))
-
-    rows = mem.get_recent_question_resolutions(50)
-    ids = [r.resolution_id for r in rows]
-    assert ids == ["r1", "r3"]
 
 
 def test_append_question_resolution_uses_file_lock(
@@ -2220,7 +1437,7 @@ def test_append_question_resolution_uses_file_lock(
 
     with patch("maestro.memory.file_lock", _spy):
         mem.append_question_resolution(_make_resolution())
-    assert mem._question_resolutions_path in seen
+    assert Path("/fake/mem/question_resolutions.jsonl") in seen
 
 
 def test_load_all_question_resolutions_returns_empty_on_os_error(
@@ -2228,13 +1445,13 @@ def test_load_all_question_resolutions_returns_empty_on_os_error(
 ) -> None:
     """OSError reading the file yields an empty list, not a crash."""
     mem = _make_memory(mem_fs)
-    mem_fs[str(mem._question_resolutions_path)] = "{}"
+    mem_fs["/fake/mem/question_resolutions.jsonl"] = "{}"
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise OSError("simulated")
 
     with patch.object(Path, "read_text", _boom):
-        assert mem._load_all_question_resolutions() == []
+        assert mem._question_resolutions.load_all() == []
 
 
 def test_jsonl_question_resolution_ledger_round_trip(
@@ -2313,7 +1530,7 @@ def test_uninjected_memory_defaults_to_jsonl_question_resolutions_ledger(
     assert isinstance(mem._question_resolutions, JsonlQuestionResolutionLedger)
     r = _make_resolution(resolution_id="r1")
     mem.append_question_resolution(r)
-    assert mem.get_recent_question_resolutions(10) == [r]
+    assert mem._question_resolutions.load_all() == [r]
     # Persisted to the JSONL sidecar (the flag-off substrate).
     assert str(FAKE_DIR / "question_resolutions.jsonl") in mem_fs
 
@@ -2332,8 +1549,7 @@ def test_injected_question_resolutions_backend_is_used(
     mem = Memory(FAKE_DIR, question_resolutions=sqlite)
     r = _make_resolution(resolution_id="r9")
     mem.append_question_resolution(r)
-    assert mem.get_recent_question_resolutions(5) == [r]
-    assert mem._load_all_question_resolutions() == [r]
+    assert mem._question_resolutions.load_all() == [r]
     # Routed through the injected backend, not the JSONL sidecar.
     assert sqlite.load_all() == [r]
     assert str(FAKE_DIR / "question_resolutions.jsonl") not in mem_fs

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from maestro.consciousness import Consciousness
+from maestro.consciousness import Consciousness, SelfModel
 from maestro.journal import Journal
 from maestro.memory import Memory
 from tests.component.conftest import write_evolution_plan, write_task_record
@@ -64,7 +64,8 @@ def test_empty_memory_dir_no_crash(memory_dir):
     assert journal.search("anything") == []
     assert journal.read_by_type("reflection") == []
     model = consciousness.load_self_model()
-    assert model.evolution_count == 0
+    assert isinstance(model, SelfModel)
+    assert model.identity_statements == []
 
 
 def test_self_model_corrupted_json_propagates(memory_dir):

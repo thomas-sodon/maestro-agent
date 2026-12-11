@@ -303,3 +303,31 @@ def test_open_pr_detection_regex_bounds_issue_number() -> None:
         "The precheck must give the concrete false-match it now prevents "
         f"(`#12` must not match `#123`). Section:\n{precheck}"
     )
+
+
+def test_gap_issue_never_closed() -> None:
+    """The Close path refuses a fuel issue — `evolution_fuel` owns its lifecycle."""
+    doc = _BUG_FIX_DOC.read_text(encoding="utf-8")
+    close = _section_between(doc, "## Close path", "## Plan path")
+    assert "error=gap_issue_close_refused" in close
+    assert "maestro/evolution_fuel.py" in close
+    assert "`Fixes #<NNN>`" in close
+    assert close.index("error=gap_issue_close_refused") < close.index("gh issue close <NNN>")
+
+
+def test_targeted_gap_issue_refused() -> None:
+    """A targeted fuel issue stops before any claim; the auto-pick paths skip it."""
+    doc = _BUG_FIX_DOC.read_text(encoding="utf-8")
+    targeted = _section_between(
+        doc, "### Targeted path — explicit issue number", "### RCA auto-pick path — `--rca`"
+    )
+    assert "error=fuel_owned_by_maestro" in targeted
+    assert "maestro:gate" in targeted
+    assert "title starts with a fuel owner id" in targeted
+    assert "label or `maestro:gate`" not in doc
+    assert targeted.index("error=fuel_owned_by_maestro") < targeted.index("3. Progress-file precheck")
+    auto = _section_between(doc, "### RCA auto-pick path — `--rca`", "## Read and parse the picked issue")
+    rca_skip = next(line for line in auto.splitlines() if "newest-to-oldest" in line)
+    assert "gap_fuel" in rca_skip
+    oldest_skip = next(line for line in auto.splitlines() if "oldest to newest" in line)
+    assert "gap_fuel" in oldest_skip

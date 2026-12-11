@@ -5,10 +5,15 @@ feedback into its prompt, the verdict is applied here instead of the plain
 curate path. The curator must answer the reviewer (``response``), may not
 retire the plan (``obsolete`` downgrades to ``keep``), and only the entries
 rendered into the prompt are stamped addressed — feedback that arrived during
-the SDK call stays open. A malformed verdict, or a refine that does not land,
-counts one attempt; at ``MAX_FEEDBACK_CURATE_ATTEMPTS`` the entries are
-released with ``FEEDBACK_UNSERVICEABLE_RESPONSE`` so the selector's feedback
-priority cannot pin one plan at the head of the backlog forever.
+the SDK call stays open. An over-long ``response`` is a reply note, not plan
+content, so it is clipped to ``FEEDBACK_RESPONSE_MAX_CHARS`` with a trailing
+ellipsis rather than refused; plan-field caps still refuse a refine. A
+malformed verdict, or a refine that does not land, counts one attempt and
+records why on each entry (``PlanFeedback.last_refusal``) so the next prompt
+names the refusal; at
+``MAX_FEEDBACK_CURATE_ATTEMPTS`` the entries are released with
+``FEEDBACK_UNSERVICEABLE_RESPONSE`` so the selector's feedback priority cannot
+pin one plan at the head of the backlog forever.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from maestro.notifications.base import NotifierTransportError
 from maestro.plan_feedback import (
+    FEEDBACK_MALFORMED_REFUSAL,
     FEEDBACK_RESPONSE_MAX_CHARS,
     FEEDBACK_UNSERVICEABLE_RESPONSE,
     MAX_FEEDBACK_CURATE_ATTEMPTS,
@@ -50,7 +56,11 @@ def _response_message(plan: EvolutionPlan, response: str) -> str:
 
 
 def _parse_verdict(result: QueryResult) -> tuple[dict[str, Any], str] | None:
-    """Return ``(data, response)`` for a well-formed verdict, else ``None``."""
+    """Return ``(data, response)`` for a well-formed verdict, else ``None``.
+
+    The response is returned stripped and uncapped; an over-long one is
+    clipped by the caller, not refused here.
+    """
     try:
         data = result.parse_json()
     except json.JSONDecodeError:
@@ -63,22 +73,30 @@ def _parse_verdict(result: QueryResult) -> tuple[dict[str, Any], str] | None:
     if not isinstance(action, str) or action not in _ACTIONS:
         return None
     response = data.get("response")
-    if (
-        not isinstance(response, str)
-        or not response.strip()
-        or len(response) > FEEDBACK_RESPONSE_MAX_CHARS
-    ):
+    if not isinstance(response, str) or not response.strip():
         return None
     return data, response.strip()
 
 
+def _clip_response(response: str) -> str:
+    """Clip *response* to ``FEEDBACK_RESPONSE_MAX_CHARS`` ending in an ellipsis."""
+    if len(response) <= FEEDBACK_RESPONSE_MAX_CHARS:
+        return response
+    return response[:FEEDBACK_RESPONSE_MAX_CHARS - 1] + "…"
+
+
 async def _record_failure(
-    engine: EvolutionEngine, target: EvolutionPlan, ids: list[str],
+    engine: EvolutionEngine,
+    target: EvolutionPlan,
+    ids: list[str],
+    refusal: str,
 ) -> bool:
-    """Count a failed pass; release each entry whose own budget is spent."""
+    """Count a failed pass with its *refusal*; release spent entries."""
     memory = engine._memory
     memory.touch_plan_curated(target.plan_id)
-    counts = memory.record_feedback_attempt(target.plan_id, ids) or {}
+    counts = memory.record_feedback_attempt(
+        target.plan_id, ids, refusal=refusal,
+    ) or {}
     spent = [
         fid for fid, n in counts.items() if n >= MAX_FEEDBACK_CURATE_ATTEMPTS
     ]
@@ -107,19 +125,32 @@ async def curate_with_feedback(
     parsed = _parse_verdict(result)
     if parsed is None:
         logger.warning(
-            "curate_pending_plans: malformed feedback verdict for plan %s — "
+            "curate_pending_plans: malformed feedback verdict for plan %s "
+            "(unparseable JSON, unknown action, or missing/blank response) — "
             "counting an attempt",
             target.plan_id,
         )
-        return await _record_failure(engine, target, ids)
+        return await _record_failure(
+            engine, target, ids, FEEDBACK_MALFORMED_REFUSAL,
+        )
     data, response = parsed
+    if len(response) > FEEDBACK_RESPONSE_MAX_CHARS:
+        logger.info(
+            "curate_pending_plans: feedback response for plan %s is %d chars "
+            "— clipped to %d",
+            target.plan_id, len(response), FEEDBACK_RESPONSE_MAX_CHARS,
+        )
+    response = _clip_response(response)
     if data["action"] == "refine":
+        reasons: list[str] = []
         try:
             refined = await engine._apply_curate_refine(
                 target, data,
                 response_notice=_response_message(target, response),
+                reviewer_requested=True,
+                on_refused=reasons.append,
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
             # refine_plan's validators reject an empty or wrong-typed field;
             # count it so a persistently malformed refine is still released.
             logger.warning(
@@ -128,9 +159,11 @@ async def curate_with_feedback(
                 target.plan_id,
                 exc_info=True,
             )
+            reasons.append(f"invalid refine field: {exc}")
             refined = False
         if not refined:
-            return await _record_failure(engine, target, ids)
+            refusal = reasons[-1] if reasons else "refine did not land"
+            return await _record_failure(engine, target, ids, refusal)
         engine._memory.mark_feedback_addressed(target.plan_id, ids, response)
         return True
     if data["action"] == "obsolete":

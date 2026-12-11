@@ -22,7 +22,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.evolution import QualityGateResult
 from maestro.gate_observation import (
     GateFailure,
@@ -30,16 +29,17 @@ from maestro.gate_observation import (
     GateRunObservation,
 )
 from maestro.loop.pr_remediation import _OwnedPushResult
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import TaskRecord
 from maestro.pr_facts import MergeTruth
 from maestro.pr_remediation_state import Marker
 from maestro.remediation_tracker import (
     MERGE_BLOCK_AWAITING_PUSH,
-    measure_lap_delivery,
 )
 from maestro.task_queue import QueuedTask
 from maestro.vcs import PrMergeState
 from tests.conftest import MockQueryResult
+from tests.test_loop_state_helpers import save_loop_state
 
 
 def _gate_result(passed: bool) -> QualityGateResult:
@@ -1022,11 +1022,11 @@ def _queue_remediation(agent: object, pr_num: int, branch: str) -> str:
         ),
     }
     goal = f"Remediate PR #{pr_num}: resolve conflict"
-    model = agent.consciousness.load_self_model()  # type: ignore[attr-defined]
+    model = agent.loop_state.load()  # type: ignore[attr-defined]
     model.pending_pr_requests = [
         PendingPRRequest(directive=goal, pr_branch=branch),
     ]
-    agent.consciousness.save_self_model(model)  # type: ignore[attr-defined]
+    save_loop_state(agent.loop_state, model)  # type: ignore[attr-defined]
     return goal
 
 
@@ -1064,37 +1064,6 @@ async def test_persisted_row_carries_committed_red_restamp(
     assert len(rows) == 1
     assert rows[0]["outcome"] == "partial"
     assert Marker.COMMITTED_RED in str(rows[0]["result_summary"])
-
-
-@pytest.mark.asyncio
-async def test_persisted_row_carries_delivered_restamp(
-    make_agent,  # type: ignore[no-untyped-def]
-) -> None:
-    """A confirmed record-time push persists ``DELIVERED_AWAITING_MERGE``, so the
-    lap-delivery sensor over task history reads the lap as DELIVERING."""
-    agent = make_agent()
-    branch = "maestro/evolve/ep921"
-    _arm_committed_unpushed(agent, 921, branch)
-    _queue_remediation(agent, 921, branch)
-    agent._fetch_origin_for_merge_truth = MagicMock()
-    agent.evolution.run_quality_gates = MagicMock(  # type: ignore[method-assign]
-        return_value=_gate_result(True),
-    )
-    agent._push_owned_branch = MagicMock(  # type: ignore[method-assign]
-        return_value=_OwnedPushResult(pushed=True),
-    )
-    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
-        return_value=_merge_truth(921, settled=False),
-    )
-    record = _remediation_record(921, "Delivered, awaiting review.")
-    agent.run = AsyncMock(return_value=record)  # type: ignore[method-assign]
-
-    await agent._run_task_phase()
-
-    rows = _persisted_rows(agent, "cu921")
-    assert len(rows) == 1
-    assert Marker.DELIVERED_AWAITING_MERGE in str(rows[0]["result_summary"])
-    assert measure_lap_delivery(rows).delivering == 1
 
 
 @pytest.mark.asyncio

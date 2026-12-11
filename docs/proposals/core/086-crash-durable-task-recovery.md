@@ -6,7 +6,7 @@
 | **Status** | proposed |
 | **Affects** | `maestro/task_queue.py`, `maestro/loop/task_generation.py`, `maestro/agent.py`, `maestro/config.py`, `maestro/toml_config.py`, `maestro/types.py`, `maestro.toml`, `docs/loop-lifecycle.md`, `CLAUDE.md`, tests |
 | **Depends on** | _(none)_ |
-| **Derived from** | private issue #2249 — follows the 057→085 lineage; closes the **unclean-exit** path 085 left out of scope |
+| **Derived from** | [Issue #2249](https://github.com/thomas-sodon/maestro/issues/2249) — follows the 057→085 lineage; closes the **unclean-exit** path 085 left out of scope |
 
 ## Description
 

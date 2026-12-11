@@ -193,7 +193,7 @@ async def test_notify_propagates_bad_request(mock_bot: MagicMock) -> None:
     naive transport-arm catch would absorb it as a transient. It actually
     flags a content/data defect in the message (malformed ``parse_mode``
     entities, chat not found, message too long) — a real bug that must
-    surface for RCA, not be swallowed by the best-effort status ping
+    surface for RCA, not be swallowed by the best-effort notification path
     (issue #3476). Pins the ``except BadRequest`` arm ordering.
     """
     mock_bot.send_message.side_effect = BadRequest("Can't parse entities")
@@ -627,10 +627,7 @@ def test_update_message_after_action_has_no_status_parameter() -> None:
 
     The parameter was dead code (never read inside the method body),
     so it was removed to reduce noise in the signature and at call sites.
-    Proposal 032 renamed the first parameter from ``plan_id`` to
-    ``entity_id`` because the method now handles both evolution plans
-    and publication proposals — the parameter must be present under the
-    new name.
+    The first parameter is named ``entity_id``.
     """
     from maestro.notifications.telegram import TelegramNotifier
 
@@ -1138,45 +1135,6 @@ async def test_ask_thomas_sends_formatted_message(mock_bot: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_start_message_polling_is_noop_on_telegram_notifier(
-    mock_bot: MagicMock,
-) -> None:
-    """start_message_polling is a no-op on TelegramNotifier.
-
-    The on_message callback is registered via start_approval_polling(on_message=…)
-    instead; the separate start_message_polling path was removed to avoid
-    overwriting the same _on_message slot a second time.
-    """
-    notifier = _make_notifier(mock_bot)
-    assert notifier._on_message is None
-
-    callback = AsyncMock()
-    await notifier.start_message_polling(callback)
-
-    # Base-class no-op: _on_message is NOT set by this method
-    assert notifier._on_message is None
-
-
-@pytest.mark.asyncio
-async def test_stop_message_polling_is_noop_on_telegram_notifier(
-    mock_bot: MagicMock,
-) -> None:
-    """stop_message_polling is a no-op on TelegramNotifier.
-
-    The _on_message lifecycle is managed entirely by start/stop_approval_polling;
-    stop_message_polling no longer clears the field.
-    """
-    notifier = _make_notifier(mock_bot)
-    sentinel = AsyncMock()
-    notifier._on_message = sentinel
-
-    await notifier.stop_message_polling()
-
-    # Base-class no-op: _on_message is NOT cleared by this method
-    assert notifier._on_message is sentinel
-
-
-@pytest.mark.asyncio
 @patch("maestro.notifications.telegram.TelegramNotifier._claim_polling_session", new_callable=AsyncMock)
 async def test_poll_loop_handles_text_message(_claim: AsyncMock, mock_bot: MagicMock) -> None:
     """_poll_loop should call on_message when a text message update arrives."""
@@ -1429,16 +1387,15 @@ async def test_handle_callback_ignored_edit_failure_is_swallowed(
 
     notifier = _make_notifier(mock_bot)
 
-    cq = _make_callback_query("pub_approve", "prop_race")
-    notifier._on_publication_approve = AsyncMock(return_value="ignored")
+    cq = _make_callback_query("approve", "plan_race")
 
-    on_approve = AsyncMock()
+    on_approve = AsyncMock(return_value="ignored")
     on_reject = AsyncMock()
 
     # Should not raise despite edit failure
     await notifier._handle_callback(cq, on_approve, on_reject)
 
-    notifier._on_publication_approve.assert_called_once_with("prop_race")
+    on_approve.assert_called_once_with("plan_race", rendered_hash=None)
     mock_bot.edit_message_text.assert_called_once()
 
 

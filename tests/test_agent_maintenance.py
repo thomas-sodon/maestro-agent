@@ -253,7 +253,7 @@ def test_maintenance_gates_budget_phases(make_agent) -> None:  # type: ignore[no
         "maestro.loop.lifecycle._is_in_peak_throttle_window", return_value=False,
     ):
         will_run = agent._phase_will_run(
-            "contemplate",
+            "evolve",
             iteration=1, smoke=False, first_iteration_after_restart=True,
             task_every=3, evolve_every=5, dream_every=10, audit_self_every=10,
         )
@@ -486,8 +486,6 @@ async def test_on_message_routes_maintenance_command_to_handler(make_agent) -> N
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -496,7 +494,6 @@ async def test_on_message_routes_maintenance_command_to_handler(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -529,8 +526,6 @@ async def test_on_message_works_without_message_store(make_agent) -> None:  # ty
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -539,7 +534,6 @@ async def test_on_message_works_without_message_store(make_agent) -> None:  # ty
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]

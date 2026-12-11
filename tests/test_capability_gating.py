@@ -76,6 +76,7 @@ def _provider_factory(**overrides: bool) -> Callable[[], Provider]:
         "structured_output": True,
         "usage_metering": True,
         "streaming": True,
+        "setting_sources": True,
     }
     caps.update(overrides)
 
@@ -177,22 +178,6 @@ class TestFailLoud:
         with pytest.raises(ValueError, match="in_process_tools"):
             validate_provider_capabilities(config)
 
-    def test_contemplation_on_tool_less_provider_raises_only_flag_on(self) -> None:
-        """Proposal 132: an ``in_process_tools=False`` provider routed to
-        contemplation passes flag-off (contemplation needs nothing) but fails loud
-        once grounded reflection is enabled."""
-        registry.register(
-            "notools_contemplate", _provider_factory(in_process_tools=False),
-        )
-        off = Config(sdk_phase_providers={"contemplation": "notools_contemplate"})
-        assert validate_provider_capabilities(off) is None
-        on = Config(
-            grounded_reflection_enabled=True,
-            sdk_phase_providers={"contemplation": "notools_contemplate"},
-        )
-        with pytest.raises(ValueError, match="in_process_tools") as exc:
-            validate_provider_capabilities(on)
-        assert "contemplation" in str(exc.value)
 
     def test_unregistered_per_phase_provider_raises(self) -> None:
         # "openai" is schema-valid but not registered (Phase 3); routing a phase
@@ -203,9 +188,10 @@ class TestFailLoud:
 
 
 class TestCliPacedFullyQualified:
-    """``cli_paced`` is fully qualified (proposal 061 Step 11): with all eight
-    capability flags ``True``, the gate routes it to any phase — including the
-    tool phases with external MCP and the long-context executor enabled."""
+    """``cli_paced`` is fully qualified (proposal 061 Step 11): with every
+    capability flag but ``setting_sources`` ``True`` (never a phase
+    requirement), the gate routes it to any phase — including the tool phases
+    with external MCP and the long-context executor enabled."""
 
     def test_cli_paced_as_global_provider_satisfies_every_phase(self) -> None:
         config = Config(
@@ -258,9 +244,6 @@ class TestRequiredCapabilities:
     def test_reasoning_only_phases_require_nothing(self) -> None:
         config = Config()
         for phase in (
-            "contemplation",
-            "task_generation",
-            "artifact_review",
             "rejection",
         ):
             assert required_capabilities_for_phase(phase, config) == frozenset()
@@ -271,17 +254,6 @@ class TestRequiredCapabilities:
             {"in_process_tools"}
         )
 
-    def test_contemplation_requires_in_process_tools_only_with_grounded_reflection(
-        self,
-    ) -> None:
-        """Proposal 132: contemplation is tool-free by default, needs in_process_tools
-        with the grounded-reflection flag on."""
-        off = Config()
-        assert required_capabilities_for_phase("contemplation", off) == frozenset()
-        on = Config(grounded_reflection_enabled=True)
-        assert required_capabilities_for_phase("contemplation", on) == frozenset(
-            {"in_process_tools"}
-        )
 
     def test_evolution_requires_in_process_tools_only_with_grounded_planning(
         self,
@@ -420,9 +392,9 @@ class TestActionGateCoverage:
             validate_action_gate_coverage(Config(sdk_provider="openai"))
 
     def test_guardless_provider_on_non_mutating_phase_passes(self) -> None:
-        # Non-action-gated phases are unaffected: contemplation on a guardless
-        # provider is fine — it executes no repo-mutating Bash.
-        config = Config(sdk_phase_providers={"contemplation": "openai"})
+        # Non-action-gated phases are unaffected: rejection learning on a
+        # guardless provider is fine — it executes no repo-mutating Bash.
+        config = Config(sdk_phase_providers={"rejection": "openai"})
         assert validate_action_gate_coverage(config) is None
 
 
@@ -689,6 +661,9 @@ class TestSingleUseGatedCallsInstallTheGate:
     ``options=`` with a real action gate.
     """
 
+    # Parses every gated-phase module of the real tree; it has crossed the 5s
+    # default under coverage in CI (issue #4725), like the other real-tree guards.
+    @pytest.mark.timeout(15)
     def test_every_gated_single_use_call_passes_hooks(self) -> None:
         sites: list[str] = []
         ungated: list[str] = []
@@ -732,8 +707,8 @@ _TOOLS_LONG = frozenset({"in_process_tools", "long_context"})
             {"implementation": _TOOLS_REMOTE, "run_task": _TOOLS_REMOTE},
         ),
         (
-            Config(grounded_reflection_enabled=True),
-            {"implementation": _TOOLS, "run_task": _TOOLS, "contemplation": _TOOLS},
+            Config(grounded_planning_enabled=True),
+            {"implementation": _TOOLS, "run_task": _TOOLS, "evolution": _TOOLS},
         ),
         (
             Config(
@@ -759,10 +734,10 @@ def test_seeded_shell_surface_moves_action_gate(
 ) -> None:
     """A shell-capable surface in a new phase makes that phase action-gated."""
     patched = dict(CALL_POLICIES)
-    patched["contemplation_session"] = replace(
-        patched["contemplation_session"], surface=REPO_MUTATING,
+    patched["rejection_session"] = replace(
+        patched["rejection_session"], surface=REPO_MUTATING,
     )
     monkeypatch.setattr(call_policy, "CALL_POLICIES", MappingProxyType(patched))
-    config = Config(sdk_phase_providers={"contemplation": "openai"})
-    with pytest.raises(ValueError, match="contemplation"):
+    config = Config(sdk_phase_providers={"rejection": "openai"})
+    with pytest.raises(ValueError, match="rejection"):
         validate_action_gate_coverage(config)

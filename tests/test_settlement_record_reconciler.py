@@ -19,6 +19,7 @@ pure-no-op path.
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -496,7 +497,7 @@ def test_recurring_noop_drive_over_clean_store_writes_no_ledger(
 # --- SelfModelReconciler (proposal 103, store 2) ----------------------------
 #
 # ``SelfModel.reconcile_settled_pr`` is a pure in-memory mutation, so its tests
-# construct a ``SelfModel`` directly and assert over its lists/directive; the
+# construct a ``SelfModel`` directly and assert over its lists; the
 # ``SelfModelReconciler.reconcile`` tests exercise the disk read-modify-write
 # and the driver's provenance row under ``mem_fs``.
 
@@ -519,49 +520,11 @@ def test_reconcile_settled_pr_evicts_sole_pr_limitation_and_its_source() -> None
     assert model.open_questions == ["What am I?"]
 
 
-def test_reconcile_settled_pr_evicts_limitation_question_orphaned_by_truncation(
-) -> None:
-    """Regression (PR #3288 review): a >160-char limitation whose sole ``#NNNN``
-    citation falls past char 160 surfaces a ``[limitation]`` question truncated
-    below that citation by ``surface_limitations_as_questions`` — the mirror
-    loses the ``#NNNN`` and cannot be matched by ``_sole_cited``. The full-length
-    source is still evicted, so without cross-referencing the evicted sources the
-    citation-less mirror would linger forever, defeating the store's cleanup
-    contract. The mirror must be evicted alongside its source; an unrelated
-    question is untouched."""
-    filler = "the reconciler review is still pending downstream "  # 50 chars
-    long_limitation = (filler * 3) + "and blocked on PR #3131"
-    # The construction genuinely reproduces the orphan case: the entry is longer
-    # than the 160-char surface cap (but within the 200-char item cap) and its
-    # sole citation starts past char 160, so the surfaced mirror drops it.
-    assert 160 < len(long_limitation) <= Consciousness.MAX_ITEM_CHARS
-    assert long_limitation.index("#3131") >= 160
-
-    model = SelfModel(
-        limitations_known=[long_limitation],
-        open_questions=["What am I?"],
-    )
-    Consciousness.surface_limitations_as_questions(model)
-    surfaced = model.open_questions[-1]
-    assert surfaced.startswith("[limitation]")
-    # The surfaced mirror was truncated below the citation — it has no ``#``.
-    assert "#" not in surfaced
-
-    changed = model.reconcile_settled_pr(
-        3131, _merge_truth(3131, settled=True, landed=True),
-    )
-
-    assert changed is True
-    assert model.limitations_known == []
-    # The orphaned citation-less mirror is evicted; the unrelated row survives.
-    assert model.open_questions == ["What am I?"]
-
-
 def test_reconcile_settled_pr_evicts_sole_pr_audit_row() -> None:
     """A settled PR's sole-cited ``[audit]`` ``open_questions`` row is evicted
     (settlement covers a *closed* PR too, not only a merged one)."""
     model = SelfModel(
-        open_questions=["[audit] phantom_escalation: PR #200", "keep me"],
+        open_questions=["[audit] unmerged_work: PR #200", "keep me"],
     )
 
     changed = model.reconcile_settled_pr(
@@ -600,84 +563,13 @@ def test_reconcile_settled_pr_preserves_multi_pr_and_unprefixed_rows() -> None:
     ]
 
 
-def test_reconcile_settled_pr_preserves_mirror_of_preserved_multi_pr_limitation(
-) -> None:
-    """Regression (PR #3288 review): a multi-PR limitation citing a *settled* PR
-    early and a *live* co-cited PR past the 160-char surface cap is correctly
-    PRESERVED — the full entry still names live work, so ``_sole_cited`` on the
-    source is False. But its surfaced ``[limitation]`` mirror is truncated below
-    the live citation, so the mirror textually cites only the settled PR. The
-    mirror must NOT be evicted while its source survives: evicting it re-surfaces
-    the identical mirror next cycle and re-evicts it, emitting a fresh ``cleared``
-    ledger row every cycle (the unbounded growth the module forbids). The pass
-    must report no change."""
-    filler = "the co-cited review remains open downstream still "  # 50 chars
-    long_limitation = (
-        "settled PR #3131 co-cited with " + (filler * 3) + "live PR #4242"
-    )
-    # #3131 (settled) sits before the 160-char surface cap; #4242 (live) past it,
-    # so the truncated mirror keeps only #3131 while the source keeps both.
-    assert long_limitation.index("#3131") < 160
-    assert long_limitation.index("#4242") >= 160
-    assert 160 < len(long_limitation) <= Consciousness.MAX_ITEM_CHARS
-
-    model = SelfModel(
-        limitations_known=[long_limitation],
-        open_questions=["What am I?"],
-    )
-    Consciousness.surface_limitations_as_questions(model)
-    surfaced = model.open_questions[-1]
-    assert surfaced.startswith("[limitation]")
-    assert "#3131" in surfaced
-    assert "#4242" not in surfaced
-
-    changed = model.reconcile_settled_pr(
-        3131, _merge_truth(3131, settled=True, landed=True),
-    )
-
-    # Source names live work → preserved; its surviving-source mirror is
-    # preserved too, so nothing changed (no ledger row will be written).
-    assert changed is False
-    assert model.limitations_known == [long_limitation]
-    assert model.open_questions == ["What am I?", surfaced]
-
-
-def test_reconcile_settled_pr_clears_sole_pr_directive() -> None:
-    """A ``next_task_directive`` whose sole cited PR is the settled one is
-    cleared to ``None``."""
-    model = SelfModel(next_task_directive="Finish PR #100")
-
-    changed = model.reconcile_settled_pr(
-        100, _merge_truth(100, settled=True, landed=True),
-    )
-
-    assert changed is True
-    assert model.next_task_directive is None
-
-
-def test_reconcile_settled_pr_preserves_directive_citing_other_or_extra_pr(
-) -> None:
-    """A directive naming a *different* PR, or the settled PR *plus* another, is
-    preserved — only a sole-PR directive is cleared."""
-    settled = _merge_truth(100, settled=True, landed=True)
-
-    other = SelfModel(next_task_directive="Finish PR #200")
-    assert other.reconcile_settled_pr(100, settled) is False
-    assert other.next_task_directive == "Finish PR #200"
-
-    extra = SelfModel(next_task_directive="Land PR #100 then hand off PR #200")
-    assert extra.reconcile_settled_pr(100, settled) is False
-    assert extra.next_task_directive == "Land PR #100 then hand off PR #200"
-
-
 def test_reconcile_settled_pr_not_settled_is_full_noop() -> None:
     """A not-settled ``truth`` leaves every store untouched and reports no
-    change, even when a sole-PR row/source/directive is present — the reopened-PR
+    change, even when a sole-PR row/source is present — the reopened-PR
     guard the escalation reconciler also relies on."""
     model = SelfModel(
         limitations_known=["Blocked on PR #100"],
         open_questions=["[audit] PR #100"],
-        next_task_directive="Finish PR #100",
     )
 
     changed = model.reconcile_settled_pr(
@@ -687,7 +579,6 @@ def test_reconcile_settled_pr_not_settled_is_full_noop() -> None:
     assert changed is False
     assert model.limitations_known == ["Blocked on PR #100"]
     assert model.open_questions == ["[audit] PR #100"]
-    assert model.next_task_directive == "Finish PR #100"
 
 
 def test_reconcile_settled_pr_ignores_non_string_entries() -> None:
@@ -715,7 +606,6 @@ def test_self_model_reconciler_driven_persists_eviction_and_writes_row(
     Consciousness(_DATA_DIR).save_self_model(SelfModel(
         limitations_known=["Blocked on PR #808"],
         open_questions=["[limitation] PR #808 stuck", "What am I?"],
-        next_task_directive="Finish PR #808",
     ))
     truth = _merge_truth(808, settled=True, landed=True)
 
@@ -732,7 +622,6 @@ def test_self_model_reconciler_driven_persists_eviction_and_writes_row(
     reloaded = Consciousness(_DATA_DIR).load_self_model()
     assert reloaded.limitations_known == []
     assert reloaded.open_questions == ["What am I?"]
-    assert reloaded.next_task_directive is None
     # Exactly one provenance row, naming the self-model reconciler.
     rows = _ledger_rows(mem_fs)
     assert rows == [
@@ -755,7 +644,6 @@ def test_self_model_reconciler_driven_noop_writes_no_row_and_keeps_model(
     seed = SelfModel(
         limitations_known=["Both #808 and #900 pending"],
         open_questions=["[audit] other PR #900"],
-        next_task_directive="Finish PR #900",
     )
     Consciousness(_DATA_DIR).save_self_model(seed)
     truth = _merge_truth(808, settled=True, landed=True)
@@ -770,7 +658,6 @@ def test_self_model_reconciler_driven_noop_writes_no_row_and_keeps_model(
     reloaded = Consciousness(_DATA_DIR).load_self_model()
     assert reloaded.limitations_known == ["Both #808 and #900 pending"]
     assert reloaded.open_questions == ["[audit] other PR #900"]
-    assert reloaded.next_task_directive == "Finish PR #900"
     assert str(_DATA_DIR / _SETTLEMENT_RECONCILIATIONS_LEDGER) not in mem_fs
 
 
@@ -786,9 +673,9 @@ def test_self_model_reconciler_driven_multi_pr_mirror_writes_no_row_across_drive
     long_limitation = (
         "settled PR #3131 co-cited with " + (filler * 3) + "live PR #4242"
     )
-    seed = SelfModel(limitations_known=[long_limitation])
-    Consciousness.surface_limitations_as_questions(seed)
-    mirror = seed.open_questions[-1]
+    # A legacy ``[limitation]`` mirror the retired surfacing pass wrote.
+    mirror = f"[limitation] {long_limitation[:160]}"
+    seed = SelfModel(limitations_known=[long_limitation], open_questions=[mirror])
     Consciousness(_DATA_DIR).save_self_model(seed)
     truth = _merge_truth(3131, settled=True, landed=True)
 
@@ -817,7 +704,6 @@ def test_self_model_reconciler_not_settled_leaves_model_and_writes_no_row(
     Consciousness(_DATA_DIR).save_self_model(SelfModel(
         limitations_known=["Blocked on PR #808"],
         open_questions=["[audit] PR #808"],
-        next_task_directive="Finish PR #808",
     ))
     truth = _merge_truth(808, settled=False, landed=False)
 
@@ -831,7 +717,6 @@ def test_self_model_reconciler_not_settled_leaves_model_and_writes_no_row(
     reloaded = Consciousness(_DATA_DIR).load_self_model()
     assert reloaded.limitations_known == ["Blocked on PR #808"]
     assert reloaded.open_questions == ["[audit] PR #808"]
-    assert reloaded.next_task_directive == "Finish PR #808"
     assert str(_DATA_DIR / _SETTLEMENT_RECONCILIATIONS_LEDGER) not in mem_fs
 
 
@@ -1312,3 +1197,84 @@ def test_load_all_settlement_reconciliations_parses_valid_skips_malformed(
 def test_load_all_settlement_reconciliations_absent_file_is_empty() -> None:
     """A missing ledger yields an empty list — the seed source fails open."""
     assert load_all_settlement_reconciliations(Path("/fake/absent-recon")) == []
+
+
+def test_self_model_reconciler_eviction_keeps_concurrent_writer_field(
+    mem_fs: dict[str, str],
+) -> None:
+    """The eviction is a read-modify-write through ``mutate_self_model`` (#4754
+    review): a self-model write landing after the reconciler's first read is
+    re-read under the lock, not clobbered by a stale snapshot save."""
+    Consciousness(_DATA_DIR).save_self_model(SelfModel(
+        limitations_known=["Blocked on PR #808"],
+    ))
+    truth = _merge_truth(808, settled=True, landed=True)
+    original = SelfModel.reconcile_settled_pr
+    calls = 0
+
+    def _racing_reconcile(self: SelfModel, pr: int, t: MergeTruth) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            Consciousness(_DATA_DIR).save_self_model(SelfModel(
+                limitations_known=["Blocked on PR #808"],
+                identity_statements=["written by a concurrent writer"],
+            ))
+        return original(self, pr, t)
+
+    with patch.object(SelfModel, "reconcile_settled_pr", _racing_reconcile):
+        result = SelfModelReconciler().reconcile(_DATA_DIR, 808, truth, 5)
+
+    assert result == ReconcileResult(
+        cleared=True, detail="evicted settled-PR self-model rows",
+    )
+    reloaded = Consciousness(_DATA_DIR).load_self_model()
+    assert reloaded.limitations_known == []
+    assert reloaded.identity_statements == ["written by a concurrent writer"]
+
+
+def test_self_model_reconciler_writes_once_on_change_and_never_on_noop(
+    mem_fs: dict[str, str],
+) -> None:
+    """A changing reconcile writes ``self_model.json`` exactly once; a no-op
+    reconcile writes it zero times (#4754 review)."""
+    Consciousness(_DATA_DIR).save_self_model(SelfModel(
+        limitations_known=["Blocked on PR #808"],
+    ))
+    truth = _merge_truth(808, settled=True, landed=True)
+
+    with patch.object(
+        Consciousness, "_write_self_model", autospec=True,
+        side_effect=Consciousness._write_self_model,
+    ) as write_spy:
+        SelfModelReconciler().reconcile(_DATA_DIR, 808, truth, 5)
+        assert write_spy.call_count == 1
+        noop = SelfModelReconciler().reconcile(_DATA_DIR, 808, truth, 6)
+
+    assert noop == ReconcileResult(cleared=False, detail=None)
+    assert write_spy.call_count == 1
+
+
+def test_self_model_reconciler_live_reread_without_change_reports_not_cleared(
+    mem_fs: dict[str, str],
+) -> None:
+    """When a concurrent writer already evicted the row between the probe read
+    and the locked re-read, the reconcile reports ``cleared=False``."""
+    Consciousness(_DATA_DIR).save_self_model(SelfModel(
+        limitations_known=["Blocked on PR #808"],
+    ))
+    truth = _merge_truth(808, settled=True, landed=True)
+    original = SelfModel.reconcile_settled_pr
+    calls = 0
+
+    def _racing_reconcile(self: SelfModel, pr: int, t: MergeTruth) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            Consciousness(_DATA_DIR).save_self_model(SelfModel())
+        return original(self, pr, t)
+
+    with patch.object(SelfModel, "reconcile_settled_pr", _racing_reconcile):
+        result = SelfModelReconciler().reconcile(_DATA_DIR, 808, truth, 5)
+
+    assert result == ReconcileResult(cleared=False, detail=None)

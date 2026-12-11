@@ -15,11 +15,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro import gate_capacity
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import PreflightRestorationError
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import MergeTruth
 from maestro.vcs import PrMergeState
 from tests.conftest import MockQueryResult
+from tests.test_loop_state_helpers import save_loop_state
 
 # ──────────────────────────────────────────────────────────────────────
 # Pre-remediation quality gate (preflight PR check)
@@ -54,7 +55,7 @@ async def test_preflight_remediation_skips_when_gates_pass(
     ``[preflight]`` finding and the full LLM flow (``agent.run``) is
     never invoked. The probe-merge commit is reset away (never pushed)."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -65,7 +66,7 @@ async def test_preflight_remediation_skips_when_gates_pass(
             pr_branch="maestro/evolve/p1",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     captured: list[object] = []
@@ -101,7 +102,7 @@ async def test_preflight_remediation_skips_when_gates_pass(
     assert "maestro/evolve/p1" in (rec.key_findings or "")
 
     # The PR request was drained from the queue.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -285,7 +286,7 @@ async def test_preflight_skip_counts_as_noop_and_escalates_stuck_pr(
     # is the second consecutive no-op, tripping the default threshold of 2.
     agent.remediation_tracker.record_outcome(1, noop=True)
 
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -296,7 +297,7 @@ async def test_preflight_skip_counts_as_noop_and_escalates_stuck_pr(
             pr_branch="maestro/evolve/p1",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
     agent._notify_best_effort = AsyncMock()  # type: ignore[method-assign]
 
@@ -330,7 +331,7 @@ async def test_preflight_skip_counts_as_noop_and_escalates_stuck_pr(
     agent.run.assert_not_awaited()
 
     # The PR was dequeued and not re-added.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
     # The repetition gate now refuses to re-route this PR.
@@ -350,7 +351,7 @@ async def test_preflight_skip_no_escalation_below_threshold(
     """A single preflight-skip records a no-op but does not escalate while
     the consecutive-no-op count is below threshold."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -361,7 +362,7 @@ async def test_preflight_skip_no_escalation_below_threshold(
             pr_branch="maestro/evolve/p3",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
     agent._notify_best_effort = AsyncMock()  # type: ignore[method-assign]
 
@@ -1215,7 +1216,7 @@ async def test_preflight_remediation_proceeds_when_gates_fail(
     reset away and the tree returned to ``main`` before the LLM flow.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1226,7 +1227,7 @@ async def test_preflight_remediation_proceeds_when_gates_fail(
             pr_branch="maestro/evolve/p2",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     captured_calls: list[tuple[object, dict[str, object]]] = []
@@ -1610,7 +1611,7 @@ async def test_preflight_conflict_enters_full_remediation_flow(
     """A conflict-on-merge during preflight routes the request into the
     full LLM remediation flow rather than skipping it (#2402)."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1621,7 +1622,7 @@ async def test_preflight_conflict_enters_full_remediation_flow(
             pr_branch="maestro/evolve/p10",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     def _merge_conflicts(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1655,7 +1656,7 @@ async def test_preflight_remediation_fallback_on_error(
     (#3715), so here the git repair commands succeed.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1666,7 +1667,7 @@ async def test_preflight_remediation_fallback_on_error(
             pr_branch="maestro/evolve/p3",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     def _gate_raises(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1700,7 +1701,7 @@ async def test_preflight_git_unavailable_stands_down_restoration(
     ``finally`` block manufacturing a crash over a tree it never touched.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1711,7 +1712,7 @@ async def test_preflight_git_unavailable_stands_down_restoration(
             pr_branch="maestro/evolve/p3",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     with patch("maestro.agent.subprocess.run", side_effect=OSError("no git")):
@@ -1857,7 +1858,7 @@ async def test_preflight_skipped_for_changes_requested_directive(
     even when subprocess gates would pass.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1868,7 +1869,7 @@ async def test_preflight_skipped_for_changes_requested_directive(
             pr_branch="maestro/evolve/p4",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -1894,7 +1895,7 @@ async def test_preflight_skipped_for_conflict_routed_directive(
     is resolved.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1906,7 +1907,7 @@ async def test_preflight_skipped_for_conflict_routed_directive(
             pr_branch="maestro/evolve/p5",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -1928,7 +1929,7 @@ async def test_preflight_skipped_when_directive_mixes_quality_gates_and_review(
     green — preflight must not skip.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1940,7 +1941,7 @@ async def test_preflight_skipped_when_directive_mixes_quality_gates_and_review(
             pr_branch="maestro/evolve/p7",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -1974,7 +1975,7 @@ async def test_preflight_skipped_when_directive_mixes_quality_gates_and_conflict
     preflight must not skip.
     """
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(
             directive=(
@@ -1986,7 +1987,7 @@ async def test_preflight_skipped_when_directive_mixes_quality_gates_and_conflict
             pr_branch="maestro/evolve/p6",
         ),
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
     ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -2036,7 +2037,7 @@ async def test_run_stands_down_on_merged_pr(make_agent):  # type: ignore[no-unty
     mock_plan.assert_not_called()
     mock_exec.assert_not_called()
     agent.is_pr_settled.assert_called_once_with(2579)
-    # The no-op record is persisted so the FORCED-QUIET-RATIO mirror can see it.
+    # The no-op record is persisted so the stand-down is in task history.
     recent = agent.memory.get_recent_tasks(1)
     assert len(recent) == 1
     assert recent[0].result_summary == "[stood-down]"
@@ -2168,25 +2169,19 @@ async def test_run_remediation_branch_skips_standdown_preflight(  # type: ignore
 
 
 @pytest.mark.asyncio
-async def test_run_standdown_classifies_as_chosen_quiet(  # type: ignore[no-untyped-def]
+async def test_run_standdown_records_stood_down_marker(  # type: ignore[no-untyped-def]
     make_agent,
 ):
-    """The stand-down record classifies as a *chosen* quiet (never forced) and
-    its outcome is not ``success`` — the deliberate silence the
-    FORCED-QUIET-RATIO mirror was built to recognise (#2579).
+    """The stand-down record carries the ``[stood-down]`` marker
+    and its outcome is not ``success`` (#2579).
 
     Uses a production-realistic *user-channel* goal ("Please check on PR
     #2579...") with no ``pr_branch``: this is the shape that actually reaches the
     preflight (``pr_branch is None``) and emits ``[stood-down]``. A
     ``Remediate PR #<n>:`` goal would, in production, always carry ``pr_branch``
     (dispatched from ``pending_pr_requests``) and skip the preflight entirely, so
-    it can never produce this record. The mirror counts the stand-down as chosen
-    on the marker alone — it must not require the remediation-lineage goal (#2662).
+    it can never produce this record (#2662).
     """
-    from dataclasses import asdict
-
-    from maestro.remediation_tracker import measure_forced_vs_chosen_quiet
-
     agent = make_agent()
     agent.config.enable_session_reuse = False
     # A MERGED observation settles the stand-down through the chokepoint (087).
@@ -2214,9 +2209,6 @@ async def test_run_standdown_classifies_as_chosen_quiet(  # type: ignore[no-unty
     assert _REMEDIATION_GOAL_PATTERN.match(record.goal) is None
     assert record.result_summary == "[stood-down]"
     assert record.outcome != "success"
-    ratio = measure_forced_vs_chosen_quiet([asdict(record)])
-    assert ratio.chosen == 1
-    assert ratio.forced == 0
 
 
 @pytest.mark.asyncio
@@ -2258,7 +2250,7 @@ async def test_run_no_standdown_on_word_ending_in_pr(make_agent):  # type: ignor
 def test_stand_down_marker_is_canonical_chosen_quiet_marker() -> None:
     """``_STAND_DOWN_MARKER`` must BE the canonical
     ``remediation_tracker._CHOSEN_QUIET_MARKER`` (reused, not re-declared) so
-    the chosen-quiet mirror can never silently stop counting stand-downs if the
+    the record the run path writes always classifies STOOD_DOWN, even if the
     canonical literal changes (#2662)."""
     from maestro.agent import _STAND_DOWN_MARKER
     from maestro.remediation_tracker import _CHOSEN_QUIET_MARKER

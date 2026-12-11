@@ -25,16 +25,11 @@ If `.env` does not exist or the token is empty, stop before the first `gh` call 
 
 Land on a current tree before triage. This command verifies "today's tree", so a leftover task branch that has already merged into main would triage stale code. Switch to `main` **first** — but only when it is provably safe, and never under `--dry-run`: the switch and the on-`main` refresh below are both local mutations, so under `--dry-run` this entire section changes no git state — it prints the intent it *would* execute and proceeds on the current branch.
 
-1. Resolve the current branch: `git rev-parse --abbrev-ref HEAD`.
-   - `main` → already on `main`, so no switch is needed — but still refresh so triage reads the latest `main`, not a stale local one. On a clean tree (`git status --porcelain` empty), run the section's best-effort `scripts/with-env.sh git fetch origin main` and then `git merge --ff-only origin/main` to advance local `main` to the fetched tip before triage (the exit-0 refresh of step 4, minus the redundant `git switch main`; skip the fast-forward on the fetch-fallback path, where there is no fresher `origin/main` to advance to). If the tree is dirty, skip the refresh and proceed on the current `main`, leaving uncommitted changes untouched. If the fetch is unavailable (no token, offline) or the `git merge --ff-only origin/main` fails (local `main` has diverged), warn that local `main` could not be advanced and proceed on the current local `main`.
-   - `HEAD` (detached) → no branch to evaluate; warn and proceed without switching.
-2. Dirty-tree guard. If `git status --porcelain` is non-empty, do **not** switch — uncommitted changes are left untouched per *Safety*. Warn that the switch was skipped because of local changes and proceed on the current branch.
-3. Refresh main (best-effort): `scripts/with-env.sh git fetch origin main`. On failure (no token, offline), fall back to the local `main` ref; the merged check still runs, just against a possibly-stale `main`.
-4. Fully-merged test. The branch is fully merged when every commit on it is already in main — `git merge-base --is-ancestor HEAD origin/main` (or `HEAD main` on the fetch fallback) exits 0.
-   - Exit 0 → `git switch main`, then fast-forward local `main` to the fetched tip with `git merge --ff-only origin/main` so the working tree lands on the merged code, not a stale local `main` that the fetch never advanced (skip this fast-forward on the fetch-fallback path, where there is no fresher `origin/main` to advance to). On success, announce the switch (`Switched from <branch> (fully merged) to main`). If `git switch main` fails (e.g. `main` is already checked out in a sibling worktree, or local `main` is missing/invalid) or the `git merge --ff-only origin/main` fails (e.g. local `main` has diverged), warn that the switch could not complete and proceed on the current branch — exactly like the dirty-tree, fetch-failure, and unmerged-branch fallbacks above.
-   - Non-zero → the branch carries unmerged commits; leave it, warn that the branch has unmerged work, and proceed on the current branch.
+Run the shared switch helper, which owns the rules (resolve the branch, dirty-tree guard, best-effort fetch, the `git merge-base --is-ancestor HEAD origin/main` fully-merged test, then `git switch main` plus `git merge --ff-only origin/main`, or the fast-forward alone when already on a clean `main`):
 
-The switch never discards commits (it fires only when the branch adds nothing to main), never runs against a dirty tree, and is a plain checkout of `main` followed by a fast-forward to `origin/main` — no branch is created, no history rewritten.
+    scripts/sync-main.sh [--dry-run]
+
+Pass `--dry-run` exactly when this command runs under `--dry-run` (the helper's `--no-switch` is not used here): the switch and on-main refresh are both skipped and the helper only prints what it *would* do. Announce the helper's one outcome line (`sync-main: switched | switched:stale | refreshed | stayed:<reason> | would:<action>`) and proceed on whatever branch it leaves checked out. A `switched:stale` means `main` is checked out but could not be fast-forwarded to `origin/main` (diverged): warn that triage runs on a stale `main`. A `stayed:<reason>` (dirty tree, detached HEAD, unmerged work, fetch failure, diverged `main`, a `git switch main` that failed because `main` is already checked out in a sibling worktree) is a warning, never a stop: the switch could not complete and proceed on the current branch. The helper always exits 0 (2 only on a usage error, which is a bug in this doc), never discards commits, never runs against a dirty tree, and never resets, deletes a branch, or forces — no branch is created, no history rewritten.
 
 ## Progress tracking
 
@@ -129,6 +124,7 @@ Three paths, branching on `$ARGUMENTS`: an explicit integer routes to the **targ
    - `state == "closed"` → stop with `error=issue_already_closed` and quote the close timestamp; suggest reopening only if the bug is still observable against today's tree.
    - the lock fetch returns `true` → stop with `error=issue_locked` and the URL; the user must unlock before this command can act.
    - Title or labels suggest a duplicate (title contains `duplicate`/`dup`, label `duplicate`) → stop with `error=duplicate` and tell the user to point at the canonical issue.
+   - The labels include any `gap:*` label, or the title starts with a fuel owner id (`maestro:gate — …`, `maestro:source_budget:…`, `maestro:toolchain:…`, `capability:…`) → stop with `error=fuel_owned_by_maestro`: the issue is Maestro's own evolution fuel, owned end to end by `maestro/evolution_fuel.py` (one opener door, one closer), so operator-side triage would race the loop. Do not write a claim, a plan, or a comment.
    - The labels include `wontfix`, `question`, `discussion`, or `epic` → warn but **proceed**. The user explicitly named this issue, so the triage runs; the closing message names the surprising label so the user can reconsider scope before invoking `/impl`.
 
 3. Progress-file precheck (early claim). Read `~/.claude/bug-fix-progress.json` and look up the entry for `<NNN>`. Apply the targeted-path branch from *Progress tracking / Read the file at the start of triage* — an `in_progress` claim from a *different* folder within the 24h TTL stops with `error=issue_claimed_by_other_folder` and prints the claiming folder + `started_at`; everything else (no entry, own stale claim, terminal entry from any folder, abandoned claim past TTL) warns-and-proceeds. Then write this folder's `in_progress` claim atomically per *Progress tracking / Write the in-progress claim*. This fires before the existing-plan glob and the open-PR queries so a sibling claim short-circuits the targeted run before any further `gh` API spend. Any race re-check that aborts this folder's triage must release the own claim per *Release the progress-file claim*.
@@ -162,7 +158,7 @@ The picker is fixed to the **latest** open RCA-shaped issue (most recently creat
 
    `gh issue list` already excludes pull requests by default. Dedupe by issue number; if an issue appears in both lists, prefer the row from the label query (richer metadata). Re-sort the unioned list by `createdAt` descending (newest first). If the list is empty, stop with `error=no_open_rca_issues` — there is nothing to do.
 
-2. Iterate the unioned list newest-to-oldest, applying the same per-candidate skip rules as the oldest-first path: skip (recording the reason for the final summary) when the labels include `wontfix`/`duplicate`/`question`/`discussion`/`epic`, a plan already exists at `~/.claude/plans/fix-<NNN>-*.md`, an open PR is linked (a single `#<NNN> in:body` search post-filtered for a GitHub closing keyword — a case-insensitive `\b(close[sd]?|fix(es|ed)?|resolve[sd]?):?\s+#<NNN>\b` match, the boundaries keeping the keyword whole and bounding the issue number on a non-digit so `#12` does not match `#123`, covering the full closing-keyword set, not just `Fixes`/`Closes`), or the progress-file entry shows a sibling claim within the 24h TTL or any terminal status (per *Progress tracking / Read the file at the start of triage*, auto-pick column). Lock state is not in `gh issue list --json`, so a locked pick is caught at the re-fetch in step 4 and recorded with reason `locked`.
+2. Iterate the unioned list newest-to-oldest, applying the same per-candidate skip rules as the oldest-first path: skip (recording the reason for the final summary) when the labels include `wontfix`/`duplicate`/`question`/`discussion`/`epic`, the labels include any `gap:*` label or the title starts with a fuel owner id (`maestro:gate`, `maestro:source_budget:`, `maestro:toolchain:`, `capability:`) (reason `gap_fuel`), a plan already exists at `~/.claude/plans/fix-<NNN>-*.md`, an open PR is linked (a single `#<NNN> in:body` search post-filtered for a GitHub closing keyword — a case-insensitive `\b(close[sd]?|fix(es|ed)?|resolve[sd]?):?\s+#<NNN>\b` match, the boundaries keeping the keyword whole and bounding the issue number on a non-digit so `#12` does not match `#123`, covering the full closing-keyword set, not just `Fixes`/`Closes`), or the progress-file entry shows a sibling claim within the 24h TTL or any terminal status (per *Progress tracking / Read the file at the start of triage*, auto-pick column). Lock state is not in `gh issue list --json`, so a locked pick is caught at the re-fetch in step 4 and recorded with reason `locked`.
 
 3. The first non-skipped issue is the **picked issue**. If iteration exhausts the list without finding one, stop with `error=no_actionable_rca_issue` and print the skip table (issue number, title, skip reason).
 
@@ -172,7 +168,7 @@ The picked issue is the latest RCA-shaped issue that survives the skip rules and
 
 ### Oldest-first auto-pick path — no integer, no `--rca`
 
-Walk the open-issue backlog from oldest to newest using `/backlog`'s **Pick the oldest actionable issue** section verbatim. The skip rules (`locked`, `wontfix`/`duplicate`/`question`/`discussion`/`epic`, existing plan, open linked PR) apply — the user did not target this issue, so silent skipping prevents re-acting on a previously-handled item every invocation.
+Walk the open-issue backlog from oldest to newest using `/backlog`'s **Pick the oldest actionable issue** section verbatim. The skip rules (`locked`, `wontfix`/`duplicate`/`question`/`discussion`/`epic`, a `gap:*` label or a fuel-owner-id title prefix (`maestro:gate — …`) as `gap_fuel`, existing plan, open linked PR) apply — the user did not target this issue, so silent skipping prevents re-acting on a previously-handled item every invocation.
 
 In addition to the existing skip rules, an `in_progress` claim in `~/.claude/bug-fix-progress.json` from a *different* folder within the 24h TTL is a **silent skip** on the auto-pick path (rationale in *Progress tracking / Read the file at the start of triage*). Log it in the skip table with reason `claimed_by <folder>` so the user can see the contention if no actionable issue surfaces. A terminal entry from any folder (`plan_complete` or `issue_closed`) is also a silent skip — auto-pick already silently skips on existing-plan / open-PR signals, so a finished claim follows the same disposition.
 
@@ -253,7 +249,7 @@ If the issue includes a `## Suggested fix` section, the plan inherits it as a st
 - **Bypassing quality gates** — `pytest.skip`/`xfail` (except for the failing-test-first pattern), `# pragma: no cover`, lowering `cov_fail_under`, project-wide ruff/mypy disables.
 - **Removing the offending code without replacement** — deletion is not a fix unless the code was provably dead.
 
-Allowed and encouraged patterns (these survive the check): fix the upstream defect at `file:line`; convert a silent bad state into a louder, earlier failure (`assert`, type narrowing, explicit `raise`); add a regression test that captures the bad state (required by CLAUDE.md rule 11); tighten an existing invariant (e.g. shrink an unbounded list cap) when the evidence proves it was the source of unbounded growth.
+Allowed and encouraged patterns (these survive the check): fix the upstream defect at `file:line`; convert a silent bad state into a louder, earlier failure (`assert`, type narrowing, explicit `raise`); add a regression test that captures the bad state (required by CLAUDE.md's Evolution Protocol: failing test first); tighten an existing invariant (e.g. shrink an unbounded list cap) when the evidence proves it was the source of unbounded growth.
 
 A forbidden suggested fix never by itself invalidates the bug — only the suggested implementation. The plan, if written, is built from the root-cause intent regardless of whether the suggested fix survives.
 
@@ -287,9 +283,11 @@ When the decision is **close**:
 
 2. **Race re-check.** Run the close-path re-checks in *Concurrent sessions / Re-checks before mutating* (re-fetch the issue, re-run the open-PR detection). If a sibling session closed, locked, or PR-linked the issue during triage, surface the named race error and stop without calling `gh issue close`. In `--dry-run` mode, the same re-checks run; any race becomes a warning printed alongside the dry-run output rather than a stop.
 
-3. In `--dry-run` mode, print the issue URL, the close reason, and the comment body to stdout and stop. Do not call `gh issue close`.
+3. **Never close a `gap:*` issue.** If the issue's labels (as re-fetched in step 2) include any `gap:*` label, stop with `error=gap_issue_close_refused`: `maestro/evolution_fuel.py` reads a `gap:*` issue closed by the operator token as an abandoned gap, not a fixed one. Print the comment body you would have posted and recommend closing it through the fixing commit (`Fixes #<NNN>` in the PR that lands the fix) instead. Release the own claim per *Release the progress-file claim*. Do not call `gh issue close`.
 
-4. Otherwise, post and close in one call:
+4. In `--dry-run` mode, print the issue URL, the close reason, and the comment body to stdout and stop. Do not call `gh issue close`.
+
+5. Otherwise, post and close in one call:
 
    ```
    scripts/with-env.sh gh issue close <NNN> --reason completed --comment "$(cat <<'EOF'
@@ -300,13 +298,13 @@ When the decision is **close**:
 
    `gh issue close --comment` posts the comment then closes; preferred over two separate calls so a partial failure cannot leave a comment on a still-open issue. If `gh` itself returns "already closed" or "could not close" — a race the step 2 re-check missed — surface `error=issue_already_closed_race` with the `gh` stderr quoted; do not retry.
 
-5. Update the progress file: set `status="issue_closed"`, `completed_at` to now, `outcome` to the one-line close reason. Atomic read-modify-write per *Progress tracking / Update the claim at the terminal path*. (Dry-run already stopped at step 3, so this step is unreached on the dry-run path.)
+6. Update the progress file: set `status="issue_closed"`, `completed_at` to now, `outcome` to the one-line close reason. Atomic read-modify-write per *Progress tracking / Update the claim at the terminal path*. (Dry-run already stopped at step 4, so this step is unreached on the dry-run path.)
 
-6. Print the issue URL and the one-line close reason as the final user-facing message. Example:
+7. Print the issue URL and the one-line close reason as the final user-facing message. Example:
 
        Closed: <url> — bug behavior no longer present in tree (resolved by abc1234)
 
-7. Do not change labels. Do not assign anyone. Do not lock. Do not write a plan file (close and plan are mutually exclusive).
+8. Do not change labels. Do not assign anyone. Do not lock. Do not write a plan file (close and plan are mutually exclusive).
 
 ## Plan path
 
@@ -357,7 +355,7 @@ When the decision is **plan**:
    2. **`Fixes: #<NNN>`** — single metadata line directly under the heading, on its own line. Picked up by the implementer when they later run `/create-pr` so the PR body includes `Fixes #<NNN>` and the merge auto-closes the issue.
    3. **`## Context`** — fresh prose explaining what is broken, why it matters, and the intended outcome of the fix. Do not copy the issue's `Symptom` or `Root cause` text verbatim; rewrite into a forward-looking framing of the bug. Cite the root-cause `file:line` once (using today's path/line) so the reader knows the target, but do not paste log excerpts (those live in the issue and the runtime data dir).
    4. **`## Implementation steps`** — numbered list. Required step ordering and content:
-      1. **Add a regression test that captures the bad state.** Per CLAUDE.md rule 11, prove the bug with a test before fixing it. Name the test file (existing or new) and the test name. Describe the bad state the test asserts against and the inputs that trigger it. Tests must use `mem_fs`, mock all externals (subprocess, network, sleep), and never touch the real filesystem. The test goes in *as part of the same step as the fix* (combined commit) — do not check in a failing test on its own.
+      1. **Add a regression test that captures the bad state.** Per CLAUDE.md's Evolution Protocol (failing test first), prove the bug with a test before fixing it. Name the test file (existing or new) and the test name. Describe the bad state the test asserts against and the inputs that trigger it. Tests must use `mem_fs`, mock all externals (subprocess, network, sleep), and never touch the real filesystem. The test goes in *as part of the same step as the fix* (combined commit) — do not check in a failing test on its own.
       2. **Apply the root-cause fix at `file:line`.** Cite the current path and current line range as verified above. Describe the change in 1–3 sentences. Reuse existing patterns surfaced during verification.
       3. **Tighten the invariant** (optional but encouraged). If the bug exists because a silent bad state was tolerated, add an `assert`, type narrowing, or explicit `raise` at the same site so the same defect would now fail loudly and earlier. Cite the file and line.
       4. **Update `CLAUDE.md` or `docs/modules.md`** (only when the fix changes a documented invariant or a module's purpose). Skip otherwise — most bug fixes don't move documentation.
@@ -367,11 +365,11 @@ When the decision is **plan**:
    6. **`## Reused functions and utilities`** — bulleted list of existing helpers to call instead of reimplementing. Each line: `path:line — symbol — one-line purpose`. If the fix is a self-contained one-line change with nothing to reuse, write a single bullet `None — fix is self-contained.` so the reader knows the section was considered.
    7. **`## Verification`** — concrete steps to confirm the fix works end-to-end. Default to project gates:
 
-      - `python3.14 -m ruff check maestro/ tests/`
-      - `python3.14 -m mypy maestro/`
+      - `python3.14 -m ruff check maestro/ tests/ scripts/`
+      - `python3.14 -m mypy maestro/ scripts/`
       - `python3.14 -m pytest tests/ -v`
 
-      Plus the new regression test, named explicitly (`pytest tests/test_<module>.py::<test_name> -v`). If the fix touches `maestro/dashboard/` or `tests/browser/`, include the browser test command. If the fix touches `maestro_review/`, include its gate triple. If the original failure required a runtime trigger (e.g., a specific lifecycle state, a specific SDK reply shape), add a one-line manual repro check that names the trigger so the implementer knows what to exercise. End the section with: `When opening the PR, include "Fixes #<NNN>" in the body so the issue auto-closes on merge.`
+      Plus the new regression test, named explicitly (`pytest tests/test_<module>.py::<test_name> -v`). If the fix touches `maestro/dashboard/` or `tests/browser/`, include the browser test command. If the fix touches `maestro_sdk/`, include its gate triple. If the original failure required a runtime trigger (e.g., a specific lifecycle state, a specific SDK reply shape), add a one-line manual repro check that names the trigger so the implementer knows what to exercise. End the section with: `When opening the PR, include "Fixes #<NNN>" in the body so the issue auto-closes on merge.`
    8. **`## Out of scope`** — bullets framing related work this plan does not cover (e.g., "Refactoring the surrounding module is out of scope", "Hardening adjacent error paths is out of scope", "Reviewing other call sites of the same helper is out of scope"). Forward-looking boundaries, not deferrals from a draft.
 
 ### Record the plan pointer
@@ -385,7 +383,11 @@ After the plan file is written, record it as this folder's most-recent plan so `
       }
     }
 
-Use atomic read-modify-write: read the file (missing → treat as `{}`; malformed JSON → warn, treat as `{}`, do not overwrite silently), set the entry for the current working directory's absolute path to the just-written plan's absolute path plus the current ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` — no fractional seconds, literal `Z`), serialize the full object, write to `~/.claude/last-plan-by-folder.json.tmp.<pid>`, then rename in place. Preserve unrelated keys untouched. This is best-effort: if the write fails (permission denied, disk full, missing parent), warn and proceed — the pointer is an optimization for `/impl`'s auto-pick, never a correctness requirement.
+Record it with the shared helper, which owns the read-modify-write under an `flock` on `~/.claude/last-plan-by-folder.json.lock` (missing file → `{}`; malformed file → copied aside to `.corrupt.<ts>` with a warning, then `{}`; unrelated keys preserved; `.tmp.<pid>` write then `os.replace`; `written_at` in `YYYY-MM-DDTHH:MM:SSZ`):
+
+    scripts/record-plan-pointer.sh "<absolute plan path>" --cwd "<absolute working directory>"
+
+This is best-effort: a non-zero exit (2 bad argument, 1 lock timeout or I/O failure) is a warning, never a stop — the pointer is an optimization for `/impl`'s auto-pick, never a correctness requirement.
 
 ## What to skip
 

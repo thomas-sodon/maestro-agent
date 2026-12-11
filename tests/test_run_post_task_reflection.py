@@ -300,7 +300,7 @@ async def test_remediation_goal_is_bounded_in_journal_entry(make_agent, outcome)
     assert len(entry.content) < 1000
     assert "Remediate PR #42: Fix thing" in entry.content
     assert "git merge-base --is-ancestor" not in entry.content
-    narrative = agent.journal.get_recent_narrative(max_chars=3000)
+    narrative = agent.journal.get_full_narrative()
     assert "an earlier inner thought" in narrative
 
 

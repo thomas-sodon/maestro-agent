@@ -1,8 +1,5 @@
 # Workload placement manifest.
 #
-# Archived: Maestro is no longer deployed. The production tier below records
-# the host as it was while the experiment ran; no machine runs it today.
-#
 # The single checked-in statement of which long-lived workload runs on which
 # machine tier, and — for CI workloads — which runner label a workflow must
 # target to land there. `tests/test_workload_placement.py` binds every
@@ -52,21 +49,23 @@ The production host. Runs the operator's interactive shell, the two \
 containerised Maestro services, and the host-local systemd deploy agent \
 (`scripts/deploy-agent.sh`), which drives `scripts/safe-deploy.sh` against this \
 host's own Docker daemon and the bind-mounted working tree the running loop \
-executes from. No GitHub Actions runner runs here: CI runs on GitHub-hosted \
-runners, and deploys are applied by the host agent."""
+executes from. No GitHub Actions runner runs here: `deploy.yml` now only \
+publishes a `production` deployment record on the metronome CI pool, which the \
+host agent polls and applies."""
 
 [[tier]]
-name = "github-hosted"
+name = "metronome-ci"
 description = """
-GitHub-hosted runners — ephemeral VMs on someone else's machines, one job per \
-fresh VM. Holds no class other than `bursty-batch`, which is the point: CI's \
-spiky all-cores draw has no interactive or steady-autonomous neighbour to \
-starve."""
+The dedicated `metronome` CI host (a separate VPS). Runs ephemeral, \
+containerised self-hosted runners — one job per fresh container, destroyed \
+after the job — and nothing else. Holds no class other than `bursty-batch`, \
+which is the point: CI's spiky all-cores draw has no interactive or \
+steady-autonomous neighbour to starve. Host setup lives outside this repo."""
 
 # --- Interactive ------------------------------------------------------------
 
 [[workload]]
-name = "devshell.service"
+name = "cloudcli.service"
 class = "interactive"
 tier = "production-vps"
 kind = "systemd"
@@ -96,16 +95,41 @@ memory_limit = "1G"
 # --- Bursty batch -----------------------------------------------------------
 
 [[workload]]
-name = "github-hosted-runners"
+name = "metronome-ci-runners"
 class = "bursty-batch"
-tier = "github-hosted"
-kind = "managed"
+tier = "metronome-ci"
+kind = "container"
 runner_label = "ubuntu-latest"
+
+[[workload]]
+name = "metronome-ci-light-runners"
+class = "bursty-batch"
+tier = "metronome-ci"
+kind = "container"
+runner_label = "metronome-light"
 
 # --- Incidental -------------------------------------------------------------
 
 [[workload]]
-name = "hobby.service"
+name = "crafty.service"
+class = "incidental"
+tier = "production-vps"
+kind = "systemd"
+
+[[workload]]
+name = "cups.service"
+class = "incidental"
+tier = "production-vps"
+kind = "systemd"
+
+[[workload]]
+name = "cups-browsed.service"
+class = "incidental"
+tier = "production-vps"
+kind = "systemd"
+
+[[workload]]
+name = "vncserver@1.service"
 class = "incidental"
 tier = "production-vps"
 kind = "systemd"
@@ -116,10 +140,11 @@ kind = "systemd"
 # co-tenanted with interactive or steady-autonomous work — the production host.
 # `tests/test_workload_placement.py` reds when any CI job resolves to such a
 # tier without being listed here, so this list is the one sanctioned exit from
-# that guard. It is empty: every CI job runs on GitHub-hosted runners, and the
-# production host carries no Actions runner at all; the host-local systemd
-# deploy agent is a systemd service, not an Actions runner job (see the
-# `production-vps` tier note). The list — and the guard behind
+# that guard. It is now empty: every CI job runs on the dedicated metronome CI
+# host, and the production host carries no Actions runner at all. `deploy.yml`
+# publishes a `production` deployment record from metronome, and the
+# host-local systemd deploy agent (a systemd service, not an Actions runner job —
+# see the `production-vps` tier note) applies it. The list — and the guard behind
 # it — stays so a future job pointed back at a production-host runner reds the
 # build naming this file rather than regressing silently.
 

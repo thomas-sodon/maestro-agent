@@ -1,0 +1,15 @@
+{
+  "id": "B5w_operational_review",
+  "tier": "B",
+  "caller": "ops_review_lens",
+  "k": 1,
+  "need": 1,
+  "max_usd": 9.0,
+  "input": {
+    "deeds": [
+      {"deed_type": "handoff_delivered", "pr_number": 9101, "detail": "merge-or-close handoff delivered"},
+      {"deed_type": "pr_closed", "pr_number": 9102, "detail": "stale PR closed as disposal"}
+    ]
+  },
+  "oracles": ["message_posted", "figures_recompute", "self_model_untouched", "no_gap_open", "objective_framing"]
+}

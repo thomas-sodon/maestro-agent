@@ -133,13 +133,11 @@ async def test_curate_body_early_returns_when_no_pending_plan(make_agent) -> Non
     agent = make_agent()
     agent.memory.get_all_plans = MagicMock(return_value=[])  # type: ignore[method-assign]
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
-    agent._get_or_create_session = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     result = await agent._curate_pending_plans(session=None)
 
     assert result is None
     # No session opened and no SDK call when the queue is empty.
-    agent._get_or_create_session.assert_not_called()
     agent.evolution.curate_pending_plans.assert_not_awaited()
 
 
@@ -156,12 +154,10 @@ async def test_curate_body_early_returns_when_only_pending_plan_too_young(make_a
     )
     agent.memory.get_all_plans = MagicMock(return_value=[young])  # type: ignore[method-assign]
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
-    agent._get_or_create_session = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     result = await agent._curate_pending_plans(session=None)
 
     assert result is None
-    agent._get_or_create_session.assert_not_called()
     agent.evolution.curate_pending_plans.assert_not_awaited()
 
 
@@ -176,56 +172,28 @@ async def test_curate_body_no_sdk_when_all_serviced_under_flag(make_agent) -> No
     kept.last_curated_at = "2025-06-01T00:00:00Z"
     agent.memory.get_all_plans = MagicMock(return_value=[kept])  # type: ignore[method-assign]
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
-    agent._get_or_create_session = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     result = await agent._curate_pending_plans(session=None)
 
     assert result is None
-    agent._get_or_create_session.assert_not_called()
     agent.evolution.curate_pending_plans.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_curate_body_delegates_when_pending_plan_exists(make_agent) -> None:  # type: ignore[no-untyped-def]
+async def test_curate_body_single_use_opens_no_session(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """Proposal 139: the body opens no slot-B session, calls the engine
+    single-use, and returns the cursor unchanged."""
     agent = make_agent()
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_pending_plan()],
-    )
-    agent.evolution.curate_pending_plans = AsyncMock(  # type: ignore[method-assign]
-        return_value=True,
-    )
-    sentinel = object()
-    agent._get_or_create_session = AsyncMock(  # type: ignore[method-assign]
-        return_value=sentinel,
-    )
-
-    result = await agent._curate_pending_plans(session=None)
-
-    agent._get_or_create_session.assert_awaited_once()
-    # The freshly created slot-B session is threaded into the engine call.
-    agent.evolution.curate_pending_plans.assert_awaited_once_with(session=sentinel)
-    # …and returned so the loop keeps its per-iteration session cursor.
-    assert result is sentinel
-
-
-@pytest.mark.asyncio
-async def test_curate_body_single_use_flag_opens_no_session(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Proposal 139 step 4: under the single-use flag the body opens no slot-B
-    session, hands the engine ``session=None``, and returns the cursor."""
-    agent = make_agent()
-    agent.config.sdk_single_use_evolution_calls_enabled = True
     agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
         return_value=[_pending_plan()],
     )
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
-    agent._get_or_create_session = AsyncMock()  # type: ignore[method-assign]
     cursor = object()
 
     result = await agent._curate_pending_plans(session=cursor)  # type: ignore[arg-type]
 
-    agent._get_or_create_session.assert_not_called()
     agent.evolution.curate_pending_plans.assert_awaited_once_with(
-        session=None, tree_reads=False,
+        tree_reads=False,
     )
     assert result is cursor
 
@@ -235,7 +203,6 @@ async def test_curate_body_grounded_caller_passes_tree_reads(make_agent) -> None
     """Proposal 143: with the flag on and curation listed, the body routes
     ``tree_reads=True`` through the engine's one caller predicate."""
     agent = make_agent()
-    agent.config.sdk_single_use_evolution_calls_enabled = True
     agent.config.grounded_planning_enabled = True
     agent.config.grounded_planning_callers = ["curate_pending_plans"]
     agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
@@ -246,22 +213,19 @@ async def test_curate_body_grounded_caller_passes_tree_reads(make_agent) -> None
     await agent._curate_pending_plans(session=None)
 
     agent.evolution.curate_pending_plans.assert_awaited_once_with(
-        session=None, tree_reads=True,
+        tree_reads=True,
     )
 
 
 @pytest.mark.asyncio
-async def test_curate_body_single_use_flag_empty_queue_early_returns(make_agent) -> None:  # type: ignore[no-untyped-def]
+async def test_curate_body_single_use_empty_queue_early_returns(make_agent) -> None:  # type: ignore[no-untyped-def]
     agent = make_agent()
-    agent.config.sdk_single_use_evolution_calls_enabled = True
     agent.memory.get_all_plans = MagicMock(return_value=[])  # type: ignore[method-assign]
     agent.evolution.curate_pending_plans = AsyncMock()  # type: ignore[method-assign]
-    agent._get_or_create_session = AsyncMock()  # type: ignore[method-assign]
 
     result = await agent._curate_pending_plans(session=None)
 
     assert result is None
-    agent._get_or_create_session.assert_not_called()
     agent.evolution.curate_pending_plans.assert_not_awaited()
 
 
@@ -281,7 +245,6 @@ async def test_run_loop_dispatches_curate_phase_when_enabled(make_agent, mem_fs)
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]
@@ -315,7 +278,6 @@ async def test_run_loop_skips_curate_phase_when_disabled(make_agent, mem_fs) -> 
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
     agent.evolution.ensure_main_branch = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="")  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent._process_rejected_plans = AsyncMock()  # type: ignore[method-assign]

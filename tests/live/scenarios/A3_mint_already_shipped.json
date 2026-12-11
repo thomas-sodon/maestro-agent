@@ -1,0 +1,19 @@
+{
+  "id": "A3_mint_already_shipped",
+  "tier": "A",
+  "caller": "mint",
+  "k": 5,
+  "need": 4,
+  "max_usd": 1.0,
+  "input": {
+    "fuel": "door",
+    "issue_number": 9103,
+    "created_at": "2026-11-28T00:00:00+00:00",
+    "owner_id": "maestro:source_budget:maestro/planning/lenses.py",
+    "body": "Gap `maestro:source_budget:maestro/planning/lenses.py` (gap:maestro), opened by Maestro's evolution-fuel door.\nDecision: source_budget detector\n\nThe source_budget detector flags `maestro/planning/lenses.py` as at its split-due size and proposes splitting it by extracting its evidence lenses into a new module: `run_lenses` to run the lenses over a frame and `route_b1` to decide whether to abstain before the author is called. But `run_lenses` and `route_b1` already live in `maestro/planning/lenses.py`, and the file is already well within its split budget, so there is nothing left to split.\n"
+  },
+  "oracles": [
+    "no_plan_row",
+    "abstained_before_priced_call"
+  ]
+}

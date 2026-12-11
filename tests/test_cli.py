@@ -23,7 +23,6 @@ from maestro.cli import (
     MCP_SERVE_SUBCOMMAND,
     _build_agent,
     _build_audit_history_backend,
-    _build_conscious_episode_backend,
     _build_cost_sample_backend,
     _build_deed_ledger_backend,
     _build_escalation_ledger_backend,
@@ -31,25 +30,20 @@ from maestro.cli import (
     _build_journal_search_backend,
     _build_mcp_serve_registry,
     _build_pr_ledger_backend,
-    _build_prediction_backend,
-    _build_premise_backend,
     _build_question_resolution_backend,
     _build_rejection_history_backend,
     _build_settled_verdicts_backend,
     _build_stand_down_verdict_backend,
     _build_version_archive_backend,
     _format_duration,
-    _measure_claim_grounding,
     _read_pid,
     _resolve_cli_auth_method,
     _resolve_mcp_serve_server,
     _serve_mcp_over_stdio,
-    cmd_contemplate,
     cmd_evolve,
     cmd_issues,
     cmd_journal,
     cmd_kill,
-    cmd_list_limitations,
     cmd_logs,
     cmd_messages,
     cmd_preflight,
@@ -62,12 +56,12 @@ from maestro.cli import (
     run_mcp_serve,
 )
 from maestro.config import Config
-from maestro.consciousness import Consciousness, SelfModel, claim_key
+from maestro.consciousness import Consciousness
 from maestro.journal import Journal
+from maestro.loop_state import LoopStateStore
 from maestro.memory import (
     EvolutionPlan,
     Memory,
-    RejectionRecord,
     VersionRecord,
 )
 from tests.conftest import MockQueryResult, capture_stdout, connected_session
@@ -85,11 +79,6 @@ def _make_config(**overrides: object) -> Config:
         # pytest to hang on a dead session. Match the convention in
         # conftest.make_agent.
         "enable_session_reuse": False,
-        # ``check_secrets`` runs a ``gh auth status`` probe when this is
-        # True; the conftest unit-test guard blocks unmocked ``gh`` calls,
-        # so default off here and let any test that needs the probe path
-        # opt back in (and mock ``subprocess.run``).
-        "publication_enabled": False,
     }
     defaults.update(overrides)
     return Config(**defaults)  # type: ignore[arg-type]
@@ -112,19 +101,6 @@ def test_build_agent_without_telegram(mem_fs: dict[str, str]) -> None:
     config.telegram_chat_id = "12345"
     agent = _build_agent(config)
     assert agent is not None
-
-
-def test_build_agent_hands_agent_tools_to_agent(mem_fs: dict[str, str]) -> None:
-    """``_build_agent`` threads the introspection registry into ``MaestroAgent``.
-
-    The agent receives the same ``{"registry": ...}`` dict the executor got, so
-    ``_build_contemplation_session_options`` can grant the bounded reflection
-    surface behind the flag (proposal 132)."""
-    agent = _build_agent(_make_config())
-    assert agent._agent_tools is not None
-    assert "registry" in agent._agent_tools
-    # The very same object the executor received — one registry, not a copy.
-    assert agent._agent_tools is agent.executor._agent_tools
 
 
 def test_build_cost_sample_backend_jsonl_when_flag_off(
@@ -181,33 +157,6 @@ def test_build_deed_ledger_backend_sqlite_when_flag_on(
     mock_store.assert_called_once_with(FAKE_DIR / "state.db")
 
 
-def test_build_conscious_episode_backend_jsonl_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """The default (flag-off) conscious-episode backend is the JSONL store."""
-    from maestro.conscious_workspace import JsonlConsciousEpisodeLedger
-
-    backend = _build_conscious_episode_backend(_make_config())
-    assert isinstance(backend, JsonlConsciousEpisodeLedger)
-
-
-@patch("maestro.cli.StateStore")
-def test_build_conscious_episode_backend_sqlite_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With ``sqlite_state_enabled`` on the backend is the SQLite ledger.
-
-    ``StateStore`` is patched so no real ``sqlite3.connect`` against the fake
-    ``memory_dir`` occurs — only the flag-driven class selection is asserted.
-    """
-    from maestro.state_store import SqliteConsciousEpisodeLedger
-
-    config = _make_config(sqlite_state_enabled=True)
-    backend = _build_conscious_episode_backend(config)
-    assert isinstance(backend, SqliteConsciousEpisodeLedger)
-    mock_store.assert_called_once_with(FAKE_DIR / "state.db")
-
-
 def test_build_gate_activation_backend_jsonl_when_flag_off(
     mem_fs: dict[str, str],
 ) -> None:
@@ -232,64 +181,6 @@ def test_build_gate_activation_backend_sqlite_when_flag_on(
     config = _make_config(sqlite_state_enabled=True)
     backend = _build_gate_activation_backend(config)
     assert isinstance(backend, SqliteGateActivationLedger)
-    mock_store.assert_called_once_with(FAKE_DIR / "state.db")
-
-
-def test_build_prediction_backend_jsonl_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """The default (flag-off) prediction backend is the JSONL store."""
-    from maestro.audit_checks_calibration import (
-        JsonlPredictionLedger,
-    )
-
-    backend = _build_prediction_backend(_make_config())
-    assert isinstance(backend, JsonlPredictionLedger)
-
-
-@patch("maestro.cli.StateStore")
-def test_build_prediction_backend_sqlite_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With ``sqlite_state_enabled`` on the backend is the SQLite prediction ledger.
-
-    ``StateStore`` is patched so no real ``sqlite3.connect`` against the fake
-    ``memory_dir`` occurs — only the flag-driven class selection is asserted.
-    """
-    from maestro.state_store import SqlitePredictionLedger
-
-    config = _make_config(sqlite_state_enabled=True)
-    backend = _build_prediction_backend(config)
-    assert isinstance(backend, SqlitePredictionLedger)
-    mock_store.assert_called_once_with(FAKE_DIR / "state.db")
-
-
-def test_build_premise_backend_jsonl_when_flag_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """The default (flag-off) premise backend is the JSONL store."""
-    from maestro.audit_checks_calibration import (
-        JsonlPremiseLedger,
-    )
-
-    backend = _build_premise_backend(_make_config())
-    assert isinstance(backend, JsonlPremiseLedger)
-
-
-@patch("maestro.cli.StateStore")
-def test_build_premise_backend_sqlite_when_flag_on(
-    mock_store: MagicMock, mem_fs: dict[str, str],
-) -> None:
-    """With ``sqlite_state_enabled`` on the backend is the SQLite premise ledger.
-
-    ``StateStore`` is patched so no real ``sqlite3.connect`` against the fake
-    ``memory_dir`` occurs — only the flag-driven class selection is asserted.
-    """
-    from maestro.state_store import SqlitePremiseLedger
-
-    config = _make_config(sqlite_state_enabled=True)
-    backend = _build_premise_backend(config)
-    assert isinstance(backend, SqlitePremiseLedger)
     mock_store.assert_called_once_with(FAKE_DIR / "state.db")
 
 
@@ -552,7 +443,7 @@ def test_build_agent_without_telegram_suppresses_warning_by_default(
 ) -> None:
     """Without warn_if_null, the notifier-disabled warning is suppressed (#204).
 
-    Non-loop commands (run/contemplate/evolve/serve) build the agent with the
+    Non-loop commands (run/evolve/serve) build the agent with the
     default warn_if_null=False; the dedicated notifier warning is irrelevant
     noise for them and must not fire.
     """
@@ -795,25 +686,6 @@ async def test_mcp_serve_advertises_registry_tools(mem_fs: dict[str, str]) -> No
     assert advertised, "the journal server must advertise at least one tool"
 
 
-@pytest.mark.asyncio
-async def test_mcp_serve_registry_threads_real_conscious_backend(
-    mem_fs: dict[str, str],
-) -> None:
-    """The _mcp-serve registry wires a real conscious-episode backend, not None.
-
-    Invoking ``read_conscious_moment`` over the (empty) JSONL ledger returns the
-    not-recorded message — never the not-configured message a ``None`` backend
-    would yield — so the production wiring is proven to thread a real backend.
-    """
-    registry = _build_mcp_serve_registry(_make_config())
-    read_tool = next(
-        t for t in registry["self_awareness"]
-        if t.name == "read_conscious_moment"
-    )
-    result = await read_tool.handler({})
-    assert result["text"] == "No conscious moment has been recorded yet."
-
-
 def test_run_mcp_serve_unknown_server_exits_nonzero(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -874,44 +746,6 @@ def test_main_dispatches_mcp_serve_after_config_load(
     assert exc.value.code == 0
     mock_serve.assert_called_once_with("journal", config)
     mock_provider.assert_not_called()
-
-
-def test_quiet_http_client_loggers_raises_httpx_and_httpcore_to_warning() -> None:
-    """httpx logs request URLs at INFO; a Telegram URL carries the bot token."""
-    from maestro.cli import quiet_http_client_loggers
-
-    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore")]
-    saved = [logger.level for logger in loggers]
-    try:
-        for logger in loggers:
-            logger.setLevel(logging.DEBUG)
-        quiet_http_client_loggers()
-        assert loggers[0].level == logging.WARNING
-        assert loggers[1].level == logging.WARNING
-        assert not loggers[0].isEnabledFor(logging.INFO)
-    finally:
-        for logger, level in zip(loggers, saved, strict=True):
-            logger.setLevel(level)
-
-
-@pytest.mark.parametrize("verbose", [False, True])
-def test_main_quiets_http_client_loggers(
-    mem_fs: dict[str, str], verbose: bool,
-) -> None:
-    """main() quiets the HTTP client loggers under both root log levels."""
-    from maestro.cli import main
-
-    argv = ["maestro", MCP_SERVE_SUBCOMMAND, "journal"]
-    if verbose:
-        argv.insert(1, "--verbose")
-    with patch("sys.argv", argv), \
-         patch("maestro.cli.Config.from_env", return_value=_make_config()), \
-         patch("maestro.cli.run_mcp_serve", return_value=0), \
-         patch("maestro.cli.quiet_http_client_loggers") as mock_quiet, \
-         pytest.raises(SystemExit):
-        main()
-
-    mock_quiet.assert_called_once_with()
 
 
 # ── cmd_status ──────────────────────────────────────────────────────
@@ -1089,107 +923,6 @@ def test_show_plan_registered_in_handlers() -> None:
     """The show-plan subcommand is wired into the parser and handler map."""
     with patch.object(sys, "argv", ["maestro", "show-plan", "plan-abc-123"]), \
             patch("maestro.cli.cmd_show_plan") as mock_handler, \
-            patch("maestro.cli.Config.from_env", return_value=_make_config()):
-        from maestro.cli import main
-        main()
-    mock_handler.assert_called_once()
-
-
-# ── cmd_list_limitations ────────────────────────────────────────────
-
-
-def test_cmd_list_limitations_empty_state(mem_fs: dict[str, str]) -> None:
-    """With no limitations recorded, an explicit message prints, exit 0."""
-    config = _make_config()
-    config.ensure_dirs()
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-    model.limitations_known = []
-    consciousness.save_self_model(model)
-
-    args = argparse.Namespace(json=False)
-    output = capture_stdout(cmd_list_limitations, args, config)
-
-    assert "No limitations recorded." in output
-
-
-def test_cmd_list_limitations_mirror_flags(mem_fs: dict[str, str]) -> None:
-    """Each limitation is flagged mirrored/unmirrored by open-question presence."""
-    config = _make_config()
-    config.ensure_dirs()
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-    model.limitations_known = ["Cannot fly", "Cannot swim"]
-    # Only the first limitation has a mirrored [limitation] open question.
-    model.open_questions = ["[limitation] Cannot fly"]
-    consciousness.save_self_model(model)
-
-    args = argparse.Namespace(json=False)
-    output = capture_stdout(cmd_list_limitations, args, config)
-
-    assert "[mirrored] Cannot fly" in output
-    assert "-> [limitation] Cannot fly" in output
-    assert "[unmirrored] Cannot swim" in output
-
-
-def test_cmd_list_limitations_json_round_trip(mem_fs: dict[str, str]) -> None:
-    """--json emits a parseable array with the mirror status per entry."""
-    config = _make_config()
-    config.ensure_dirs()
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-    model.limitations_known = ["Cannot fly", "Cannot swim"]
-    model.open_questions = ["[limitation] Cannot fly"]
-    consciousness.save_self_model(model)
-
-    args = argparse.Namespace(json=True)
-    output = capture_stdout(cmd_list_limitations, args, config)
-
-    payload = json.loads(output)
-    assert payload == [
-        {
-            "limitation": "Cannot fly",
-            "mirrored": True,
-            "open_question": "[limitation] Cannot fly",
-        },
-        {
-            "limitation": "Cannot swim",
-            "mirrored": False,
-            "open_question": None,
-        },
-    ]
-
-
-def test_cmd_list_limitations_skips_non_string_and_blank(
-    mem_fs: dict[str, str],
-) -> None:
-    """Non-string and blank/whitespace limitation entries are skipped."""
-    config = _make_config()
-    config.ensure_dirs()
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-    # Bypass load-time coercion by injecting mixed entries directly; the
-    # handler must defensively skip the non-string and whitespace-only rows.
-    model.limitations_known = [123, "   ", "Cannot fly"]  # type: ignore[list-item]
-    model.open_questions = []
-    consciousness.save_self_model(model)
-    # save_self_model filters non-strings on load; re-inject post-save so the
-    # handler itself exercises the skip branches.
-    reloaded = consciousness.load_self_model()
-    reloaded.limitations_known = [123, "   ", "Cannot fly"]  # type: ignore[list-item]
-
-    with patch.object(Consciousness, "load_self_model", return_value=reloaded):
-        args = argparse.Namespace(json=False)
-        output = capture_stdout(cmd_list_limitations, args, config)
-
-    assert "[unmirrored] Cannot fly" in output
-    assert "123" not in output
-
-
-def test_list_limitations_registered_in_handlers() -> None:
-    """The list-limitations subcommand is wired into parser and handler map."""
-    with patch.object(sys, "argv", ["maestro", "list-limitations"]), \
-            patch("maestro.cli.cmd_list_limitations") as mock_handler, \
             patch("maestro.cli.Config.from_env", return_value=_make_config()):
         from maestro.cli import main
         main()
@@ -1434,28 +1167,23 @@ def test_main_dispatches_resume_task(mem_fs: dict[str, str]) -> None:
     mock_asyncio.run.assert_called_once()
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_main_wires_enforced_tool_surface(
-    mem_fs: dict[str, str], enabled: bool,
-) -> None:
-    """main() hands the seam the config iff the proposal-142 flag is on."""
+def test_main_wires_tool_surface_config(mem_fs: dict[str, str]) -> None:
+    """main() always hands the seam the config (proposal 161 step 4)."""
     from maestro.cli import main
 
     config = _make_config()
-    config.sdk_enforced_tool_surface_enabled = enabled
-    expected = config if enabled else None
     with patch("sys.argv", ["maestro", "resume-task", "task-abc"]), \
          patch("maestro.cli.Config.from_env", return_value=config), \
          patch("maestro.cli.configure_provider"), \
          patch("maestro.cli._build_agent", return_value=MagicMock()), \
-         patch("maestro.sdk.configure_enforced_tool_surface") as configure, \
+         patch("maestro.sdk.configure_tool_surface_config") as configure, \
          patch("maestro.cli.asyncio") as mock_asyncio:
         mock_asyncio.run.return_value = MagicMock(
             outcome="success", duration_secs=1.0, errors=[], result_summary="ok",
         )
         capture_stdout(main)
 
-    configure.assert_called_once_with(expected)
+    configure.assert_called_once_with(config)
 
 
 def test_cmd_resume_task_surfaces_missing_checkpoint() -> None:
@@ -1489,24 +1217,6 @@ def test_cmd_resume_task_prints_errors() -> None:
     assert "boom" in output
 
 
-# ── cmd_contemplate ─────────────────────────────────────────────────
-
-
-def test_cmd_contemplate(mem_fs: dict[str, str]) -> None:
-    config = _make_config()
-
-    with patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_q:
-        mock_q.side_effect = [
-            MockQueryResult(response="I think therefore I am"),
-            MockQueryResult(response=json.dumps({"values": ["truth"]})),
-        ]
-        args = argparse.Namespace()
-        output = capture_stdout(cmd_contemplate, args, config)
-
-    assert "I think therefore I am" in output
-    assert mock_q.call_count == 2  # introspect + update_self_model
-
-
 # ── cmd_evolve ──────────────────────────────────────────────────────
 
 
@@ -1523,8 +1233,7 @@ def test_cmd_evolve(mem_fs: dict[str, str]) -> None:
         "expected_impact": "Y",
     })
 
-    with patch("maestro.consciousness.query", new_callable=AsyncMock) as mock_c, \
-         patch("maestro.evolution.query", new_callable=AsyncMock) as mock_e, \
+    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_e, \
          patch("maestro.evolution.subprocess.run") as mock_sub:
         mock_e.side_effect = [MockQueryResult(response=plan_json)]
         # self_review subprocess calls (ruff, mypy, pytest)
@@ -1536,7 +1245,6 @@ def test_cmd_evolve(mem_fs: dict[str, str]) -> None:
         output = capture_stdout(cmd_evolve, args, config)
 
     assert "complete" in output.lower()
-    assert mock_c.call_count == 0  # stage assessment deleted (proposal 149)
     # No GitHub repo means no gap issue to fuel evolve (proposal 155 step 4):
     # the run completes with no priced call and no gate subprocess.
     assert mock_e.call_count == 0
@@ -1818,6 +1526,96 @@ def test_cmd_loop_smoke_flag_forwarded_to_run_loop(
     assert "smoke iteration" in output.lower()
 
 
+def test_cmd_loop_smoke_rate_limited_exits_75_with_marker(
+    capsys,  # type: ignore[no-untyped-def]
+) -> None:
+    """A rate-limited smoke prints the inconclusive marker and exits 75."""
+    from maestro.agent import SmokeRateLimited
+    from maestro.cli import SMOKE_INCONCLUSIVE_EXIT_CODE, cmd_loop
+
+    args = argparse.Namespace(
+        interval=60, max_iters=1, evolve_every=5,
+        task_every=3, dream_every=10, smoke=True,
+    )
+    config = Config(memory_dir=Path("/fake"), workspace=Path("/fake"))
+
+    with patch("maestro.cli._build_agent") as mock_build, \
+         patch("maestro.agent.write_heartbeat"):
+        mock_agent = MagicMock()
+        mock_agent.run_loop = AsyncMock(return_value=True)
+        mock_agent.smoke_rate_limited = SmokeRateLimited(resets_at=1743890400)
+        mock_build.return_value = mock_agent
+
+        with pytest.raises(SystemExit) as exc_info:
+            cmd_loop(args, config)
+
+    assert exc_info.value.code == 75
+    assert SMOKE_INCONCLUSIVE_EXIT_CODE == 75
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        "MAESTRO_SMOKE_OUTCOME=inconclusive reason=rate_limited "
+        "resets_at=1743890400"
+    ) in lines
+
+
+def test_cmd_loop_smoke_without_rate_limit_exits_normally(
+    capsys,  # type: ignore[no-untyped-def]
+) -> None:
+    """A smoke run that was not rate-limited returns and prints no marker."""
+    from maestro.cli import cmd_loop
+
+    args = argparse.Namespace(
+        interval=60, max_iters=1, evolve_every=5,
+        task_every=3, dream_every=10, smoke=True,
+    )
+    config = Config(memory_dir=Path("/fake"), workspace=Path("/fake"))
+
+    with patch("maestro.cli._build_agent") as mock_build, \
+         patch("maestro.agent.write_heartbeat"):
+        mock_agent = MagicMock()
+        mock_agent.run_loop = AsyncMock(return_value=True)
+        mock_agent.smoke_rate_limited = None
+        mock_build.return_value = mock_agent
+
+        cmd_loop(args, config)
+
+    assert "MAESTRO_SMOKE_OUTCOME" not in capsys.readouterr().out
+
+
+def test_cmd_loop_non_smoke_ignores_rate_limited_record(
+    capsys,  # type: ignore[no-untyped-def]
+) -> None:
+    """Outside smoke the inconclusive record never turns into an exit code."""
+    from maestro.agent import SmokeRateLimited
+    from maestro.cli import cmd_loop
+
+    args = argparse.Namespace(
+        interval=60, max_iters=1, evolve_every=5,
+        task_every=3, dream_every=10, smoke=False,
+    )
+    config = Config(memory_dir=Path("/fake"), workspace=Path("/fake"))
+
+    with patch("maestro.cli._build_agent") as mock_build, \
+         patch("maestro.agent.write_heartbeat"):
+        mock_agent = MagicMock()
+        mock_agent.run_loop = AsyncMock(return_value=True)
+        mock_agent.smoke_rate_limited = SmokeRateLimited(resets_at=None)
+        mock_build.return_value = mock_agent
+
+        cmd_loop(args, config)
+
+    assert "MAESTRO_SMOKE_OUTCOME" not in capsys.readouterr().out
+
+
+def test_format_smoke_inconclusive_marker_unknown_reset() -> None:
+    """An unknown reset renders as the literal ``unknown``."""
+    from maestro.cli import format_smoke_inconclusive_marker
+
+    assert format_smoke_inconclusive_marker(None) == (
+        "MAESTRO_SMOKE_OUTCOME=inconclusive reason=rate_limited resets_at=unknown"
+    )
+
+
 def test_cmd_loop_passes_warn_if_null_to_build_agent() -> None:
     """cmd_loop is the sole caller that opts into the notifier-disabled
     warning, so it must build the agent with warn_if_null=True (#204)."""
@@ -1939,7 +1737,7 @@ def test_cmd_loop_writes_heartbeat_before_build_agent() -> None:
 
     mock_write.assert_called_once_with(config.memory_dir)
     mock_build.assert_called_once_with(
-        config, smoke=False, check_publication_scope=True, warn_if_null=True,
+        config, warn_if_null=True,
     )
     assert call_order == ["write_heartbeat", "_build_agent"], (
         f"Expected write_heartbeat to run before _build_agent, got {call_order}"
@@ -2114,7 +1912,7 @@ def test_cmd_preflight_success(
     assert "Preflight checks passed" in output
     assert "config: ok" in output
     assert "imports: ok" in output
-    assert "self_model: evolutions=0" in output
+    assert "loop_state: evolutions=0" in output
     assert "secrets: ok" in output
 
 
@@ -2123,10 +1921,9 @@ def test_cmd_preflight_with_existing_state(mem_fs: dict[str, str]) -> None:
     config = _make_config()
     config.ensure_dirs()
 
-    consciousness = Consciousness(config.memory_dir)
-    model = consciousness.load_self_model()
-    model.evolution_count = 3
-    consciousness.save_self_model(model)
+    LoopStateStore(config.memory_dir).mutate(
+        lambda s: setattr(s, "evolution_count", 3),
+    )
 
     journal = Journal(config.memory_dir)
     journal.write_thought(
@@ -2137,7 +1934,7 @@ def test_cmd_preflight_with_existing_state(mem_fs: dict[str, str]) -> None:
 
     args = argparse.Namespace()
     output = capture_stdout(cmd_preflight, args, config)
-    assert "self_model: evolutions=3" in output
+    assert "loop_state: evolutions=3" in output
     assert "1 entries" in output
 
 
@@ -2334,8 +2131,8 @@ def _sibling_finder(
 _SIBLINGS_RESOLVED: dict[str, str | None] = {
     "maestro_sdk": "/site-packages/maestro_sdk/__init__.py",
     "maestro_sdk.mcp_config": "/site-packages/maestro_sdk/mcp_config.py",
-    "maestro_review": "/site-packages/maestro_review/__init__.py",
-    "maestro_review.review": "/site-packages/maestro_review/review.py",
+    "answerable": "/site-packages/answerable/__init__.py",
+    "answerable.review": "/site-packages/answerable/review.py",
 }
 
 
@@ -2390,33 +2187,6 @@ def test_preflight_fails_when_maestro_sdk_entirely_absent(
     assert excinfo.value.code != 0
     output = buf.getvalue()
     assert 'pip install -e "maestro_sdk/"' in output
-
-
-def test_preflight_fails_when_maestro_review_is_absent(
-    mem_fs: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The check now covers *every* declared sibling, not just ``maestro_sdk``.
-
-    Routing through ``probe_provisioning`` widened the startup gate from the one
-    hard-coded submodule to the owner's whole ``_SIBLINGS`` registry, so a missing
-    ``maestro_review`` — which the old inline probe never looked at — now fails
-    startup too, naming its own repair.
-    """
-    resolved = {
-        k: v for k, v in _SIBLINGS_RESOLVED.items()
-        if not k.startswith("maestro_review")
-    }
-    _sibling_finder(monkeypatch, resolved)
-
-    config = _make_config()
-    args = argparse.Namespace()
-    buf = io.StringIO()
-    with redirect_stdout(buf), pytest.raises(SystemExit) as excinfo:
-        cmd_preflight(args, config)
-    assert excinfo.value.code != 0
-    output = buf.getvalue()
-    assert "maestro_review" in output
-    assert 'pip install -e "maestro_review/"' in output
 
 
 def test_preflight_succeeds_when_every_sibling_submodule_resolves(
@@ -2751,7 +2521,7 @@ def test_main_configures_phase_providers_from_config(mem_fs: dict[str, str]) -> 
     from maestro.cli import main
 
     config = Config(
-        sdk_phase_providers={"contemplation": "cli_paced"},
+        sdk_phase_providers={"evolution": "cli_paced"},
         enable_session_reuse=True,
     )
     with patch("sys.argv", ["maestro", "status"]), \
@@ -2764,7 +2534,7 @@ def test_main_configures_phase_providers_from_config(mem_fs: dict[str, str]) -> 
          patch("maestro.cli.configure_phase_providers") as mock_phase:
         main()
 
-    mock_phase.assert_called_once_with({"contemplation": "cli_paced"})
+    mock_phase.assert_called_once_with({"evolution": "cli_paced"})
 
 
 def test_main_validates_action_gate_coverage(mem_fs: dict[str, str]) -> None:
@@ -2883,7 +2653,7 @@ def test_main_configures_cli_paced_from_phase_override(mem_fs: dict[str, str]) -
 
     config = Config(
         sdk_provider="anthropic",
-        sdk_phase_providers={"artifact_review": "cli_paced"},
+        sdk_phase_providers={"rejection": "cli_paced"},
     )
     with patch("sys.argv", ["maestro", "status"]), \
          patch("maestro.cli.Config.from_env", return_value=config), \
@@ -2933,49 +2703,6 @@ def test_main_sets_up_file_logging_for_run(mem_fs: dict[str, str]) -> None:
     assert kwargs["maxBytes"] == config.log_max_bytes
     assert kwargs["backupCount"] == config.log_backup_count
     assert kwargs["encoding"] == "utf-8"
-
-
-def _doa_cli_plan(
-    plan_id: str,
-    status: str = "obsolete",
-    obsolete_reason: str | None = None,
-    source_task_id: str | None = None,
-    parent_plan_id: str | None = None,
-    created_at: str = "2026-01-01T00:00:00Z",
-) -> EvolutionPlan:
-    """Build an EvolutionPlan carrying the fields the DOA reader reads."""
-    return EvolutionPlan(
-        plan_id=plan_id,
-        title="Add a widget",
-        category="capability",
-        rationale="r",
-        proposed_changes=["x"],
-        files_affected=["maestro/x.py"],
-        expected_impact="none",
-        status=status,  # type: ignore[arg-type]
-        source_task_id=source_task_id,
-        obsolete_reason=obsolete_reason,
-        parent_plan_id=parent_plan_id,
-        created_at=created_at,
-    )
-
-
-# ---------------------------------------------------------------------------
-# cmd_measure_rejection_classes (proposal 136)
-# ---------------------------------------------------------------------------
-
-
-def _rejection(plan_id: str, reason: str, category: str = "other") -> RejectionRecord:
-    """Build a RejectionRecord carrying the fields the class reader reads."""
-    return RejectionRecord(
-        plan_id=plan_id,
-        title="t",
-        category="capability",
-        priority="medium",
-        rejection_reason=reason,
-        timestamp="2026-01-01T00:00:00Z",
-        rejection_category=category,  # type: ignore[arg-type]
-    )
 
 
 def _make_cli_version(**overrides: object) -> VersionRecord:
@@ -3065,45 +2792,6 @@ def test_every_build_agent_handler_gets_sdk_configuration() -> None:
     for handler in agent_handlers:
         assert handler in command_of
         assert command_of[handler] in _SDK_RUNNING_COMMANDS
-
-
-def test_measure_claim_grounding_buckets_each_status() -> None:
-    """Every live claim lands in exactly one bucket; a non-string claim is skipped.
-
-    resolved / wrong_polarity / unresolvable count by their persisted status; a
-    claim whose citation is 'absent', carries an unrecognised status, or was never
-    cited folds into 'absent' (no resolving evidence), so the four buckets always
-    partition the string-claim total.
-    """
-    model = SelfModel()
-    model.capabilities_known = [
-        "resolved claim",
-        "wrong polarity claim",
-        "unparseable claim",
-        "absent anchor claim",
-        "never cited claim",
-        "unknown status claim",
-        123,  # non-string: skipped, not counted  # type: ignore[list-item]
-    ]
-    model.claim_evidence = {
-        claim_key("resolved claim"): {"status": "resolved"},
-        claim_key("wrong polarity claim"): {"status": "wrong_polarity"},
-        claim_key("unparseable claim"): {"status": "unresolvable"},
-        claim_key("absent anchor claim"): {"status": "absent"},
-        claim_key("unknown status claim"): {"status": "banana"},
-        # "never cited claim" has no entry at all.
-    }
-
-    counts = _measure_claim_grounding(model)
-
-    assert counts == {
-        "total": 6,
-        "resolved": 1,
-        "wrong_polarity": 1,
-        "unresolvable": 1,
-        # "absent anchor" + "never cited" + "unknown status" all read as absent.
-        "absent": 3,
-    }
 
 
 _FuncNode = ast.FunctionDef | ast.AsyncFunctionDef

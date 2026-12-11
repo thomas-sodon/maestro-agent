@@ -32,10 +32,26 @@ def test_preflight_smoke_test_is_timeout_wrapped() -> None:
     )
 
 
+def _statement_containing(marker: str, text: str) -> str:
+    """Return the (backslash-continued) shell statement whose text contains marker."""
+    lines = text.splitlines()
+    hit = next(i for i, line in enumerate(lines) if marker in line)
+    start = hit
+    while start > 0 and lines[start - 1].rstrip().endswith("\\"):
+        start -= 1
+    return "\n".join(lines[start:hit + 1])
+
+
 def test_single_iteration_smoke_test_is_timeout_wrapped() -> None:
-    """Issue #178: single-iteration smoke test must be wrapped with `timeout`."""
+    """Issue #178: single-iteration smoke test must be wrapped with `timeout`.
+
+    The smoke is no longer an `if !` block (its rc is captured for the three-way
+    pass / fail / inconclusive classification), so the statement that runs
+    `loop loop --smoke` is located directly.
+    """
     text = _SCRIPT.read_text(encoding="utf-8")
-    pipeline = _pipeline_containing("loop loop --smoke", text)
+    pipeline = _statement_containing("loop loop --smoke", text)
+    assert pipeline.lstrip().startswith("timeout "), pipeline
     assert "timeout" in pipeline, (
         "single-iteration smoke test is not wrapped with `timeout` — a hung "
         "container would tie up the self-hosted deploy runner indefinitely"

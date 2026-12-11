@@ -28,16 +28,25 @@ rollup string a caller already holds back into the
 persisted readiness snapshot carries — the expander
 :func:`owed_act_from_readiness_snapshot` reads through to derive the owed act
 from an already-persisted ``pr_readiness_snapshot`` with no host call at all.
+
+:func:`read_open_pr_owed_acts` is the one reader that walks every open own PR
+and returns its owed act, shared by ``maestro pr-owed-act`` and the
+``operational_review`` evidence pack. Its host and git seams and the thread
+counter are injected, so this module still imports no I/O.
 """
 
 from __future__ import annotations
 
 import enum
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from typing import TYPE_CHECKING
 
 from maestro import ci_diagnosis, pr_facts, remediation_tracker
 from maestro.ci_diagnosis import CheckRun
+
+if TYPE_CHECKING:
+    from maestro.vcs import CodeHost, VCSClient
 
 
 class OwedAct(enum.Enum):
@@ -303,7 +312,6 @@ def owed_act_from_readiness_snapshot(
     host call, no merge-oracle call, no SDK call.
 
     The fields are read **defensively**, in the tolerant style of
-    :func:`~maestro.remediation_tracker._blocker_class_from_snapshot` and
     :func:`~maestro.remediation_tracker._readiness_int`, so a malformed or
     partial record never invents a blocker it cannot prove:
 
@@ -368,3 +376,63 @@ def _snapshot_int(snapshot: Mapping[str, object], key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
     return max(value, 0)
+
+
+def read_open_pr_owed_acts(
+    code_host: CodeHost,
+    vcs: VCSClient,
+    settled: AbstractSet[int],
+    *,
+    tend_catch_up: bool,
+    count_threads: Callable[[CodeHost, int], int],
+) -> list[tuple[int, str, OwedAct]]:
+    """Return ``(pr_number, head_ref, act)`` for every open, unsettled own PR.
+
+    Sorted by PR number. The open-PR listing is read ``strict=True``, so a
+    failed listing raises :class:`~maestro.vcs.VCSError` rather than reading
+    as "no open own PRs" (#4387). A settled PR is skipped before any per-PR
+    read. Each PR's ``commits_behind`` is measured from local git through
+    :func:`~maestro.pr_facts.observe_pr_staleness` rather than trusted from
+    the host ``mergeStateStatus`` proxy; the blocker comes from
+    :func:`derive_owed_act_blocker` (the derivation the tend walk shares), and
+    *count_threads* supplies the unresolved review-thread count that promotes
+    a thread-blocked green PR to ``CODE_OWED``. Pure read: no push / merge /
+    ready / open seam and no merge-oracle call path.
+    """
+    states = code_host.get_open_evolution_pr_states(
+        "maestro/evolve/", strict=True,
+    )
+    out: list[tuple[int, str, OwedAct]] = []
+    for head_ref, state in sorted(states.items(), key=lambda kv: kv[1].number):
+        if state.number in settled:
+            continue
+        conclusion = code_host.get_pr_check_conclusion(state.number)
+        staleness = pr_facts.observe_pr_staleness(
+            head_ref,
+            commits_behind_fn=lambda b: vcs.commits_ahead_behind(
+                f"origin/{b}", "origin/main",
+            )[1],
+            merge_clean_fn=lambda b: not vcs.merge_tree_conflicts(
+                "origin/main", f"origin/{b}",
+            ),
+            base_sha_fn=lambda: vcs.rev_parse("origin/main"),
+        )
+        blocker = derive_owed_act_blocker(
+            commits_behind=staleness.commits_behind,
+            check_conclusion=conclusion,
+            merge_state_status=state.merge_state_status,
+            mergeable=state.mergeable,
+            cleanly_mergeable=staleness.cleanly_mergeable,
+            tend_catch_up=tend_catch_up,
+        )
+        act = classify_pr_owed_act(
+            state.number,
+            blocker=blocker,
+            check_runs=check_runs_from_conclusion(conclusion),
+            settled_pr_numbers=settled,
+            unresolved_threads=count_threads(code_host, state.number),
+        )
+        # Settled PRs, the sole case where classify returns None, were skipped.
+        assert act is not None
+        out.append((state.number, head_ref, act))
+    return out

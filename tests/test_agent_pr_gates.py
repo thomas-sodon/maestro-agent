@@ -20,8 +20,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import PrRemediationController
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import TaskRecord
 from maestro.pr_remediation_state import (
     Marker,

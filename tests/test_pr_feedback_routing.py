@@ -1,7 +1,7 @@
 """Tests for PR feedback → ``pending_pr_requests`` routing.
 
 Covers the bridge between ``tend_evolution_prs`` (which detects PRs needing
-LLM judgment) and ``SelfModel.pending_pr_requests`` (the FIFO that
+LLM judgment) and ``LoopState.pending_pr_requests`` (the FIFO that
 ``_run_task_phase`` drains for remediation work). Three categories share
 the FIFO: CHANGES_REQUESTED PRs, mechanical conflicts, and post-main-merge
 quality-gate breakage. Each queued entry is a multi-section Markdown
@@ -21,12 +21,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.evolution_tend import TendPRsResult
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import EvolutionPlan
 from maestro.pr_facts import MergeTruth
 from maestro.pr_ledger import PRLedger
 from maestro.remediation_tracker import record_preflight_pass
+from tests.test_loop_state_helpers import save_loop_state
 
 
 def _plant_plan(
@@ -69,20 +70,17 @@ def test_no_pr_feedback_leaves_state_empty(
     agent = make_agent()
     result = TendPRsResult()
     agent._route_pr_feedback_to_pending_requests(result)
-    model = agent.consciousness.load_self_model()
-    assert model.pending_pr_requests == []
-    assert model.next_task_directive is None
+    assert agent.loop_state.load().pending_pr_requests == []
 
 
-def test_existing_directive_untouched(
+def test_routing_leaves_self_model_untouched(
     make_agent: Any, mem_fs: dict[str, str],
 ) -> None:
-    """PR-tend must not write or clear ``next_task_directive``."""
+    """PR-tend routes into the PR queue and never writes the self-model."""
     agent = make_agent()
     _plant_plan(agent, plan_id="ep7")
-    existing = "Do something else first"
     model = agent.consciousness.load_self_model()
-    model.next_task_directive = existing
+    model.open_questions = ["Do something else first"]
     agent.consciousness.save_self_model(model)
 
     result = TendPRsResult(
@@ -94,9 +92,10 @@ def test_existing_directive_untouched(
     agent._route_pr_feedback_to_pending_requests(result)
 
     model = agent.consciousness.load_self_model()
-    assert model.next_task_directive == existing
-    assert len(model.pending_pr_requests) == 1
-    entry = model.pending_pr_requests[0]
+    assert model.open_questions == ["Do something else first"]
+    queue = agent.loop_state.load().pending_pr_requests
+    assert len(queue) == 1
+    entry = queue[0]
     assert entry.directive.startswith("Remediate PR #7: Refactor planner")
 
 
@@ -112,7 +111,7 @@ def test_rich_goal_has_all_section_headers(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     idx_problem = goal.index("## Problem")
     idx_plan = goal.index("## Original Evolution Plan")
     idx_pr = goal.index("## Original PR Description")
@@ -142,7 +141,7 @@ def test_rich_goal_includes_plan_rationale_and_acceptance(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "Planner is brittle under nested deps." in goal
     assert "- Add ToposortHelper" in goal
     assert "- Inline Planner._build" in goal
@@ -165,7 +164,7 @@ def test_rich_goal_includes_pr_body_verbatim(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert body in goal
 
 
@@ -183,7 +182,7 @@ def test_rich_goal_falls_back_when_plan_archived(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "## Original Evolution Plan" in goal
     assert "EvolutionPlan archived" in goal
     assert "pr body" in goal
@@ -202,7 +201,7 @@ def test_rich_goal_empty_pr_body_uses_literal(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "(none — PR was opened without a body)" in goal
 
 
@@ -226,7 +225,7 @@ def test_rich_goal_empty_lists_omit_sub_bullets(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "Proposed changes:" not in goal
     assert "Files affected:" not in goal
     assert "Acceptance criteria:" not in goal
@@ -243,7 +242,7 @@ def test_problem_section_review_feedback(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "reviewer requested changes" in goal
     assert "gh pr view 42 --comments" in goal
 
@@ -260,7 +259,7 @@ def test_problem_section_merge_conflict(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     # The routing/dedup marker substring must survive verbatim.
     assert "conflicts with origin/main" in goal
     assert "a.py, b.py" in goal
@@ -283,7 +282,7 @@ def test_problem_section_quality_gates(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "quality gates failed: mypy, tests failed" in goal
     assert "do not skip or weaken any gate" in goal
 
@@ -305,7 +304,7 @@ def test_tend_skips_preflight_passed_pr(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert model.pending_pr_requests == []
 
 
@@ -325,7 +324,7 @@ def test_tend_routes_when_head_advanced_past_preflight_pass(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert len(model.pending_pr_requests) == 1
 
 
@@ -338,7 +337,7 @@ def test_conflict_empty_files_uses_fallback_hint(
         conflicts_routed=[(4, "PR", [], "ep4", "body", "url", _head("ep4"))],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "probe could not enumerate" in goal
 
 
@@ -354,7 +353,7 @@ def test_remediation_guidance_has_branch_hint(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "Branch: maestro/evolve/ep42" in goal
     assert "PR URL: https://github.com/x/y/pull/42" in goal
     assert "acceptance criteria above remain the success contract" in goal
@@ -376,7 +375,7 @@ def test_multiple_categories_for_same_pr_merge_into_one_entry(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     goal = queue[0].directive
     assert "reviewer requested changes" in goal
@@ -399,7 +398,7 @@ def test_multiple_prs_sorted_ascending(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert queue[0].directive.startswith("Remediate PR #10:")
     assert queue[1].directive.startswith("Remediate PR #20:")
     assert queue[2].directive.startswith("Remediate PR #30:")
@@ -418,7 +417,7 @@ def test_per_pr_dedup_skips_duplicates_across_tend_cycles(
     )
     agent._route_pr_feedback_to_pending_requests(result)
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
 
 
@@ -443,7 +442,7 @@ def test_per_pr_dedup_no_false_positive_on_digit_prefix(
             ],
         ),
     )
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 2
     assert queue[0].directive.startswith("Remediate PR #420:")
     assert queue[1].directive.startswith("Remediate PR #42:")
@@ -470,7 +469,7 @@ def test_per_pr_dedup_across_categories(
             ],
         ),
     )
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     assert queue[0].directive.startswith("Remediate PR #17:")
 
@@ -492,7 +491,7 @@ def test_rich_goal_is_not_truncated_on_save(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert len(reloaded.pending_pr_requests) == 1
     goal = reloaded.pending_pr_requests[0].directive
     assert "X" * 500 in goal
@@ -506,9 +505,9 @@ def test_pending_user_requests_unaffected_by_pr_route(
     """The PR-feedback router never touches ``pending_user_requests``."""
     agent = make_agent()
     _plant_plan(agent, plan_id="ep42")
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["Address Thomas's request"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     result = TendPRsResult(
         changes_requested_prs=[
@@ -517,7 +516,7 @@ def test_pending_user_requests_unaffected_by_pr_route(
     )
     agent._route_pr_feedback_to_pending_requests(result)
 
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert reloaded.pending_user_requests == ["Address Thomas's request"]
     assert len(reloaded.pending_pr_requests) == 1
 
@@ -545,7 +544,7 @@ def test_head_ref_threads_into_pr_branch(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert [e.pr_branch for e in queue] == [
         "feat/cr-branch",
         "feat/conflict-branch",
@@ -575,7 +574,7 @@ def test_head_ref_first_write_wins_on_dedup(
             ],
         ),
     )
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     assert queue[0].pr_branch == "original-branch"
 
@@ -587,11 +586,11 @@ def test_legacy_string_entries_load_as_pending_pr_request(
     ``list[PendingPRRequest]`` with ``pr_branch=None``."""
     agent = make_agent()
     # Bypass the dataclass writer to plant a legacy-shaped record.
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = ["legacy directive text"]  # type: ignore[list-item]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert reloaded.pending_pr_requests == [
         PendingPRRequest(directive="legacy directive text", pr_branch=None),
     ]
@@ -619,7 +618,7 @@ def test_repetition_gate_blocks_after_consecutive_noops(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
 
 
@@ -640,7 +639,7 @@ def test_repetition_gate_allows_after_reset(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
 
 
@@ -662,7 +661,7 @@ def test_repetition_gate_resets_on_branch_state_change(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     # Reset fired first, so the PR is routed
     assert len(queue) == 1
 
@@ -685,7 +684,7 @@ def test_post_merge_quality_gate_failure_resets_tracker(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     # Reset fired (branch state changed), so the PR is routed.
     assert len(queue) == 1
 
@@ -709,7 +708,7 @@ def test_ci_failure_on_head_route_does_not_reset_tracker(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     # No reset: the gate stays tripped, so the PR is NOT re-routed.
     assert len(queue) == 0
     assert agent.remediation_tracker.should_reroute(42) is False
@@ -733,7 +732,7 @@ def test_ci_failure_on_head_bare_sentinel_does_not_reset_tracker(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
 
 
@@ -764,7 +763,7 @@ def test_ledger_grant_on_conflict_route_unblocks_routing(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     entry = agent.pr_ledger.get(42)
     assert entry is not None
@@ -789,7 +788,7 @@ def test_ledger_grant_on_post_merge_quality_gate_route(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     assert agent.pr_ledger.can_attempt(42) is True
 
@@ -799,7 +798,7 @@ def test_ledger_gate_blocks_changes_requested_when_exhausted(
 ) -> None:
     """CHANGES_REQUESTED re-fires from GitHub state every tend pass without
     any branch change, so it earns no fresh-budget grant — the exhausted
-    ledger keeps the PR parked (surfaced via STUCK-PR/PARKED-PR instead)."""
+    ledger keeps the PR parked (can_attempt is False)."""
     agent = make_agent()
     _plant_plan(agent, plan_id="ep42")
     _exhaust_ledger(agent, 42)
@@ -810,7 +809,7 @@ def test_ledger_gate_blocks_changes_requested_when_exhausted(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
     entry = agent.pr_ledger.get(42)
     assert entry is not None
@@ -834,7 +833,7 @@ def test_ledger_gate_blocks_bug_comments_when_exhausted(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
 
 
@@ -855,7 +854,7 @@ def test_ledger_no_grant_on_ci_failure_on_head_route(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
     assert agent.pr_ledger.can_attempt(42) is False
 
@@ -880,7 +879,7 @@ def test_problem_section_ci_failure_on_head_names_real_check(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "failing CI check(s): review" in goal
     assert "before any main-merge" in goal
     assert "which of ruff / mypy / tests" not in goal
@@ -909,7 +908,7 @@ def test_ci_failure_section_threaded_when_flag_on(
     )
     agent._route_pr_feedback_to_pending_requests(result)
     directive = (
-        agent.consciousness.load_self_model().pending_pr_requests[0].directive
+        agent.loop_state.load().pending_pr_requests[0].directive
     )
     assert "## CI Failure" in directive
     assert "FAILED tests/test_widget.py::test_frobnicate" in directive
@@ -937,7 +936,7 @@ def test_ci_failure_section_bare_sentinel_renders_unnamed_check(
     )
     agent._route_pr_feedback_to_pending_requests(result)
     directive = (
-        agent.consciousness.load_self_model().pending_pr_requests[0].directive
+        agent.loop_state.load().pending_pr_requests[0].directive
     )
     assert "## CI Failure" in directive
     assert "(unnamed check)" in directive
@@ -965,7 +964,7 @@ def test_ci_failure_section_absent_for_post_merge_gate_with_flag_on(
     )
     agent._route_pr_feedback_to_pending_requests(result)
     directive = (
-        agent.consciousness.load_self_model().pending_pr_requests[0].directive
+        agent.loop_state.load().pending_pr_requests[0].directive
     )
     assert "## CI Failure" not in directive
     read_log.assert_not_called()
@@ -986,7 +985,7 @@ def test_repetition_gate_allows_below_threshold(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
 
 
@@ -1008,7 +1007,7 @@ def test_repetition_gate_does_not_block_other_prs(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     assert queue[0].directive.startswith("Remediate PR #10:")
 
@@ -1036,7 +1035,7 @@ def test_admission_merged_pr_is_not_appended(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert model.pending_pr_requests == []
     # The guard read the PR head ref (not a task stamp) via the resolvable
     # ``origin/<branch>`` remote-tracking form — a bare ref would not resolve
@@ -1059,7 +1058,7 @@ def test_admission_unmerged_pr_is_admitted_unchanged(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     assert queue[0].directive.startswith("Remediate PR #42:")
     assert queue[0].pr_branch == _head("ep42")
@@ -1081,7 +1080,7 @@ def test_admission_guard_runs_before_dedup_path(
     agent._branch_merged_into_main.return_value = True
 
     # Spy on the dedup membership read: the guard must short-circuit before it.
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     dedup_reads: list[int] = []
     real_pending = model.pending_pr_requests
 
@@ -1150,7 +1149,7 @@ def test_bug_comments_routed_into_pending_request(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     entry = queue[0]
     assert entry.pr_branch == _head("ep42")
@@ -1178,7 +1177,7 @@ def test_routed_directive_plan_block_names_no_stage(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    directive = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    directive = agent.loop_state.load().pending_pr_requests[0].directive
     assert "Stage:" not in directive
     assert "- Category: capability / Priority: capability" in directive
 
@@ -1206,7 +1205,7 @@ def test_bug_comments_do_not_reset_repetition_tracker(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     # Gate stays tripped — no reset — so the PR is NOT re-routed.
     assert len(queue) == 0
     assert agent.remediation_tracker.should_reroute(42) is False
@@ -1231,7 +1230,7 @@ def test_bug_comments_collapse_with_quality_gates(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     directive = queue[0].directive
     assert "quality gates failed: mypy failed" in directive
@@ -1438,7 +1437,7 @@ def test_overflow_routed_into_pending_request(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     entry = queue[0]
     assert entry.pr_branch == _head("ep42")
@@ -1448,7 +1447,7 @@ def test_overflow_routed_into_pending_request(
     assert "unresolved AI bug review overflow finding(s)" in entry.directive
     assert "of-aaaaaaaa" in entry.directive
     assert "Null deref (a.py:0)" in entry.directive
-    assert "<!-- maestro:overflow-ack -->" in entry.directive
+    assert "<!-- answerable:overflow-ack -->" in entry.directive
     assert "of-<hash> — <verdict>" in entry.directive
     assert "resolveReviewThread" not in entry.directive
     # Owned-PR self-delivery is unconditional (proposal 093): direct push, no
@@ -1475,7 +1474,7 @@ def test_overflow_and_threads_collapse_into_one_problem(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     directive = queue[0].directive
     assert "Bug (a.py, comment 100)" in directive
@@ -1483,7 +1482,7 @@ def test_overflow_and_threads_collapse_into_one_problem(
     # Neither section resolves threads — the inline section replies, the
     # overflow section upserts the roll-up acknowledgement comment.
     assert "resolveReviewThread" not in directive
-    assert "<!-- maestro:overflow-ack -->" in directive
+    assert "<!-- answerable:overflow-ack -->" in directive
 
 
 def test_overflow_directive_not_preflight_skippable(
@@ -1504,7 +1503,7 @@ def test_overflow_directive_not_preflight_skippable(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 1
     directive = queue[0].directive
     assert "quality gates failed: mypy failed" in directive
@@ -1532,7 +1531,7 @@ def test_overflow_does_not_reset_repetition_tracker(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    queue = agent.consciousness.load_self_model().pending_pr_requests
+    queue = agent.loop_state.load().pending_pr_requests
     assert len(queue) == 0
     assert agent.remediation_tracker.should_reroute(42) is False
 
@@ -1622,7 +1621,7 @@ def test_overflow_only_directive_keeps_rollup_not_thread_reply_manifest() -> Non
     from maestro.loop.pr_remediation import _REPLY_MANIFEST_FILENAME
 
     directive = _format_bug_comments_problem(7, [], [_finding()])
-    assert "<!-- maestro:overflow-ack -->" in directive
+    assert "<!-- answerable:overflow-ack -->" in directive
     assert _REPLY_MANIFEST_FILENAME not in directive
     assert "RECORD each terminal-marker reply" not in directive
 
@@ -1703,7 +1702,7 @@ def test_nonbug_overflow_renders_apply_or_decline() -> None:
     assert "💡 Rename" in directive
     assert "Fixed locally with implementation-plan context." in directive
     assert "Declined with implementation-plan context." in directive
-    assert "<!-- maestro:overflow-ack -->" in directive
+    assert "<!-- answerable:overflow-ack -->" in directive
     assert "--method PATCH" in directive
     # Not a defect channel.
     assert "Could not prove this defect" not in directive
@@ -1794,7 +1793,7 @@ def test_provenance_write_failure_does_not_drop_pr_admission(
     with contextlib.suppress(OSError):
         agent._route_pr_feedback_to_pending_requests(result)
 
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     assert len(model.pending_pr_requests) == 1
     assert model.pending_pr_requests[0].directive.startswith(
         "Remediate PR #9: Refactor planner",
@@ -2114,7 +2113,7 @@ def test_route_feedback_instructs_direct_push(
         ],
     )
     agent._route_pr_feedback_to_pending_requests(result)
-    goal = agent.consciousness.load_self_model().pending_pr_requests[0].directive
+    goal = agent.loop_state.load().pending_pr_requests[0].directive
     assert "Do NOT push" not in goal
     assert "git push origin HEAD:" in goal
     # The composed prompt's own guidance sentence also flips to direct push.

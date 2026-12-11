@@ -51,7 +51,7 @@ detector. See `## Out of scope`.
 
 ## Production Evidence
 
-All figures from `$DATA_DIR = /opt/maestro/data` (live loop bind-mount),
+All figures from `$DATA_DIR = /home/maestro/maestro/data` (live loop bind-mount),
 read-only, on 2026-07-20.
 
 **The reported incident.** `evolution_plans.jsonl` — plan `7eaf90cc0d67`

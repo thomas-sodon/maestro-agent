@@ -13,7 +13,7 @@ from types import ModuleType
 
 import pytest
 
-from maestro import audit_checks, remediation_tracker, task_gates
+from maestro import audit_checks, remediation_tracker
 from maestro.remediation_tracker import is_owned_obsolete_row
 
 
@@ -35,7 +35,6 @@ def test_is_owned_obsolete_row(rec: dict[str, object], expected: bool) -> None:
 
 
 _OWNED_ACT_READERS = (
-    (task_gates, "_obsolete_plan_touched_ids"),
     (audit_checks, "_banked_obsolete_plan_ids"),
     (audit_checks, "_read_obsolete_plan_events"),
     (remediation_tracker, "read_obsolete_plan_acts"),

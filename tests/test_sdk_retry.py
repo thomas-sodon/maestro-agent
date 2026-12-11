@@ -40,6 +40,7 @@ from maestro.sdk import (
     get_warning_throttle_multiplier,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 from tests.test_sdk import (
     _result_msg,
 )
@@ -77,7 +78,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "success"
         assert call_count == 2
@@ -93,7 +94,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_exhausted is True
         assert exc_info.value.retries_attempted == 3
@@ -123,7 +124,7 @@ class TestQueryRetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR, logger="maestro"), \
              pytest.raises(SDKError):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "SDK query failed after 3 retries" in caplog.text
 
@@ -139,7 +140,7 @@ class TestQueryRetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR, logger="maestro"), \
              pytest.raises(SDKError):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "SDK query failed after 3 retries" not in caplog.text
 
@@ -153,7 +154,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_exhausted is False
         assert exc_info.value.retries_attempted == 0
@@ -173,7 +174,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_exhausted is True
         assert exc_info.value.retries_attempted == 3
@@ -197,7 +198,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_exhausted is False
         assert exc_info.value.retries_attempted == 0
@@ -217,7 +218,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.category == ErrorCategory.AUTH
         mock_sleep.assert_not_awaited()
@@ -234,7 +235,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_exhausted is False
         assert exc_info.value.retries_attempted == 0
@@ -254,7 +255,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.retries_attempted == 0
         assert exc_info.value.category == ErrorCategory.UNKNOWN
@@ -274,7 +275,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "recovered"
         assert call_count == 2
@@ -293,7 +294,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "finally"
         assert mock_sleep.await_count == 3
@@ -319,7 +320,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -398,7 +399,7 @@ class TestQueryRetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("maestro.sdk.asyncio.current_task", return_value=fake_task), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # The cancel was internal (an anyio scope deadline, not an outside
         # task.cancel()), so it must NOT escape as CancelledError.  It is
@@ -440,7 +441,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
         assert exc_info.value.category == ErrorCategory.TIMEOUT
         assert asyncio.current_task() is not None
         current = asyncio.current_task()
@@ -464,7 +465,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SystemExit) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
         assert exc_info.value.code == 2
 
     @pytest.mark.asyncio
@@ -486,7 +487,7 @@ class TestQueryRetry:
             yield  # pragma: no cover
 
         with patch("maestro.sdk._query", side_effect=gen):
-            task = asyncio.create_task(query(prompt="test"))
+            task = asyncio.create_task(query(prompt="test", options=QueryOptions(caller=SEAM_CALLER)))
             await started.wait()
             # External cancellation — bumps task.cancelling() to 1 and
             # delivers CancelledError at the next await point inside gen.
@@ -530,7 +531,7 @@ class TestQueryRetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("maestro.sdk.asyncio.current_task", return_value=fake_task), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.category == ErrorCategory.TIMEOUT
         # The drain loop must fully clear the counter — 5 uncancels on the
@@ -579,7 +580,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", side_effect=sleep_side), \
              caplog.at_level(logging.WARNING, logger="maestro"):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # The contained cancel is transient and retried — the second
         # attempt succeeds.
@@ -624,7 +625,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", side_effect=sleep_side):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "ok"
         # Exactly one sleep on a clean first-attempt call: the throttle
@@ -664,7 +665,7 @@ class TestQueryRetry:
             sleep_durations.append(delay)
 
         with patch("maestro.sdk.asyncio.sleep", side_effect=sleep_side):
-            result = await query_on_session(mock_client, "test", caller="t")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         assert sleep_durations == [
@@ -701,7 +702,7 @@ class TestQueryRetry:
 
         with patch("maestro.sdk.asyncio.sleep", side_effect=sleep_side):
             result = await query_on_session(
-                mock_client, "test", caller="t",
+                tag_session(mock_client), "test", caller=SEAM_CALLER,
                 bypass_warning_throttle=True,
             )
 
@@ -736,7 +737,7 @@ class TestQueryRetry:
                  "maestro.sdk._update_warning_throttle_state", new=update_spy,
              ):
             await query_on_session(
-                mock_client, "test", caller="t",
+                tag_session(mock_client), "test", caller=SEAM_CALLER,
                 bypass_warning_throttle=True,
             )
 
@@ -783,7 +784,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", side_effect=sleep_side), \
              caplog.at_level(logging.WARNING, logger="maestro"):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # The contained cancel is transient and retried — a later
         # attempt succeeds.
@@ -828,7 +829,7 @@ class TestQueryRetry:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("maestro.sdk.asyncio.current_task", return_value=fake_task), \
              caplog.at_level(logging.WARNING, logger="maestro"):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "ok"
         # Entry drain drained both stacked cancels.
@@ -877,7 +878,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("maestro.sdk.asyncio.current_task", return_value=fake_task):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "recovered"
         assert call_count == 2  # first call failed, second succeeded
@@ -921,7 +922,7 @@ class TestQueryRetry:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", sleep_mock), \
              patch("maestro.sdk.asyncio.current_task", return_value=fake_task):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "ok"
         # The retry-delay sleep (attempt > 0) should have been SKIPPED
@@ -1026,7 +1027,7 @@ class TestQueryMessageTypesWithSessionLog:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -1057,7 +1058,7 @@ class TestQueryMessageTypesWithSessionLog:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -1089,7 +1090,7 @@ class TestQueryMessageTypesWithSessionLog:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -1115,7 +1116,7 @@ class TestQueryMessageTypesWithSessionLog:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -1146,7 +1147,7 @@ class TestQueryMessageTypesWithSessionLog:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -1183,7 +1184,7 @@ class TestStderrCollection:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "exit code 1" in str(exc_info.value)
         # Stderr lines should appear in ERROR-level log.
@@ -1203,7 +1204,7 @@ class TestStderrCollection:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
             try:
-                await query(prompt="test")
+                await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
             except SDKError as exc:
                 assert exc.stderr is not None
                 assert "fatal: bad config" in exc.stderr
@@ -1225,7 +1226,7 @@ class TestStderrCollection:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
             try:
-                await query(prompt="test")
+                await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
             except SDKError as sdk_exc:
                 # Callback-captured content wins over the placeholder.
                 assert sdk_exc.original is not None
@@ -1249,7 +1250,7 @@ class TestStderrCollection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.response == "ok"
         assert call_count == 2
@@ -1264,7 +1265,7 @@ class TestStderrCollection:
             yield _result_msg("ok")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         opts = captured_kwargs["options"]
         assert opts.extra_args.get("debug-to-stderr") is None
@@ -1291,7 +1292,7 @@ class TestStderrCollection:
 
         with patch("maestro.sdk._build_sdk_options", side_effect=fake_build), \
              patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         opts = captured_kwargs["options"]
         assert opts.extra_args["debug-to-stderr"] == "custom"
@@ -1311,7 +1312,7 @@ class TestStderrCollection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              caplog.at_level(logging.DEBUG, logger="maestro"):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         stderr_records = [
             r for r in caplog.records
@@ -1340,7 +1341,7 @@ class TestStderrCollection:
              pytest.raises(SDKError):
             await query(
                 prompt="test",
-                options=QueryOptions(caller="test_caller"),
+                options=QueryOptions(caller=SEAM_CALLER),
             )
 
         empty_records = [
@@ -1351,7 +1352,7 @@ class TestStderrCollection:
         # Check the first attempt's record contains the expected fields.
         first = empty_records[0]
         assert "attempt=1" in first.message
-        assert "caller=test_caller" in first.message
+        assert f"caller={SEAM_CALLER}" in first.message
         assert "exc_type=RuntimeError" in first.message
         # The session-path marker must NOT appear here.
         assert "(session" not in first.message
@@ -1372,7 +1373,7 @@ class TestStderrCollection:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR, logger="maestro"), \
              pytest.raises(SDKError):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert not any(
             "empty captured stderr" in r.message for r in caplog.records
@@ -1609,7 +1610,7 @@ class TestRateLimitError:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              patch("time.time", return_value=1743890390.0):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "retry success" in result.response
         # Should have slept exactly once for rate limit (resets_at - now + 10).
@@ -1634,10 +1635,122 @@ class TestRateLimitError:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("time.time", return_value=1743890390.0), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
         assert exc_info.value.retries_exhausted
+
+    @pytest.mark.asyncio
+    async def test_rejected_exhausted_raise_carries_resets_at(self) -> None:
+        """The retries-exhausted rate-limit raise stamps the reported reset."""
+        rejected_event = RateLimitEvent(
+            rate_limit_info=RateLimitInfo(status="rejected", resets_at=1743890400),
+            uuid="u1",
+            session_id="s1",
+        )
+
+        async def gen(**kwargs: Any) -> Any:
+            yield rejected_event
+            raise RuntimeError("Command failed with exit code 1")
+            yield  # pragma: no cover
+
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("asyncio.sleep", new_callable=AsyncMock), \
+             patch("time.time", return_value=1743890390.0), \
+             pytest.raises(SDKError) as exc_info:
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
+
+        assert exc_info.value.resets_at == 1743890400
+
+    @pytest.mark.asyncio
+    async def test_rejected_fail_fast_raises_without_sleep(self) -> None:
+        """``rate_limit_fail_fast`` raises RATE_LIMIT at once, never sleeping."""
+        rejected_event = RateLimitEvent(
+            rate_limit_info=RateLimitInfo(status="rejected", resets_at=1743890400),
+            uuid="u1",
+            session_id="s1",
+        )
+        call_count = 0
+
+        async def gen(**kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            yield rejected_event
+            raise RuntimeError("Command failed with exit code 1")
+            yield  # pragma: no cover
+
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             patch("time.time", return_value=1743890390.0), \
+             pytest.raises(SDKError) as exc_info:
+            await query(
+                prompt="test",
+                options=QueryOptions(caller=SEAM_CALLER, rate_limit_fail_fast=True),
+            )
+
+        mock_sleep.assert_not_awaited()
+        assert call_count == 1
+        assert exc_info.value.category == ErrorCategory.RATE_LIMIT
+        assert exc_info.value.resets_at == 1743890400
+        assert exc_info.value.retries_exhausted is False
+
+    @pytest.mark.asyncio
+    async def test_stderr_rate_limit_fail_fast_raises_without_sleep(self) -> None:
+        """A stderr-keyword rate limit under fail-fast raises with no reset."""
+        call_count = 0
+
+        async def gen(**kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            exc = RuntimeError("Command failed with exit code 1")
+            exc.stderr = "Error: rate limit exceeded"  # type: ignore[attr-defined]
+            raise exc
+            yield  # pragma: no cover
+
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             pytest.raises(SDKError) as exc_info:
+            await query(
+                prompt="test",
+                options=QueryOptions(caller=SEAM_CALLER, rate_limit_fail_fast=True),
+            )
+
+        mock_sleep.assert_not_awaited()
+        assert call_count == 1
+        assert exc_info.value.category == ErrorCategory.RATE_LIMIT
+        assert exc_info.value.resets_at is None
+        assert exc_info.value.retries_exhausted is False
+
+    @pytest.mark.asyncio
+    async def test_rejected_default_still_sleeps(self) -> None:
+        """Flag off (the default): a rejected rate limit still sleeps and retries."""
+        assert QueryOptions().rate_limit_fail_fast is False
+        rejected_event = RateLimitEvent(
+            rate_limit_info=RateLimitInfo(status="rejected", resets_at=1743890400),
+            uuid="u1",
+            session_id="s1",
+        )
+        call_count = 0
+
+        async def gen(**kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                yield rejected_event
+                raise RuntimeError("Command failed with exit code 1")
+            yield _result_msg("retry success")
+
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             patch("time.time", return_value=1743890390.0):
+            result = await query(
+                prompt="test",
+                options=QueryOptions(caller=SEAM_CALLER, rate_limit_fail_fast=False),
+            )
+
+        assert "retry success" in result.response
+        assert mock_sleep.await_count == 1
+        assert call_count == 2
 
     @pytest.mark.asyncio
     async def test_rejected_exhausts_retries_decodes_bytes_stderr(self) -> None:
@@ -1659,7 +1772,7 @@ class TestRateLimitError:
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("time.time", return_value=1743890390.0), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.stderr == "rate limit detail bytes"
 
@@ -1694,7 +1807,7 @@ class TestRateLimitError:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              patch("time.time", return_value=1743890390.0):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "retry success" in result.response
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -1728,7 +1841,7 @@ class TestRateLimitError:
              patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              patch("time.time", return_value=1743890390.0):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok after rate limit" in result.response
         # Exactly one sleep: the rate-limit sleep (20s = resets_at - now + 10).
@@ -1770,11 +1883,13 @@ class TestRateLimitError:
              patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              patch("time.time", return_value=now):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "retry success" in result.response
         # The sleep is the cap, not the full resets_at - now + 10 = 7210s.
-        mock_sleep.assert_awaited_once_with(_RATE_LIMIT_SLEEP_CAP_SECONDS)
+        chunks = [c.args[0] for c in mock_sleep.await_args_list]
+        assert chunks == [300.0] * 6
+        assert sum(chunks) == _RATE_LIMIT_SLEEP_CAP_SECONDS
         # The truncation is loud: the WARNING names the true time-to-reset
         # (buffer excluded, matching _log_rate_limit) and the capped sleep,
         # and never claims the sleep reaches the reset.
@@ -1809,7 +1924,7 @@ class TestRateLimitError:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              patch("time.time", return_value=1743890390.0):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "finally ok" in result.response
         # Sleep 1: rate-limit sleep (20s) after attempt 0.
@@ -1835,7 +1950,7 @@ class TestRateLimitError:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         multiplier, clean, _ = _get_warning_throttle_state_for_tests()
         assert multiplier == 2
@@ -1862,7 +1977,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok after rate limit" in result.response
         assert mock_sleep.await_count == 1
@@ -1884,7 +1999,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok" in result.response
         mock_sleep.assert_awaited_once_with(60.0)
@@ -1902,7 +2017,7 @@ class TestRateLimitStderrDetection:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
         assert exc_info.value.retries_exhausted
@@ -1921,7 +2036,7 @@ class TestRateLimitStderrDetection:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
         assert exc_info.value.stderr == "rate limit exceeded"
@@ -1949,7 +2064,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok after stderr rate limit" in result.response
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -1971,7 +2086,7 @@ class TestRateLimitStderrDetection:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         delays = [call.args[0] for call in mock_sleep.await_args_list]
         assert delays == [60.0, 120.0, 240.0, 300.0, 300.0]
@@ -1992,7 +2107,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok" in result.response
         delays = [call.args[0] for call in mock_sleep.await_args_list]
@@ -2013,7 +2128,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "recovered" in result.response
         mock_sleep.assert_awaited_once_with(1.0)
@@ -2032,7 +2147,7 @@ class TestRateLimitStderrDetection:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query(prompt="test")
+            result = await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert "ok" in result.response
         mock_sleep.assert_awaited_once_with(60.0)
@@ -2155,7 +2270,7 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         mock_sleep.assert_not_awaited()
 
@@ -2172,7 +2287,7 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # 10s base * 4x multiplier = 40s
         mock_sleep.assert_awaited_once_with(40)
@@ -2192,10 +2307,12 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
-        # 500 * 16 = 8000, capped at 1800.
-        mock_sleep.assert_awaited_once_with(1800)
+        # 500 * 16 = 8000, capped at 1800, slept in 300 s heartbeat chunks.
+        chunks = [c.args[0] for c in mock_sleep.await_args_list]
+        assert chunks == [300.0] * 6
+        assert sum(chunks) == 1800
 
     @pytest.mark.asyncio
     async def test_query_updates_state_on_warning(self) -> None:
@@ -2212,7 +2329,7 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert _get_warning_throttle_state_for_tests()[:2] == (2, 0)
 
@@ -2227,7 +2344,7 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # One clean call bumps the counter but does not yet decay.
         assert _get_warning_throttle_state_for_tests()[:2] == (2, 1)
@@ -2254,7 +2371,7 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=flaky_gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # Two sleeps total: the throttle pre-sleep (20s = 10 * 2) and the
         # retry backoff (_RETRY_BASE_DELAY * 1 = 1.0s).  Only ONE of them
@@ -2317,7 +2434,8 @@ class TestWarningThrottleQueryIntegration:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await query(
+            # The provider impl directly: the caller tag is telemetry here.
+            await sdk_module._query_impl(
                 prompt="test",
                 options=QueryOptions(caller="non_probe"),
             )
@@ -2346,7 +2464,7 @@ class TestWarningThrottleQueryIntegration:
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
             await query(
                 prompt="test",
-                options=QueryOptions(caller="test_caller"),
+                options=QueryOptions(caller=SEAM_CALLER),
             )
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -2354,7 +2472,7 @@ class TestWarningThrottleQueryIntegration:
         content = mem_fs[written[0]]
         assert "Warning throttle: x2" in content
         assert "sleep=20s" in content
-        assert "caller=test_caller" in content
+        assert f"caller={SEAM_CALLER}" in content
 
     @pytest.mark.asyncio
     async def test_permission_mode_set(self) -> None:
@@ -2366,7 +2484,7 @@ class TestWarningThrottleQueryIntegration:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         opts = captured_kwargs.get("options")
         assert opts is not None
@@ -3181,5 +3299,153 @@ class TestRateLimitPayload:
             patch("maestro.sdk._query", side_effect=gen),
             pytest.raises(SDKError) as exc_info,
         ):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
+
+
+class TestRateLimitHeartbeat:
+    """Long in-query retry sleeps are chunked and tick the heartbeat sink."""
+
+    @pytest.mark.asyncio
+    async def test_rejected_long_wait_ticks_heartbeat_in_bounded_chunks(self) -> None:
+        """A capped 1800 s rejection wait sleeps ≤300 s chunks and ticks."""
+        from maestro.sdk import _RATE_LIMIT_SLEEP_CAP_SECONDS, set_heartbeat_sink
+
+        now = 1743890390.0
+        rejected_event = RateLimitEvent(
+            rate_limit_info=RateLimitInfo(status="rejected", resets_at=int(now) + 7200),
+            uuid="u1",
+            session_id="s1",
+        )
+        call_count = 0
+
+        async def gen(**kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                yield rejected_event
+                raise RuntimeError("Command failed with exit code 1")
+            yield _result_msg("ok")
+
+        sink = MagicMock()
+        set_heartbeat_sink(sink)
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             patch("time.time", return_value=now):
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
+
+        chunks = [c.args[0] for c in mock_sleep.await_args_list]
+        assert max(chunks) == 300.0
+        assert sum(chunks) == _RATE_LIMIT_SLEEP_CAP_SECONDS
+        assert sink.call_count >= 2
+        assert sink.call_count == len(chunks)
+
+    @pytest.mark.asyncio
+    async def test_stderr_rate_limit_backoff_ticks_heartbeat(self) -> None:
+        """Every stderr-keyword backoff ticks; the delay sequence is unchanged."""
+        from maestro.sdk import set_heartbeat_sink
+
+        async def gen(**kwargs: Any) -> Any:
+            exc = RuntimeError("Command failed with exit code 1")
+            exc.stderr = "rate limit"  # type: ignore[attr-defined]
+            raise exc
+            yield  # pragma: no cover
+
+        sink = MagicMock()
+        set_heartbeat_sink(sink)
+        with patch("maestro.sdk._query", side_effect=gen), \
+             patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             pytest.raises(SDKError):
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
+
+        delays = [c.args[0] for c in mock_sleep.await_args_list]
+        assert delays == [60.0, 120.0, 240.0, 300.0, 300.0]
+        assert sink.call_count == 5
+
+    @pytest.mark.asyncio
+    async def test_session_classification_rate_limit_backoff_ticks_heartbeat(self) -> None:
+        """query_on_session's pre-acceptance rate-limit backoff ticks the sink."""
+        from maestro.sdk import query_on_session, set_heartbeat_sink
+
+        client = MagicMock()
+        client.query = AsyncMock(side_effect=[RuntimeError("rate limit exceeded"), None])
+
+        async def receive() -> Any:
+            yield _result_msg("ok")
+
+        client.receive_messages = receive
+        sink = MagicMock()
+        set_heartbeat_sink(sink)
+        with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            result = await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
+
+        assert result.response == "ok"
+        mock_sleep.assert_awaited_once_with(60.0)
+        sink.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_warning_throttle_long_sleep_ticks_heartbeat(self) -> None:
+        """Both throttle sleeps chunk to ≤300 s, total 1800, and tick."""
+        from maestro.sdk import query_on_session, set_heartbeat_sink
+
+        sink = MagicMock()
+        set_heartbeat_sink(sink)
+        for use_session in (False, True):
+            configure_sdk_warning_throttle(base_seconds=500, hysteresis=3)
+            for _ in range(4):
+                _update_warning_throttle_state(saw_warning=True)
+            assert _get_warning_throttle_state_for_tests()[:2] == (16, 0)
+            sink.reset_mock()
+
+            async def gen(**kwargs: Any) -> Any:
+                yield _result_msg()
+
+            client = MagicMock()
+            client.query = AsyncMock()
+
+            async def receive() -> Any:
+                yield _result_msg("ok")
+
+            client.receive_messages = receive
+            with patch("maestro.sdk._query", side_effect=gen), \
+                 patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+                if use_session:
+                    await query_on_session(tag_session(client), "go", caller=SEAM_CALLER)
+                else:
+                    await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
+
+            chunks = [c.args[0] for c in mock_sleep.await_args_list]
+            assert chunks == [300.0] * 6
+            assert sum(chunks) == 1800
+            assert sink.call_count == 6
+
+    @pytest.mark.asyncio
+    async def test_sleep_with_heartbeat_without_sink_is_plain_sleep(self) -> None:
+        """No sink: only sleeps; zero sleeps nothing; short waits sleep once."""
+        from maestro.sdk import _sleep_with_heartbeat, clear_heartbeat_sink
+
+        clear_heartbeat_sink()
+        with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await _sleep_with_heartbeat(0)
+            mock_sleep.assert_not_awaited()
+            await _sleep_with_heartbeat(42.0)
+            mock_sleep.assert_awaited_once_with(42.0)
+            await _sleep_with_heartbeat(650.0)
+        chunks = [c.args[0] for c in mock_sleep.await_args_list]
+        assert chunks == [42.0, 300.0, 300.0, 50.0]
+
+    def test_clear_heartbeat_sink_removes_sink(self) -> None:
+        """clear_heartbeat_sink resets the module-level sink to None."""
+        from maestro.sdk import clear_heartbeat_sink, set_heartbeat_sink
+
+        set_heartbeat_sink(MagicMock())
+        assert sdk_module._heartbeat_sink is not None
+        clear_heartbeat_sink()
+        assert sdk_module._heartbeat_sink is None
+
+
+def test_sdk_heartbeat_chunk_matches_loop_standby_chunk() -> None:
+    """The SDK chunk mirrors the loop's standby chunk (not importable: cycle)."""
+    from maestro.loop.iteration import _STANDBY_MAX_SLEEP_SECONDS
+
+    assert sdk_module._HEARTBEAT_SLEEP_CHUNK_SECONDS == _STANDBY_MAX_SLEEP_SECONDS

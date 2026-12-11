@@ -2,7 +2,7 @@
 
 The cron-spawned shell opens the stdout/stderr redirect target **before**
 exec'ing the script. If the parent directory of
-``/opt/maestro/logs/backup.log`` does not exist on the freshly
+``/home/maestro/maestro/logs/backup.log`` does not exist on the freshly
 provisioned VPS, ``open(2)`` returns ``ENOENT``, the shell exits non-zero,
 and ``backup-maestro.sh`` never runs — symptomatically identical to the
 root-owned ``/var/log/`` bug the §9 rewrite claims to fix.
@@ -10,7 +10,7 @@ root-owned ``/var/log/`` bug the §9 rewrite claims to fix.
 This test guards against that regression by enforcing two layered fixes:
 
 1. ``docs/vps-setup.md`` §9 must teach the operator to create
-   ``/opt/maestro/logs`` before the redirect ever fires (either
+   ``/home/maestro/maestro/logs`` before the redirect ever fires (either
    as a one-off prerequisite, an inline ``mkdir -p`` in the crontab
    entry, or both).
 2. ``scripts/backup-maestro.sh`` must be self-bootstrapping — i.e. it
@@ -35,7 +35,7 @@ _BACKUP_SCRIPT = _REPO / "scripts" / "backup-maestro.sh"
 # Matches ``mkdir … /logs<non-slash>`` so trailing-slash or quoted forms
 # count, but the unrelated docker-entrypoint ``$MEMORY_DIR/logs/sdk``
 # pattern (which has another path component after ``/logs/``) does not.
-_MKDIR_LOGS_RE = re.compile(r"mkdir.*(/opt/maestro)?/logs([^/]|$)")
+_MKDIR_LOGS_RE = re.compile(r"mkdir.*(/home/maestro/maestro)?/logs([^/]|$)")
 
 
 def _matches(path: Path) -> bool:

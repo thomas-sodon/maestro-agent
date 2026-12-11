@@ -10,12 +10,12 @@
 # transitive closure is left unpinned and can still resolve differently across
 # paths; a full transitive lockfile, plus the extras and dev tooling, are
 # intentionally out of scope (see proposal 121).
-claude-agent-sdk==0.2.165
+claude-agent-sdk==0.2.189
 mcp==2.3.0
-fastapi==0.143.0
-uvicorn==0.54.0
+fastapi==0.165.1
+uvicorn==0.55.0
 python-telegram-bot==22.8
 jinja2==3.1.6
 python-dotenv==1.2.4
 jsonschema==4.26.0
-pydantic-settings==2.15.0
+pydantic-settings==2.16.4

@@ -19,13 +19,10 @@ from maestro.sdk import QueryResult, QueryUsage
 # Every module that does ``from maestro.sdk import query``.
 ALL_QUERY_MODULES = [
     "maestro.agent",
-    "maestro.loop.task_generation",
-    "maestro.consciousness",
     "maestro.evolution",
     "maestro.evolution_quality",
     "maestro.executor",
     "maestro.planner",
-    "maestro_review.review",
 ]
 
 QueryHandler = Callable[..., Awaitable[QueryResult]]

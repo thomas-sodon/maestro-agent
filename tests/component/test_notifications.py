@@ -22,6 +22,7 @@ from tests.component.conftest import (
 )
 from tests.component.sdk_mock import SDKMock
 from tests.support.gap_fuel import fuel_patch
+from tests.support.single_use import single_use_extras
 
 _OK_REVIEW = QualityGateResult(
     passed=True, ruff_ok=True, mypy_ok=True, tests_ok=True,
@@ -134,7 +135,7 @@ async def test_evolve_notification_failure_does_not_crash(make_agent, memory_dir
     )
     with (
         fuel_patch(),
-        sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"),
+        sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)),
         patch(
             "maestro.evolution.subprocess.run",
             side_effect=make_quality_gates_mock(),
@@ -160,7 +161,7 @@ async def test_run_propagates_notifier_failure(make_agent, memory_dir):
     plan_response = json.dumps([{"description": "Do the thing"}])
     agent, _code_host, _vcs = make_agent(notifier=FailingNotifier())
     sdk = SDKMock()
-    sdk.then(plan_response, "Thing done", "Distilled findings.")
+    sdk.then(plan_response, "Thing done")
     with (
         sdk.patch("maestro.planner", "maestro.executor", "maestro.agent"),
         patch.object(agent, "_install_signal_handlers"),
@@ -172,6 +173,7 @@ async def test_run_propagates_notifier_failure(make_agent, memory_dir):
     assert len(lines) >= 1
     saved = json.loads(lines[0])
     assert saved["outcome"] == "success"
+    assert saved["key_findings"] == "- [completed] Do the thing: Thing done"
 
 
 @pytest.mark.asyncio
@@ -209,7 +211,7 @@ async def test_implement_propagates_notifier_failure(
     impl_sdk.on("reviewing an evolution implementation", "LGTM")
     impl_sdk.on("", _mock_query)
     with (
-        impl_sdk.patch("maestro.evolution", "maestro.evolution_quality"),
+        impl_sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(impl_sdk.mock)),
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
         pytest.raises(RuntimeError, match="notify failed"),
     ):
@@ -257,7 +259,7 @@ async def test_implement_does_not_re_create_pr_on_retry_after_notifier_failure(
     impl_sdk.on("reviewing an evolution implementation", "LGTM")
     impl_sdk.on("", _mock_query)
     with (
-        impl_sdk.patch("maestro.evolution", "maestro.evolution_quality"),
+        impl_sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(impl_sdk.mock)),
         patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
         pytest.raises(RuntimeError, match="notify failed"),
     ):
@@ -360,3 +362,11 @@ async def test_plan_review_message_contains_buttons() -> None:
         assert buttons[1]["callback_data"] == "reject:plan_xyz:f00dfeedf00dfeed"
 
         assert notifier._plan_messages["plan_xyz"] == 42
+
+
+@pytest.fixture(autouse=True)
+def _no_label_actor_read():  # type: ignore[no-untyped-def]
+    """Proposal 165: evolve's admission reads the fuel's gap-label actor once
+    (for the ``fuel_selections.jsonl`` row); stub the host read here."""
+    with patch("maestro.issues.IssueTracker.label_actor", return_value=None):
+        yield

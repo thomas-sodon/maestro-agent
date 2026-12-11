@@ -112,12 +112,10 @@ def test_render_curate_prompt_rejects_over_budget_plan() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("single_use", [False, True])
 async def test_oversized_change_list_is_not_sent_to_sdk(
-    mem_fs: dict[str, str], single_use: bool,
+    mem_fs: dict[str, str],
 ) -> None:
     e, m, _n = _make_curate_engine(mem_fs)
-    e._config.sdk_single_use_evolution_calls_enabled = single_use
     _seed_pending_plan(m, proposed_changes=_TOO_MANY_CHANGES)
     mock_q = AsyncMock(return_value=QueryResult(response='{"action": "keep"}'))
     mock_s = AsyncMock(return_value=QueryResult(response='{"action": "keep"}'))

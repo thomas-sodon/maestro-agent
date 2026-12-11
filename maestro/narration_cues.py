@@ -1,7 +1,7 @@
 """Shared narration-cue vocabulary — one definition site per prose cue.
 
 Maestro's grounding pipeline reads its own task narration — resolution keywords
-in a ``result_summary``, "escalating #NNNN" prose, and cited commit SHAs — and
+in a ``result_summary`` and cited commit SHAs — and
 converts what it senses into record-time downgrades, directives, and handoffs.
 The prose-matching primitives that drive this sensing are collected here so each
 cue has exactly one definition site: a keyword change moves every sensor together
@@ -11,16 +11,10 @@ instead of forcing a parallel edit in :mod:`maestro.outcome_grounding` and
 This is a leaf module: it imports only :mod:`re` and nothing from the ``maestro``
 package, so any consumer can import it without risking an import cycle.
 
-Two committed-SHA regexes live here side by side. :data:`COMMITTED_SHA_RE`
-(narrow) requires the SHA to follow its commit cue immediately;
-:data:`SELF_COMMITTED_SHA_RE` (wide) additionally accepts a literal ``as``
-connector and an optional backtick before the SHA (the ``committed as `<sha>```
-evidence shape). The wide regex is a strict superset of the narrow one: every
-string the narrow regex matches, the wide regex also matches, because the extra
-tokens the wide one accepts are all optional. Keeping both here co-locates that
-relationship, and ``tests/test_narration_cues.py`` locks the narrow⊆wide
-containment down so an independent edit to either can no longer split their
-coverage silently.
+The committed-SHA regex :data:`SELF_COMMITTED_SHA_RE` lives here: it requires a
+commit cue before the SHA and accepts a literal ``as`` connector and an optional
+backtick (the ``committed as `<sha>``` evidence shape); ``tests/test_narration_cues.py``
+pins the cue shapes it captures and the hex-word prose it must not.
 """
 
 from __future__ import annotations
@@ -46,11 +40,10 @@ RESOLUTION_RE = re.compile(
 # ── Protected admission phrases ──────────────────────────────────────────
 # Several downstream sensors admit a task record on a case-insensitive prose
 # *substring* that itself contains a :data:`RESOLUTION_KEYWORDS` word — e.g.
-# rule 14's on-branch handoff match ("resolved on branch") and the repetition
-# gate's no-op match ("already resolved"). Those sensors read the *scrubbed*
+# the repetition gate's no-op match ("already resolved"). Those sensors read the *scrubbed*
 # summary that :func:`maestro.outcome_grounding._scrub_resolution_keywords`
 # persisted, and the scrub rewrites every bare resolution keyword to a neutral
-# token — so a phrase like "resolved on branch" becomes "seen on branch" and the
+# token — so a phrase like "already resolved" becomes "already seen" and the
 # sensor goes blind (#2970). The phrases live here, at the one leaf definition
 # site both the scrub and its consumers can import without a cycle, so the scrub
 # placeholder-protects exactly what the sensors admit on. Each group below is the
@@ -72,9 +65,11 @@ _ALREADY_RESOLVED = "already resolved"
 #: confirmed-landing sensors — defined once so both compose from the same literal.
 _ALREADY_MERGED = "already merged"
 
-#: Keyword-bearing subset of
-#: :data:`maestro.audit_checks_phantom._ON_BRANCH_HANDOFF_MARKERS` (rule 14): an own
-#: commit narrated as resolved on its branch, not yet confirmed on ``origin/main``.
+#: The keyword-bearing on-branch handoff phrases: an own commit narrated as
+#: resolved on its branch, not yet confirmed on ``origin/main``. Kept readable
+#: through the scrub (via :data:`PROTECTED_ADMISSION_PHRASES`) so the handoff
+#: narration stays legible; its rule-14 consumer was retired in proposal 169
+#: step 7.
 ON_BRANCH_RESOLVED_PHRASES: tuple[str, ...] = (
     "resolved on branch",
     "resolved on this branch",
@@ -164,51 +159,22 @@ PROTECTED_ADMISSION_PHRASES: tuple[str, ...] = tuple(
     ),
 )
 
-#: Case-insensitive substring matched against a ``partial`` ``result_summary`` to
-#: detect escalation prose. The ``escalat`` stem catches both ``escalating`` and
-#: ``escalation`` while never matching unrelated words.
-ESCALATION_PROSE_MARKER = "escalat"
-
-#: Captures a committed git SHA only when it sits in an explicit commit context.
-#: The single capture group is a 7-40 hex run with at least one hex *letter*
-#: (``a`` to ``f``) — the letter requirement (positive lookahead) keeps it from
-#: matching a bare decimal run (a 7+ digit issue/PR number or timestamp), and the
-#: trailing ``\b`` stops it slicing a longer alphanumeric token. Crucially the SHA
-#: must be preceded by a commit cue (``commit``/``committed``/``commits``/``sha``
-#: then whitespace, or ``@`` with optional whitespace): without this anchor the old
-#: whole-summary scan mis-bound any stray hex-only word or identifier in free-form
-#: prose (e.g. ``defaced``, ``feedface``, ``deadbeef`` in ``1a2b3c4-deadbeef``) as a
-#: committed SHA. A phantom SHA can never become an ancestor of ``origin/main``, so
-#: it would re-fire every cycle — the exact self-perpetuating false alarm rule 14
-#: exists to prevent. One *bounded* interjection is allowed between a word cue and
-#: the SHA — the on-branch phrasing ``on (this|the) branch`` — so the handoff shapes
-#: :data:`maestro.audit_checks_phantom._ON_BRANCH_HANDOFF_MARKERS` actually names ("committed
-#: on this branch ac48a769") capture instead of slipping through as a false
-#: negative; the phrase is fixed-vocabulary, so it widens the cue without
-#: re-admitting arbitrary hex words (a bare ``on this branch deadbeef`` with no cue
-#: still matches nothing). The SHA is the only capture group, so ``findall`` returns
-#: the SHA strings directly and the call site is unchanged; the cue forms match
-#: Maestro's authored handoff style ("committed ac48a769", "committed on this branch
-#: ac48a769", "@ac48a769").
-COMMITTED_SHA_RE = re.compile(
-    r"(?:(?:\bcommit(?:ted|s)?\b|\bsha\b)\s+(?:on\s+(?:this\s+|the\s+)?branch\s+)?|@\s*)"
-    r"((?=[0-9a-f]*[a-f])[0-9a-f]{7,40})\b"
-)
-
-#: Cue family for an *own* committed SHA (FM4, #2848). A **dedicated** widening of
-#: the co-located narrow :data:`COMMITTED_SHA_RE` by exactly one literal ``as``
-#: connector and an optional backtick before the SHA. The canonical FM4 evidence
-#: (task ``9e77f0f2b36f``) records its SHA as ``committed as `5971202d` ``; the
-#: narrow regex requires the SHA to follow the cue immediately, so the ``as``
-#: between ``committed`` and the SHA breaks its match
-#: (``COMMITTED_SHA_RE.findall("committed as `5971202d`") == []``) — reusing it
-#: would silently never fire on the real evidence. Kept *dedicated* rather than
-#: widening the narrow regex so rule 14's documented anti-false-alarm posture is
-#: untouched; the only new false-positive surface is ``committed as <hex-word>``, a
-#: strictly bounded widening of the narrow regex's already-accepted
-#: ``committed <hex-word>``. The lookahead ``(?=[0-9a-f]*[a-f])`` requires at least
-#: one hex letter (``a`` to ``f``) so a pure-decimal run (e.g. an issue number) is
-#: never read as a SHA.
+#: Captures an *own* committed git SHA only when it sits in an explicit commit
+#: context (FM4, #2848). The capture group is a 7-40 hex run with at least one
+#: hex *letter* (the lookahead ``(?=[0-9a-f]*[a-f])``) so a pure-decimal run (a
+#: 7+ digit issue number or timestamp) is never read as a SHA, and the trailing
+#: ``\b`` stops it slicing a longer alphanumeric token. The SHA must be preceded
+#: by a commit cue (``commit``/``committed``/``commits``/``sha`` then whitespace,
+#: or ``@`` with optional whitespace): without that anchor a whole-summary scan
+#: mis-binds any stray hex-only word in free-form prose (``defaced``,
+#: ``feedface``, ``deadbeef``) as a committed SHA, and a phantom SHA can never
+#: become an ancestor of ``origin/main``, so it would re-fire every cycle — a
+#: self-perpetuating false alarm. Between cue and SHA it admits an optional
+#: literal ``as`` connector (the canonical ``committed as `5971202d` `` evidence),
+#: one bounded on-branch interjection (``on (this|the) branch``, so "committed on
+#: this branch ac48a769" captures), and an optional backtick. All three are
+#: fixed-vocabulary, so they widen the cue without re-admitting arbitrary hex
+#: words. The SHA is the only capture group, so ``findall`` returns the SHAs.
 SELF_COMMITTED_SHA_RE = re.compile(
     r"(?:(?:\bcommit(?:ted|s)?\b|\bsha\b)"
     r"\s+(?:as\s+)?(?:on\s+(?:this\s+|the\s+)?branch\s+)?|@\s*)"

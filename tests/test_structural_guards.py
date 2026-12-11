@@ -23,7 +23,6 @@ from pathlib import Path
 
 import pytest
 
-from maestro.loop.lifecycle import _BUDGET_GATED_PHASES
 from tests.structural_guards import (
     _BLOCKER_PIVOT,
     _BLOCKER_SOURCE_NAMES,
@@ -35,7 +34,6 @@ from tests.structural_guards import (
     _OWED_ACT_GUARD,
     _SESSION_ATTACHMENT_GUARD,
     _STANDDOWN_RELEASE_SITES_GUARD,
-    _WIP_PRIMACY_GUARD,
     CHOKEPOINT_GUARDS,
     UNDECLARED_TOOLSET_BASELINE,
     _action_gate_installed_detector,
@@ -184,8 +182,8 @@ _PARTITION_IDS = [guard.name for guard in _PARTITION_GUARDS]
 # is available.
 # Bumped 31→32 for proposal 136's net-new reality_inventory entry. It pins
 # reality_inventory.py as the sole owner of the shipped-capability /
-# measured-problem derivation and the mint clearance, and binds
-# submit_for_review's notify to a clear_mint call in the same scope. It nests
+# measured-problem derivation, with no clear_mint binding (that binding was
+# retired with the mint clearance by proposal 162 step 2). It nests
 # inside tree_retrieval (the inventory derives the sets, tree_retrieval performs
 # the reads) and duplicates none of it, so no compensating retirement is
 # available.
@@ -207,7 +205,12 @@ _PARTITION_IDS = [guard.name for guard in _PARTITION_GUARDS]
 # Lowered 39→35 when the revenue lineage was deleted: net_burn_owner,
 # charter_owner, decision_door_owner and human_task_owner retired with their
 # subjects, and charter_store_owner was retargeted as gap_store_owner.
-_MAX_STRUCTURAL_GUARDS = 35
+# Lowered 35→33 when proposal 169 step 2 retired calibration_verdict_authority
+# and reflection_retrieval with the priced reflection they policed.
+# Lowered 33→32 when proposal 169 r3b retired wip_primacy with the directive
+# slot it policed.
+# Lowered 32→31 when proposal 165 step 2 retired generation_authority.
+_MAX_STRUCTURAL_GUARDS = 31
 
 
 def _population_within_budget(count: int) -> bool:
@@ -607,12 +610,11 @@ def test_skeleton_allowlist_names_live_carriers() -> None:
 
 _TAIL_GUARD_NAMES: frozenset[str] = frozenset(
     {
-        # Proposal 113 — a priced budget-gated phase must carry a cadence branch.
-        "test_priced_introspection_phase_is_cadence_gated",
-        # Proposal 116 step 9 — the three task↔evolution decoupling master switches.
+        # Proposal 116 step 9 — the task↔evolution decoupling master switches
+        # (the generate_task scheduling guard retired with self-directed
+        # generation, proposal 169 step 4, and the promotion-pressure guard with
+        # the directive slot, proposal 169 r3b).
         "test_source_task_id_consumption_is_reuse_flag_gated",
-        "test_generate_task_scheduling_is_master_switch_gated",
-        "test_promotion_pressure_sites_name_master_switch",
         # Issue #4127 — a shrink-only baseline of tool-undeclared QueryOptions; a
         # set-equality ratchet, not a detector/allowlist shape the registry models.
         "test_undeclared_toolset_ratchet_is_shrink_only",
@@ -621,7 +623,12 @@ _TAIL_GUARD_NAMES: frozenset[str] = frozenset(
 
 # A literal integer, not ``len(_TAIL_GUARD_NAMES)`` — a self-sizing cap is not a
 # cap. Raising it is the reviewed diff the registry budget already demands.
-_MAX_TAIL_GUARDS = 5
+# Lowered 5→4 when proposal 169 step 2 retired the priced-introspection
+# cadence guard with the contemplate phase it policed, and 4→3 when proposal
+# 169 step 4 retired the generate_task scheduling guard with that phase, and
+# 3→2 when proposal 169 r3b retired the promotion-pressure guard with the
+# branch_promotion_pressure_enabled switch.
+_MAX_TAIL_GUARDS = 2
 
 
 def _tail_guards_within_budget(count: int) -> bool:
@@ -708,7 +715,7 @@ def test_tail_guard_detector_flags_and_exempts() -> None:
 
     In-memory (default 5s budget), driving every branch over a synthetic runner
     source without touching the real tree. Flagged: a tail-guard-shaped test reading
-    a ``_MAESTRO_ROOT``-derived path constant and naming no registry object — a fifth
+    a ``_MAESTRO_ROOT``-derived path constant and naming no registry object — a fourth
     guard landing with every existing fence green is exactly the bad state this rule
     exists to catch — as is a test whose only live-source reach is an injected
     module-scoped fixture, pinning that a fixture confers no exemption of its own.
@@ -759,7 +766,7 @@ def test_tail_guard_population_within_budget() -> None:
     """The live tail-guard ledger fits its own population budget.
 
     In-memory (default 5s budget). The same zero-sum rule
-    :func:`test_registry_population_within_budget` applies to the registry: a fifth
+    :func:`test_registry_population_within_budget` applies to the registry: a fourth
     in-runner guard means retiring one, migrating one into ``CHOKEPOINT_GUARDS``, or
     raising the cap in the same reviewed diff with a reason.
     """
@@ -818,14 +825,13 @@ def test_in_file_tail_guards_are_enumerated() -> None:
 
 # ── Detector-branch hardening ──────────────────────────────────────────────────
 #
-# The live-work, CI-truth, merge-truth, and WIP-primacy entries' ``synthetic_bypass``
-# / ``synthetic_ok`` controls exercise only a subset of each detector's shapes — the
-# plain ``==`` shape for live-work / CI-truth, only the ``ast.Attribute`` call shape
-# for merge-truth, and only the ``Finish PR #`` marker for WIP-primacy — so the wider
+# The live-work, CI-truth, and merge-truth entries' ``synthetic_bypass`` /
+# ``synthetic_ok`` controls exercise only a subset of each detector's shapes — the
+# plain ``==`` shape for live-work / CI-truth and only the ``ast.Attribute`` call
+# shape for merge-truth — so the wider
 # detector branches — the bare-``status`` name operand, the ``in`` / ``not in``
 # membership shape, the non-live near-miss literals, the ambiguous conclusion tokens
-# that must *not* flag, the bare ``ast.Name`` primitive call, and the ``Hand off PR #``
-# handoff marker — were, until their bespoke twins were retired, covered only by the
+# that must *not* flag, and the bare ``ast.Name`` primitive call — were, until their bespoke twins were retired, covered only by the
 # retired files' dedicated detector tests. These cases port that coverage into the
 # registry so those branches keep an explicit assertion, not just the real-tree scan.
 
@@ -875,7 +881,7 @@ def test_live_work_detector_ignores_non_live_and_out_of_scope_literals() -> None
     """Comparisons against non-live / out-of-scope status literals never flag.
 
     ``PlanStep`` (``"done"``), the exact-title corpus (``"failed"``), the rejection
-    cooldown (``"rejected"``), and ``PublicationProposal`` (``"pending_approval"`` —
+    cooldown (``"rejected"``), and a non-plan record (``"pending_approval"`` —
     a near-miss on the live ``"pending_review"``) are structurally out of scope, so
     they need no allowlist entry. Reproduces the retired dedicated detector test.
     """
@@ -1066,51 +1072,6 @@ def test_action_gate_detector_reads_an_unreadable_grant_as_bash_granting() -> No
             "hooks=make_task_tool_hooks(frozenset({b}))",
         ),
     ) is None
-
-
-def test_wip_primacy_detector_flags_handoff_variant() -> None:
-    """The ``Hand off PR #`` directive variant flags, like the ``Finish PR #`` bypass.
-
-    Reproduces the detector coverage the retired ``test_wip_primacy_chokepoint.py``
-    carried that the registry entry's ``synthetic_bypass`` — a single ``Finish PR #``
-    f-string write — does not exercise: the merge-ready ``Hand off PR #`` sibling
-    marker in ``_WIP_DIRECTIVE_MARKERS`` is still flagged when written to
-    ``next_task_directive`` via an f-string outside the gate. Parallels
-    ``test_guard_flags_a_handoff_variant_bypass`` from the retired file.
-    """
-    source = (
-        "def rival_handoff(self, pr):\n"
-        "    self.model.next_task_directive = (\n"
-        '        f"Hand off PR #{pr} to Thomas — merge it or close it."\n'
-        "    )\n"
-    )
-    hits = _scan_with(_WIP_PRIMACY_GUARD, source)
-    assert _flagged_lines(hits) == [2]
-    assert "WIP-focus directive in rival_handoff" in "\n".join(hits)
-
-
-def test_wip_primacy_detector_ignores_marker_in_non_directive_write() -> None:
-    """A WIP marker in a plain, non-``next_task_directive`` assignment never flags.
-
-    Reproduces the negative-case coverage the retired
-    ``test_wip_primacy_chokepoint.py`` carried in
-    ``test_non_wip_directive_write_is_not_flagged``: the ``targets_directive is
-    False`` branch of ``_wip_directive_detector`` with a marker *present* — a
-    ``"Finish PR #"`` / ``"Hand off PR #"`` literal assigned to some other name,
-    not the directive attribute. Neither the ``synthetic_bypass`` (marker on a
-    directive write) nor the ``synthetic_ok`` (directive write, no marker) nor the
-    ported handoff test exercises this shape, and the scanned modules carry no
-    such literal so ``test_live_scan_is_clean`` never reaches it either. Without
-    this case a future refactor dropping the ``targets_directive`` guard — flagging
-    any assignment whose static RHS carries a marker — would over-fire undetected.
-    """
-    source = (
-        "def not_a_directive_write(self, pr):\n"
-        "    other = 'Finish PR #1 — not a directive write'\n"
-        '    handoff = f"Hand off PR #{pr} — also not a directive"\n'
-        "    return other, handoff\n"
-    )
-    assert _scan_with(_WIP_PRIMACY_GUARD, source) == []
 
 
 def test_retired_landing_bind_detector_flags_redef_and_reference_not_survivor() -> None:
@@ -1633,119 +1594,18 @@ def test_owed_act_owner_defines_every_guarded_name() -> None:
     assert missing == [], f"pr_owed_act.py no longer defines: {missing}"
 
 
-# ── Priced-introspection cadence guard (proposal 113) ───────────────────────────
-#
-# The chokepoint that keeps a priced, budget-gated introspection phase from
-# silently reverting to running every un-throttled iteration. ``contemplate``
-# issues two token-spending SDK calls per run (the priced ``introspect`` +
-# ``update_self_model``) and is a member of ``_BUDGET_GATED_PHASES``; the invariant
-# is that every such priced phase carries an explicit ``if phase == "<name>":``
-# cadence branch in ``phase_will_run`` whose body performs an ``iteration % <n>``
-# modulo. Without the branch the phase falls through ``phase_will_run``'s default
-# ``return True`` and fires on every iteration — the exact regression this guard
-# forbids.
-_LIFECYCLE_PATH = _MAESTRO_ROOT / "loop" / "lifecycle.py"
-
-# Curated set of budget-gated phases that issue priced introspection and so must be
-# cadence-gated. Keyed by name so a new priced phase forces a reviewed addition here.
-_PRICED_INTROSPECTION_PHASES: frozenset[str] = frozenset({"contemplate"})
-
-
-def _find_phase_will_run(tree: ast.AST) -> ast.FunctionDef:
-    """Return the ``phase_will_run`` ``FunctionDef`` node from a parsed lifecycle tree."""
-    funcs = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "phase_will_run"
-    ]
-    assert funcs, "phase_will_run not found in lifecycle.py"
-    return funcs[0]
-
-
-def _tests_phase_equals(test: ast.expr, phase_name: str) -> bool:
-    """True when *test* is the comparison ``phase == "<phase_name>"``."""
-    return (
-        isinstance(test, ast.Compare)
-        and isinstance(test.left, ast.Name)
-        and test.left.id == "phase"
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.Eq)
-        and len(test.comparators) == 1
-        and isinstance(test.comparators[0], ast.Constant)
-        and test.comparators[0].value == phase_name
-    )
-
-
-def _phase_branch_has_iteration_modulo(func: ast.AST, phase_name: str) -> bool:
-    """True when ``phase_will_run`` gates *phase_name* on an ``iteration % <n>`` modulo.
-
-    Walks for an ``if phase == "<phase_name>":`` branch whose body (recursively)
-    contains an :class:`ast.BinOp` with :class:`ast.Mod` whose left operand is the
-    name ``iteration`` — the cadence idiom every sibling phase uses.
-    """
-    for node in ast.walk(func):
-        if not (isinstance(node, ast.If) and _tests_phase_equals(node.test, phase_name)):
-            continue
-        for sub in node.body:
-            for child in ast.walk(sub):
-                if (
-                    isinstance(child, ast.BinOp)
-                    and isinstance(child.op, ast.Mod)
-                    and isinstance(child.left, ast.Name)
-                    and child.left.id == "iteration"
-                ):
-                    return True
-    return False
-
-
-class _StripPhaseBranch(ast.NodeTransformer):
-    """Deletes every ``if phase == "<phase_name>":`` branch from a parsed tree."""
-
-    def __init__(self, phase_name: str) -> None:
-        self._phase = phase_name
-
-    def visit_If(self, node: ast.If) -> ast.AST | None:
-        self.generic_visit(node)
-        if _tests_phase_equals(node.test, self._phase):
-            return None
-        return node
-
-
-def test_priced_introspection_phase_is_cadence_gated() -> None:
-    """Every priced budget-gated phase carries an ``iteration % <n>`` cadence branch.
-
-    Proposal 113's chokepoint: ``contemplate`` spends tokens on every run
-    (``introspect`` + ``update_self_model``) and is a ``_BUDGET_GATED_PHASES``
-    member, so it must be gated behind an explicit cadence branch in
-    ``phase_will_run`` — otherwise it falls through the default ``return True`` and
-    fires every iteration. The live tree passes; a mutated copy with the branch
-    stripped is flagged, proving the guard bites (synthetic parity).
-    """
-    source = _LIFECYCLE_PATH.read_text(encoding="utf-8")
-    func = _find_phase_will_run(ast.parse(source))
-    for phase in _PRICED_INTROSPECTION_PHASES:
-        assert phase in _BUDGET_GATED_PHASES, phase
-        assert _phase_branch_has_iteration_modulo(func, phase), phase
-    # Synthetic parity: strip each priced phase's branch and confirm the modulo
-    # detector no longer finds a cadence gate — the shape this guard forbids.
-    for phase in _PRICED_INTROSPECTION_PHASES:
-        mutated = _StripPhaseBranch(phase).visit(ast.parse(source))
-        mutated_func = _find_phase_will_run(mutated)
-        assert not _phase_branch_has_iteration_modulo(mutated_func, phase), phase
-
-
 # ── Task↔evolution decoupling guards (proposal 116 step 9) ──────────────────────
 #
-# The task↔evolution decoupling rests on three permanent master switches
-# (``[loop] task_branch_reuse_enabled``, ``[loop] self_directed_tasks_enabled``,
-# ``[audit] branch_promotion_pressure_enabled``), pinned only behaviorally by
-# flag-flipping tests that exercise the paths they construct. Nothing behavioral
-# stops an unguarded ``source_task_id`` base consumer, an un-switched
-# ``generate_task`` scheduling branch, or an ungated promotion-pressure site
-# from silently regrowing beside those tests. The three bespoke tail guards
-# below parse the live modules and forbid exactly those shapes — the
+# The task↔evolution decoupling rests on one permanent master switch
+# (``[loop] task_branch_reuse_enabled``; the generation switch retired with
+# self-directed generation in proposal 169 step 4, and the promotion-pressure
+# switch with the directive slot in proposal 169 r3b), pinned only
+# behaviorally by flag-flipping tests that exercise the paths it constructs.
+# Nothing behavioral stops an unguarded ``source_task_id`` base consumer from
+# silently regrowing beside those tests. The bespoke tail guard
+# below parses the live modules and forbids exactly that shape — the
 # priced-introspection cadence idiom above, not ``ChokepointGuard`` registry
-# entries. They are ledgered all the same: each rides the ``_TAIL_GUARD_NAMES``
+# entries. It is ledgered all the same: it rides the ``_TAIL_GUARD_NAMES``
 # list and the ``_MAX_TAIL_GUARDS`` budget, which bound the in-runner route the
 # way ``_MAX_STRUCTURAL_GUARDS`` bounds the registry.
 _EVOLUTION_PATH = _MAESTRO_ROOT / "evolution.py"
@@ -1755,7 +1615,6 @@ _EVOLUTION_PATH = _MAESTRO_ROOT / "evolution.py"
 _REUSE_GUARDED_FUNCTIONS: frozenset[str] = frozenset({"implement", "create_pr"})
 
 _REUSE_FLAG = "task_branch_reuse_enabled"
-_PROMOTION_FLAG = "branch_promotion_pressure_enabled"
 
 
 def _references_attribute(node: ast.AST, attr: str) -> bool:
@@ -1927,158 +1786,6 @@ def test_source_task_id_consumption_is_reuse_flag_gated() -> None:
     assert _unguarded_source_task_id_lines(orelse_functions["create_pr"]) == [11]
 
 
-def _generate_task_branch_is_switch_gated(func: ast.FunctionDef) -> bool:
-    """True when the ``generate_task`` branch exists and reads the master switch.
-
-    Required presence: a deleted ``if phase == "generate_task":`` branch also
-    returns ``False`` — the phase would fall through ``phase_will_run``'s
-    default ``return True`` and schedule regardless of
-    ``self_directed_tasks_enabled``.
-    """
-    for node in ast.walk(func):
-        if isinstance(node, ast.If) and _tests_phase_equals(
-            node.test, "generate_task"
-        ):
-            return any(
-                _references_attribute(stmt, "self_directed_tasks_enabled")
-                for stmt in node.body
-            )
-    return False
-
-
-def test_generate_task_scheduling_is_master_switch_gated() -> None:
-    """``generate_task`` scheduling stays behind ``self_directed_tasks_enabled``.
-
-    Proposal 116 step 9: the self-directed channel's only scheduling site is
-    the ``if phase == "generate_task":`` branch in ``phase_will_run``; dropping
-    the master-switch conjunct (or the branch itself) would re-enable
-    self-directed task generation unconditionally. The live tree passes; both
-    mutations — branch stripped, conjunct stripped — are flagged
-    (synthetic parity).
-    """
-    source = _LIFECYCLE_PATH.read_text(encoding="utf-8")
-    assert _generate_task_branch_is_switch_gated(
-        _find_phase_will_run(ast.parse(source))
-    )
-    stripped_branch = _StripPhaseBranch("generate_task").visit(ast.parse(source))
-    assert not _generate_task_branch_is_switch_gated(
-        _find_phase_will_run(stripped_branch)
-    )
-    stripped_flag = _StripFlagConjunct("self_directed_tasks_enabled").visit(
-        ast.parse(source)
-    )
-    assert not _generate_task_branch_is_switch_gated(
-        _find_phase_will_run(stripped_flag)
-    )
-
-
-# Curated promotion-pressure surface (proposal 116 step 6): module path,
-# relative to the ``maestro`` package, → the functions that must consult
-# ``branch_promotion_pressure_enabled`` before emitting promotion pressure. A
-# new promotion-pressure site forces a reviewed addition here, mirroring the
-# ``_PRICED_INTROSPECTION_PHASES`` curation idiom. Keep in lockstep with the
-# ``branch_promotion_pressure_enabled`` reason string in
-# ``tests/test_cutover_flag_collapse.py::_MASTER_SWITCH_FLAGS``, which
-# enumerates the same surface in prose — reconcile both when either changes.
-_PROMOTION_PRESSURE_SITES: dict[str, frozenset[str]] = {
-    "audit_checks.py": frozenset({"_registered_audit_checks", "run_all_checks"}),
-    "task_gates.py": frozenset(
-        {"_promotable_backlog_run", "_integration_cadence_run"}
-    ),
-    "loop/task_generation.py": frozenset({"generate_task"}),
-    "loop/task_record.py": frozenset({"apply_merge_clean_promotion_directive"}),
-    "loop/contemplation.py": frozenset({"contemplate"}),
-    "loop/self_audit.py": frozenset({"audit_self_model"}),
-}
-
-
-def _flag_reference_names(node: ast.AST) -> set[str]:
-    """Return every identifier *node*'s subtree could read a flag through.
-
-    The function-scoped name-set idiom of ``tests/test_identity_prompt_slabs.py``
-    (``_find_method`` + collected ``ast.Attribute.attr`` names), widened to
-    bare names, parameters, and keyword arguments because the audit-check
-    registry threads ``branch_promotion_pressure_enabled`` as a function
-    parameter rather than a config attribute read.
-    """
-    names: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Attribute):
-            names.add(child.attr)
-        elif isinstance(child, ast.Name):
-            names.add(child.id)
-        elif isinstance(child, (ast.arg, ast.keyword)) and child.arg is not None:
-            names.add(child.arg)
-    return names
-
-
-class _StripPromotionFlagReferences(ast.NodeTransformer):
-    """Renames every ``branch_promotion_pressure_enabled`` reference away.
-
-    Covers all four forms ``_flag_reference_names`` collects (attribute, bare
-    name, parameter, keyword argument) so the mutated subtree carries no trace
-    of the master switch — the shape of a site whose gate was deleted.
-    """
-
-    _REPLACEMENT = "promotion_pressure_gate_removed"
-
-    def visit_Attribute(self, node: ast.Attribute) -> ast.Attribute:
-        self.generic_visit(node)
-        if node.attr == _PROMOTION_FLAG:
-            node.attr = self._REPLACEMENT
-        return node
-
-    def visit_Name(self, node: ast.Name) -> ast.Name:
-        if node.id == _PROMOTION_FLAG:
-            node.id = self._REPLACEMENT
-        return node
-
-    def visit_arg(self, node: ast.arg) -> ast.arg:
-        if node.arg == _PROMOTION_FLAG:
-            node.arg = self._REPLACEMENT
-        return node
-
-    def visit_keyword(self, node: ast.keyword) -> ast.keyword:
-        self.generic_visit(node)
-        if node.arg == _PROMOTION_FLAG:
-            node.arg = self._REPLACEMENT
-        return node
-
-
-def test_promotion_pressure_sites_name_master_switch() -> None:
-    """Every curated promotion-pressure site consults the master switch.
-
-    Proposal 116 step 9: with ``branch_promotion_pressure_enabled`` off the
-    whole promotion surface is silent, so every function in
-    ``_PROMOTION_PRESSURE_SITES`` must reference the switch — an ungated (or
-    renamed-away) site is exactly the regrowth this guard forbids. The live
-    tree passes; stripping the references from one live function's re-parsed
-    subtree flags that function and no other (synthetic parity).
-    """
-    for module_path, names in _PROMOTION_PRESSURE_SITES.items():
-        source = (_MAESTRO_ROOT / module_path).read_text(encoding="utf-8")
-        functions = _find_named_functions(ast.parse(source), names, module_path)
-        for name in sorted(names):
-            flag_names = _flag_reference_names(functions[name])
-            assert _PROMOTION_FLAG in flag_names, f"{module_path}::{name}"
-    # Synthetic parity: strip every master-switch reference from one live
-    # function's re-parsed subtree; the predicate must fail for exactly that
-    # function while its module siblings stay clean.
-    mutated_module, mutated_name = "loop/contemplation.py", "contemplate"
-    source = (_MAESTRO_ROOT / mutated_module).read_text(encoding="utf-8")
-    site_names = _PROMOTION_PRESSURE_SITES[mutated_module]
-    mutated_functions = _find_named_functions(
-        ast.parse(source), site_names, mutated_module
-    )
-    _StripPromotionFlagReferences().visit(mutated_functions[mutated_name])
-    for name in sorted(site_names):
-        flagged = _PROMOTION_FLAG in _flag_reference_names(mutated_functions[name])
-        if name == mutated_name:
-            assert flagged is False, f"{mutated_module}::{name}"
-        else:
-            assert flagged is True, f"{mutated_module}::{name}"
-
-
 # ── Session-attachment fence granularity (issue #2957) ─────────────────────────
 #
 # ``session_attachment``'s ``(module, function)`` allowlist is *whole-function*:
@@ -2163,8 +1870,8 @@ def _function_spans_by_module(
 ) -> dict[str, dict[str, int]]:
     """Map basename -> {function name: longest span} over ``(basename, source)`` pairs.
 
-    Merges files that *share* a basename — ``artifact_review.py`` exists
-    both at ``maestro/`` top level and under ``maestro/prompts/`` — the way the house helper :func:`functions_by_module`
+    Merges files that *share* a basename — ``base.py`` exists
+    both under ``maestro/notifications/`` and under ``maestro/providers/`` — the way the house helper :func:`functions_by_module`
     does, because the allowlist is keyed by basename too (``scan_source`` is
     passed ``path.name``). A last-wins ``{path.name: ...}`` build would keep only
     the twin scanned last, so an oversized function in the *other* twin would
@@ -2179,19 +1886,21 @@ def _function_spans_by_module(
 
 
 def test_session_attachment_fences_run_loop_phase_bodies() -> None:
-    """A bare ``await query(...)`` inside ``loop/iteration.py``'s ``run_loop`` flags (#2957).
+    """A bare ``await query(...)`` in ``run_loop`` or ``_run_loop_body`` flags (#2957).
 
     The live tree scans clean — asserted first, so the seeded case cannot pass
     vacuously against a source that was already violating. Planting an
-    unconditional ``await query(...)`` in ``run_loop``'s body then flags it,
-    attributed to ``run_loop``: the phase dispatch is inside the fence, not
+    unconditional ``await query(...)`` in ``run_loop`` (the sink-owning wrapper)
+    or ``_run_loop_body`` (which holds the phase dispatch) then flags it,
+    attributed to that function: the phase dispatch is inside the fence, not
     exempted wholesale by an allowlist entry naming the whole loop.
     """
     source = (_MAESTRO_ROOT / "loop" / "iteration.py").read_text(encoding="utf-8")
     assert _scan_agent_for_session_attachment(source, "iteration.py") == []
-    seeded, line = _seed_bare_query(source, "run_loop")
-    hits = _scan_agent_for_session_attachment(seeded, "iteration.py")
-    assert f"iteration.py:{line} — unconditional query() in run_loop" in hits, hits
+    for function in ("run_loop", "_run_loop_body"):
+        seeded, line = _seed_bare_query(source, function)
+        hits = _scan_agent_for_session_attachment(seeded, "iteration.py")
+        assert f"iteration.py:{line} — unconditional query() in {function}" in hits, hits
 
 
 def test_session_attachment_flags_attribute_form_query() -> None:
@@ -2205,8 +1914,8 @@ def test_session_attachment_flags_attribute_form_query() -> None:
         "    sdk = load()\n"
         "    await sdk.query(prompt='hi')\n"
     )
-    hits = _scan_agent_for_session_attachment(source, "task_generation.py")
-    assert hits == ["task_generation.py:3 — unconditional query() in some_phase"]
+    hits = _scan_agent_for_session_attachment(source, "implementation.py")
+    assert hits == ["implementation.py:3 — unconditional query() in some_phase"]
 
 
 def test_session_attachment_blesses_attribute_form_fallback() -> None:
@@ -2219,20 +1928,20 @@ def test_session_attachment_blesses_attribute_form_fallback() -> None:
         "    else:\n"
         "        await sdk.query(prompt='hi')\n"
     )
-    assert _scan_agent_for_session_attachment(source, "task_generation.py") == []
+    assert _scan_agent_for_session_attachment(source, "implementation.py") == []
 
 
 def test_session_attachment_fences_loop_collaborators() -> None:
-    """Neutralising ``generate_task``'s session guard flags its fallback (#4131).
+    """Neutralising ``_replan_for_scope``'s session guard flags its fallback (#4131).
 
     The live module scans clean first, so the seeded case cannot pass vacuously.
     The mutation is in memory only: ``if session is not None:`` enclosing the
     ``query`` call becomes ``if False:``, leaving the call outside any
     blessed fallback branch.
     """
-    path = _MAESTRO_ROOT / "loop" / "task_generation.py"
+    path = _MAESTRO_ROOT / "loop" / "implementation.py"
     source = path.read_text(encoding="utf-8")
-    assert _scan_agent_for_session_attachment(source, "task_generation.py") == []
+    assert _scan_agent_for_session_attachment(source, "implementation.py") == []
     tree = ast.parse(source)
 
     def _is_query_await(child: ast.AST) -> bool:
@@ -2264,8 +1973,10 @@ def test_session_attachment_fences_loop_collaborators() -> None:
     assert guard_text.strip() == "if session is not None:"
     lines[guard.lineno - 1] = guard_text.replace("session is not None", "False")
     seeded = "\n".join(lines) + "\n"
-    hits = _scan_agent_for_session_attachment(seeded, "task_generation.py")
-    expected = f"task_generation.py:{call_line} — unconditional query() in generate_task"
+    hits = _scan_agent_for_session_attachment(seeded, "implementation.py")
+    expected = (
+        f"implementation.py:{call_line} — unconditional query() in _replan_for_scope"
+    )
     assert expected in hits, hits
 
 
@@ -2294,14 +2005,15 @@ def test_session_attachment_allowlist_exempts_no_oversized_function() -> None:
     )
     assert ("agent.py", "run_loop") not in _SESSION_ATTACHMENT_GUARD.allowlist
     assert ("iteration.py", "run_loop") not in _SESSION_ATTACHMENT_GUARD.allowlist
+    assert ("iteration.py", "_run_loop_body") not in _SESSION_ATTACHMENT_GUARD.allowlist
 
 
 def test_function_spans_merge_across_duplicate_basenames() -> None:
     """Twin files sharing a basename merge, keeping the longest span per name.
 
     The span budget above is keyed by basename because the allowlist is, and
-    ``maestro/`` holds real twins (``artifact_review.py``,
-    top level and under ``prompts/``). A last-wins build would let whichever twin
+    ``maestro/`` holds real twins (``base.py``,
+    under ``notifications/`` and ``providers/``). A last-wins build would let whichever twin
     is scanned last erase the other's spans, so an oversized allowlisted function
     would measure 0 and pass — the #2957 blind spot, reopened. Asserted in both
     orders so the merge cannot be order-dependent.

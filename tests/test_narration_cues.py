@@ -3,8 +3,8 @@
 This leaf module is the single definition site for the prose cues Maestro's
 grounding pipeline reads back from its own task narration. The tests are pure
 regex/constant characterization plus two structural invariants: the narrow⊆wide
-committed-SHA containment, and the import-site identity that proves both consumers
-(``outcome_grounding`` and ``audit_checks``) key on the one shared object. No
+committed-SHA containment, and the import-site identity that proves
+``outcome_grounding`` keys on the one shared object. No
 ``mem_fs`` or mocked oracles are needed — these cues touch no filesystem, network,
 or subprocess.
 """
@@ -70,35 +70,7 @@ def test_resolution_re_matches_whole_word_even_under_negation() -> None:
     assert narration_cues.RESOLUTION_RE.search("not yet fixed") is not None
 
 
-# ── ESCALATION_PROSE_MARKER: substring stem ─────────────────────────────
-
-
-@pytest.mark.parametrize("text", ["escalating", "escalation", "Escalating now", "escalated"])
-def test_escalation_marker_matches_escalation_prose(text: str) -> None:
-    """The ``escalat`` stem catches the escalation word family."""
-    assert narration_cues.ESCALATION_PROSE_MARKER in text.lower()
-
-
-@pytest.mark.parametrize("text", ["calibrate", "scalar", "the plan progressed"])
-def test_escalation_marker_ignores_unrelated_words(text: str) -> None:
-    """The stem never matches unrelated words."""
-    assert narration_cues.ESCALATION_PROSE_MARKER not in text.lower()
-
-
-# ── committed-SHA cues: narrow, wide, and narrow⊆wide containment ────────
-
-#: Corpus of commit-cue phrasings and non-cue hex words exercised by both
-#: regexes. Kept as one list so the containment test sees every interesting case.
-_SHA_CUE_CORPUS = [
-    "committed ac48a769",
-    "committed on this branch ac48a769",
-    "@ac48a769",
-    "sha ac48a769",
-    "committed as `5971202d`",
-    "committed as deadbeef",
-    "the build deadbeef was green",  # cue-less hex word — no SHA
-    "commit 1234567",  # pure decimal — lookahead rejects
-]
+# ── committed-SHA cue ────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -108,42 +80,18 @@ _SHA_CUE_CORPUS = [
         ("committed on this branch ac48a769", {"ac48a769"}),
         ("@ac48a769", {"ac48a769"}),
         ("sha ac48a769", {"ac48a769"}),
-        ("committed as `5971202d`", set()),  # narrow rejects the ``as`` connector
-        ("the build deadbeef was green", set()),  # no commit cue
-        ("commit 1234567", set()),  # no hex letter — the lookahead rejects it
-    ],
-)
-def test_narrow_committed_sha_re(text: str, expected: set[str]) -> None:
-    """The narrow regex binds a SHA only on an immediate commit cue."""
-    assert set(narration_cues.COMMITTED_SHA_RE.findall(text.lower())) == expected
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("committed ac48a769", {"ac48a769"}),
-        ("committed as `5971202d`", {"5971202d"}),  # wide accepts the ``as`` connector
+        ("committed as `5971202d`", {"5971202d"}),  # accepts the ``as`` connector
         ("committed as deadbeef", {"deadbeef"}),
         ("the build deadbeef was green", set()),
         ("commit 1234567", set()),
     ],
 )
 def test_wide_self_committed_sha_re(text: str, expected: set[str]) -> None:
-    """The wide regex additionally accepts the ``committed as `<sha>``` shape."""
+    """The regex binds a SHA on a commit cue, including ``committed as `<sha>```."""
     assert set(narration_cues.SELF_COMMITTED_SHA_RE.findall(text.lower())) == expected
 
 
-@pytest.mark.parametrize("text", _SHA_CUE_CORPUS)
-def test_narrow_is_subset_of_wide(text: str) -> None:
-    """Every narrow committed-SHA match is also a wide match: the wide regex is a
-    strict superset, so an independent edit can never split their coverage."""
-    lowered = text.lower()
-    narrow = set(narration_cues.COMMITTED_SHA_RE.findall(lowered))
-    wide = set(narration_cues.SELF_COMMITTED_SHA_RE.findall(lowered))
-    assert narrow <= wide
-
-
-# ── import-site identity: both consumers key on the one shared object ────
+# ── import-site identity: the consumer keys on the one shared object ────
 
 
 def test_outcome_grounding_keys_on_shared_cues() -> None:
@@ -151,16 +99,6 @@ def test_outcome_grounding_keys_on_shared_cues() -> None:
     objects, not private copies."""
     assert outcome_grounding._RESOLUTION_RE is narration_cues.RESOLUTION_RE
     assert outcome_grounding._SELF_COMMITTED_SHA_RE is narration_cues.SELF_COMMITTED_SHA_RE
-
-
-def test_audit_checks_keys_on_shared_cues() -> None:
-    """``audit_checks_phantom`` (the phantom rules split out of ``audit_checks``)
-    binds the shared narrow committed-SHA regex and escalation stem."""
-    assert audit_checks_phantom._COMMITTED_SHA_RE is narration_cues.COMMITTED_SHA_RE
-    assert (
-        audit_checks_phantom._ESCALATION_PROSE_MARKER
-        is narration_cues.ESCALATION_PROSE_MARKER
-    )
 
 
 # ── #2970 structural guard: keyword-bearing sensor prose must be registered ──
@@ -187,9 +125,8 @@ def _unregistered_keyword_phrases(
 
     Only non-empty ``tuple`` constants whose entries are all ``str`` or ``Marker``
     are inspected. ``Marker`` is a ``StrEnum``, so admitting ``(str, Marker)``
-    (rather than plain ``str``) is what keeps a Marker-bearing vocabulary such as
-    :data:`maestro.audit_checks_phantom._ON_BRANCH_HANDOFF_MARKERS` from being skipped
-    wholesale — and it makes the inner ``Marker`` pass-over below manifestly
+    (rather than plain ``str``) is what keeps a Marker-bearing vocabulary from being
+    skipped wholesale — and it makes the inner ``Marker`` pass-over below manifestly
     reachable rather than reliant on that ``StrEnum`` coincidence. Within an
     inspected tuple, ``Marker`` members are protected by the scrub's own marker loop
     and the :data:`_DELIBERATELY_SCRUBBED` CAUSED phrases are exempt (r1), so both
@@ -256,9 +193,8 @@ def test_keyword_bearing_vocab_entries_are_registered(module: ModuleType) -> Non
 def test_registration_guard_inspects_marker_bearing_vocab() -> None:
     """The #2970 guard reaches *into* Marker+string mixed vocabularies (review r1).
 
-    :data:`maestro.audit_checks_phantom._ON_BRANCH_HANDOFF_MARKERS` — the rule-14 on-branch
-    handoff vocabulary this PR exists to protect — deliberately mixes ``Marker``
-    members with the keyword-bearing string phrases the scrub must preserve. The
+    An on-branch handoff vocabulary may mix ``Marker`` members with the
+    keyword-bearing string phrases the scrub must preserve. The
     guard's ``isinstance(entry, (str, Marker))`` admission is what lets it inspect
     such a tuple instead of skipping it wholesale, so a keyword-bearing phrase dropped
     straight into a Marker-bearing tuple — rather than registered via
@@ -267,10 +203,6 @@ def test_registration_guard_inspects_marker_bearing_vocab() -> None:
     synthetic tuple below would be skipped and the raw phrase would slip through,
     reopening #2970.
     """
-    # The real rule-14 tuple genuinely mixes Marker members with plain-string phrases.
-    real = audit_checks_phantom._ON_BRANCH_HANDOFF_MARKERS
-    assert any(isinstance(entry, Marker) for entry in real)
-    assert any(not isinstance(entry, Marker) for entry in real)
     # A Marker-bearing tuple carrying an unregistered keyword phrase is reported; its
     # keyword-free sibling and its Marker member are correctly passed over.
     synthetic: dict[str, object] = {

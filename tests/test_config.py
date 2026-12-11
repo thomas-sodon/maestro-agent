@@ -11,7 +11,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -73,7 +73,6 @@ def test_config_new_fields_defaults() -> None:
     assert config.implement_timeout == 120
     assert config.pr_creation_timeout == 60
     assert config.gh_timeout == 30
-    assert config.shutdown_timeout == 10.0
     assert config.rejection_reason_max == 2000
     assert config.max_page_size == 500
     assert config.log_buffer_size == 500
@@ -96,7 +95,6 @@ def test_config_new_fields_defaults() -> None:
     assert config.cov_fail_under == 97
     assert config.email_address is None
     assert config.email_password is None
-    assert config.email_thomas is None
     assert config.email_smtp_host == "smtp.zoho.com"
     assert config.email_smtp_port == 587
     assert config.email_imap_host == "imap.zoho.com"
@@ -240,6 +238,9 @@ def test_dataclass_defaults_match_toml() -> None:
         # Deliberately on in the committed TOML (the measured harm is on the
         # host-shared slot directory) while the dataclass keeps today's behaviour.
         "gate_lease_admission_cap_enabled",
+        # Raised 1 -> 2 in the committed TOML by the proposal 159 G-C operator
+        # act; the dataclass keeps the proposal 165 default of 1.
+        "evolution_fuel_max_live_mints",
     }
     for key, value in toml_vals.items():
         if key in _skip_fields:
@@ -252,6 +253,8 @@ def test_dataclass_defaults_match_toml() -> None:
     assert toml_vals["github_reviewer"] == ""
     assert toml_vals["gate_lease_admission_cap_enabled"] is True
     assert config.gate_lease_admission_cap_enabled is False
+    assert toml_vals["evolution_fuel_max_live_mints"] == 2
+    assert config.evolution_fuel_max_live_mints == 1
 
 
 # =====================================================================
@@ -280,7 +283,7 @@ def test_config_accepts_valid_sdk_provider(provider: str) -> None:
 
 
 def test_config_accepts_valid_phase_provider() -> None:
-    Config(sdk_phase_providers={"artifact_review": "openai"}).validate()
+    Config(sdk_phase_providers={"rejection": "openai"}).validate()
 
 
 def test_config_rejects_unknown_phase_name() -> None:
@@ -290,9 +293,9 @@ def test_config_rejects_unknown_phase_name() -> None:
 
 
 def test_config_rejects_unknown_phase_provider_value() -> None:
-    config = Config(sdk_phase_providers={"artifact_review": "bogus"})
+    config = Config(sdk_phase_providers={"rejection": "bogus"})
     with pytest.raises(
-        ValueError, match=r"sdk_phase_providers\['artifact_review'\] must be one of",
+        ValueError, match=r"sdk_phase_providers\['rejection'\] must be one of",
     ):
         config.validate()
 
@@ -302,7 +305,7 @@ def test_config_rejects_phase_providers_without_session_reuse() -> None:
     override with session reuse off could never take effect — fail loud rather
     than silently ignore it."""
     config = Config(
-        sdk_phase_providers={"contemplation": "cli_paced"},
+        sdk_phase_providers={"rejection": "cli_paced"},
         enable_session_reuse=False,
     )
     with pytest.raises(
@@ -314,7 +317,7 @@ def test_config_rejects_phase_providers_without_session_reuse() -> None:
 def test_config_accepts_phase_providers_with_session_reuse() -> None:
     """The default ``enable_session_reuse=True`` lets a per-phase override route."""
     Config(
-        sdk_phase_providers={"contemplation": "cli_paced"},
+        sdk_phase_providers={"rejection": "cli_paced"},
         enable_session_reuse=True,
     ).validate()
 
@@ -331,7 +334,7 @@ def test_config_no_phase_providers_allows_session_reuse_off() -> None:
 
 @pytest.mark.parametrize("framing", ["self_evolution", "external_delivery"])
 def test_config_accepts_valid_work_framings(framing: str) -> None:
-    Config(work_focus_profile=framing, work_task_framing=framing).validate()
+    Config(work_focus_profile=framing).validate()
 
 
 def test_work_target_defaults_to_self() -> None:
@@ -344,7 +347,6 @@ def test_work_target_defaults_to_self() -> None:
     assert target.gate_source_path == "maestro/"
     assert target.gate_tests_path == "tests/"
     assert target.gate_lint_extra_paths == ("scripts/",)
-    assert target.task_framing == "self_evolution"
     assert target.focus_profile == "self_evolution"
 
 
@@ -355,13 +357,11 @@ def test_work_target_uses_external_overrides() -> None:
         github_repo="self/maestro",
         work_repo_workspace="/external/repo",
         work_github_repo="customer/app",
-        work_task_framing="external_delivery",
         work_focus_profile="external_delivery",
     )
     target = config.work_target()
     assert target.repo_workspace == Path("/external/repo")
     assert target.github_repo == "customer/app"
-    assert target.task_framing == "external_delivery"
     assert target.focus_profile == "external_delivery"
 
 
@@ -378,7 +378,6 @@ def test_config_from_env_work_defaults_to_self(
     assert target.gate_source_path == "maestro/"
     assert target.gate_tests_path == "tests/"
     assert target.gate_lint_extra_paths == ("scripts/",)
-    assert target.task_framing == "self_evolution"
     assert target.focus_profile == "self_evolution"
 
 
@@ -395,17 +394,12 @@ def test_config_from_env_work_external_overlay(
             'focus_profile = "self_evolution"',
             'focus_profile = "external_delivery"',
         )
-        .replace(
-            'task_framing = "self_evolution"',
-            'task_framing = "external_delivery"',
-        )
     )
     mem_fs["/fake/toml/maestro.toml"] = toml
     config = Config.from_env(config_dir=Path("/fake/toml"))
     target = config.work_target()
     assert target.repo_workspace == Path("/external/repo")
     assert target.github_repo == "customer/app"
-    assert target.task_framing == "external_delivery"
     assert target.focus_profile == "external_delivery"
 
 
@@ -451,14 +445,14 @@ def test_resolved_sdk_provider_returns_explicit_provider() -> None:
 def test_provider_for_phase_returns_override() -> None:
     config = Config(
         sdk_provider="anthropic",
-        sdk_phase_providers={"artifact_review": "openai"},
+        sdk_phase_providers={"rejection": "openai"},
     )
-    assert config.provider_for_phase("artifact_review") == "openai"
+    assert config.provider_for_phase("rejection") == "openai"
 
 
 def test_provider_for_phase_falls_back_to_global() -> None:
     config = Config(sdk_provider="openai")
-    assert config.provider_for_phase("contemplation") == "openai"
+    assert config.provider_for_phase("rejection") == "openai"
 
 
 # ---------------------------------------------------------------------
@@ -775,50 +769,6 @@ def test_config_from_env_task_branch_reuse_overlay_false(
     assert config.task_branch_reuse_enabled is False
 
 
-def test_config_self_directed_tasks_default_on() -> None:
-    """Proposal 116's self-directed-pipeline master switch ships enabled."""
-    config = Config()
-    assert config.self_directed_tasks_enabled is True
-    config.validate()
-
-
-def test_config_self_directed_tasks_committed_toml_default_on() -> None:
-    """The committed maestro.toml pins self_directed_tasks_enabled on."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["self_directed_tasks_enabled"] is True
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_self_directed_tasks_overlay_false(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """A [loop] overlay setting self_directed_tasks_enabled False parses through."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.self_directed_tasks_enabled is True
-
-    toml = _BASE_TOML.replace(
-        "self_directed_tasks_enabled = true",
-        "self_directed_tasks_enabled = false",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.self_directed_tasks_enabled is False
-
-
-def test_config_restatement_concept_key_default_off() -> None:
-    """Proposal 101's concept-key restatement matching ships disabled."""
-    config = Config()
-    assert config.loop_restatement_concept_key_enabled is False
-    config.validate()
-
-
-def test_config_restatement_concept_key_committed_toml_default_off() -> None:
-    """The committed maestro.toml pins restatement_concept_key_enabled off."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["loop_restatement_concept_key_enabled"] is False
-
-
 def test_config_session_landing_default_off() -> None:
     """The post-session mechanical landing actuator ships disabled by default."""
     config = Config()
@@ -847,36 +797,6 @@ def test_config_from_env_session_landing_overlay_true(
     mem_fs["/fake/toml/maestro.toml"] = toml
     config = Config.from_env(config_dir=Path("/fake/toml"))
     assert config.session_landing_enabled is True
-
-
-def test_config_grounded_reflection_default_off() -> None:
-    """Proposal 132's grounded-contemplation switch ships disabled by default."""
-    config = Config()
-    assert config.grounded_reflection_enabled is False
-    config.validate()
-
-
-def test_config_grounded_reflection_committed_toml_default_off() -> None:
-    """The committed maestro.toml pins grounded_reflection_enabled off."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["grounded_reflection_enabled"] is False
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_grounded_reflection_overlay_true(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """A [loop] overlay setting grounded_reflection_enabled True parses through."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.grounded_reflection_enabled is False
-
-    toml = _BASE_TOML.replace(
-        "grounded_reflection_enabled = false", "grounded_reflection_enabled = true",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.grounded_reflection_enabled is True
 
 
 def test_config_cooldown_signature_keying_default_off() -> None:
@@ -1136,70 +1056,6 @@ def test_config_from_env_gate_observation_overlay_true(
     assert config.gate_observation_enabled is True
 
 
-def test_config_conscious_workspace_observe_default_off() -> None:
-    """Proposal 149 stops the zero-citation workspace observer: off in base."""
-    config = Config()
-    assert config.conscious_workspace_observe_enabled is False
-    config.validate()
-
-
-def test_config_conscious_workspace_observe_committed_toml_off() -> None:
-    """The committed maestro.toml turns conscious_workspace_observe_enabled off
-    in base (proposal 149)."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["conscious_workspace_observe_enabled"] is False
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_conscious_workspace_observe_overlay_true(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """A [loop] setting conscious_workspace_observe_enabled True (restoring the burn-in) parses through."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.conscious_workspace_observe_enabled is False
-
-    toml = _BASE_TOML.replace(
-        "conscious_workspace_observe_enabled = false",
-        "conscious_workspace_observe_enabled = true",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.conscious_workspace_observe_enabled is True
-
-
-def test_config_conscious_workspace_broadcast_default_off() -> None:
-    """Proposal 130's conscious-workspace broadcast ships disabled — flag-off is
-    byte-identical (introspect receives an empty block)."""
-    config = Config()
-    assert config.conscious_workspace_broadcast_enabled is False
-    config.validate()
-
-
-def test_config_conscious_workspace_broadcast_committed_toml_default_off() -> None:
-    """The committed maestro.toml pins conscious_workspace_broadcast_enabled off."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["conscious_workspace_broadcast_enabled"] is False
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_conscious_workspace_broadcast_overlay_true(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """A [loop] overlay setting conscious_workspace_broadcast_enabled True parses through."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.conscious_workspace_broadcast_enabled is False
-
-    toml = _BASE_TOML.replace(
-        "conscious_workspace_broadcast_enabled = false",
-        "conscious_workspace_broadcast_enabled = true",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.conscious_workspace_broadcast_enabled is True
-
-
 def test_config_host_capacity_sensor_default_off() -> None:
     """Proposal 125's host-capacity sensor ships disabled — flag-off is silent."""
     config = Config()
@@ -1259,119 +1115,6 @@ def test_config_from_env_sqlite_state_parses_from_toml(
     mem_fs["/fake/toml/maestro.toml"] = toml
     config = Config.from_env(config_dir=Path("/fake/toml"))
     assert config.sqlite_state_enabled is True
-
-
-@pytest.mark.parametrize(
-    "old, new, field_name, expected",
-    [
-        (
-            "duplicate_pending_plan_threshold = 0.5",
-            "duplicate_pending_plan_threshold = 0.9",
-            "loop_duplicate_pending_plan_threshold",
-            0.9,
-        ),
-        (
-            "pending_plan_cluster_threshold = 2",
-            "pending_plan_cluster_threshold = 7",
-            "loop_pending_plan_cluster_threshold",
-            7,
-        ),
-        (
-            "pending_cluster_threshold = 0.35",
-            "pending_cluster_threshold = 0.99",
-            "loop_pending_cluster_threshold",
-            0.99,
-        ),
-        (
-            "pending_cluster_max = 2",
-            "pending_cluster_max = 9",
-            "loop_pending_cluster_max",
-            9,
-        ),
-        (
-            "pending_cluster_sweep_enabled = true",
-            "pending_cluster_sweep_enabled = false",
-            "loop_pending_cluster_sweep_enabled",
-            False,
-        ),
-        (
-            "restatement_sweep_enabled = true",
-            "restatement_sweep_enabled = false",
-            "loop_restatement_sweep_enabled",
-            False,
-        ),
-        (
-            "restatement_concept_key_enabled = false",
-            "restatement_concept_key_enabled = true",
-            "loop_restatement_concept_key_enabled",
-            True,
-        ),
-        (
-            "pending_plan_submit_block_threshold = 5",
-            "pending_plan_submit_block_threshold = 11",
-            "loop_pending_plan_submit_block_threshold",
-            11,
-        ),
-        (
-            "quiet_skip_enabled = true",
-            "quiet_skip_enabled = false",
-            "quiet_skip_enabled",
-            False,
-        ),
-        (
-            "executor_loop_detect_repeats = 3",
-            "executor_loop_detect_repeats = 9",
-            "executor_loop_detect_repeats",
-            9,
-        ),
-        (
-            "plan_review_expiry_days = 21",
-            "plan_review_expiry_days = 45",
-            "loop_plan_review_expiry_days",
-            45,
-        ),
-        (
-            "warning_hold_threshold = 3",
-            "warning_hold_threshold = 8",
-            "sdk_warning_hold_threshold",
-            8,
-        ),
-        (
-            "warning_hold_probe_interval = 60",
-            "warning_hold_probe_interval = 120",
-            "sdk_warning_hold_probe_interval",
-            120,
-        ),
-    ],
-)
-def test_config_from_env_honours_formerly_unwired_key(
-    mem_fs: dict[str, str],
-    old: str,
-    new: str,
-    field_name: str,
-    expected: object,
-) -> None:
-    """The thirteen formerly-unwired [loop]/[sdk] keys now take effect via from_env.
-
-    Before proposal 106, ``Config.from_env`` read each into ``toml_vals`` and
-    dropped it, so the dataclass default always won regardless of the TOML value.
-    Now the constructor consumes them, so a non-default overlay reaches the built
-    ``Config``. Loading the committed base first proves the default still holds
-    when the TOML is unchanged (behaviour-preserving for the shipped config).
-    """
-    # The overlay value is genuinely non-default, so honouring it is observable.
-    default_value = getattr(Config(), field_name)
-    assert default_value != expected
-    # A precise single-line substring so no unintended line is rewritten.
-    assert _BASE_TOML.count(old) == 1
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert getattr(config, field_name) == default_value
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML.replace(old, new)
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert getattr(config, field_name) == expected
 
 
 def test_config_gate_convergence_ceiling_default() -> None:
@@ -1512,70 +1255,6 @@ def test_config_from_env_owned_act_preempt_overlay_true(
     assert config.owned_act_preempt_enabled is True
 
 
-def test_config_self_calibration_default_off() -> None:
-    """Proposal 129 self-calibration input capture ships disabled (dark launch)."""
-    config = Config()
-    assert config.audit_self_calibration_enabled is False
-    config.validate()
-
-
-def test_config_self_calibration_committed_toml_default_off() -> None:
-    """The committed maestro.toml pins self_calibration_enabled off."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["audit_self_calibration_enabled"] is False
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_self_calibration_overlay_true(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """An [audit] overlay setting self_calibration_enabled True round-trips."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.audit_self_calibration_enabled is False
-
-    toml = _BASE_TOML.replace(
-        "self_calibration_enabled = false",
-        "self_calibration_enabled = true",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.audit_self_calibration_enabled is True
-
-
-def test_config_refutation_accountability_default_off() -> None:
-    """Proposal 129 Phase C refutation accountability ships disabled (dark launch)."""
-    config = Config()
-    assert config.audit_refutation_accountability_enabled is False
-    assert config.audit_refutation_rejection_cycles == 3
-    config.validate()
-
-
-def test_config_refutation_accountability_committed_toml_default_off() -> None:
-    """The committed maestro.toml pins refutation_accountability_enabled off."""
-    toml_vals = _committed_toml_vals()
-    assert toml_vals["audit_refutation_accountability_enabled"] is False
-    assert toml_vals["audit_refutation_rejection_cycles"] == 3
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_refutation_accountability_overlay_true(
-    mock_load: object, mem_fs: dict[str, str],
-) -> None:
-    """An [audit] overlay setting refutation_accountability_enabled True round-trips."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.audit_refutation_accountability_enabled is False
-
-    toml = _BASE_TOML.replace(
-        "refutation_accountability_enabled = false",
-        "refutation_accountability_enabled = true",
-    )
-    mem_fs["/fake/toml/maestro.toml"] = toml
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.audit_refutation_accountability_enabled is True
-
-
 def test_config_multi_pr_proposals_default_off() -> None:
     """Proposal 118 chain emission ships disabled (safe/experimental)."""
     config = Config()
@@ -1673,8 +1352,8 @@ def test_config_from_env_standdown_refutation_release_cap_overlay(
 
 def test_active_refutation_release_cap_zero_while_flag_off() -> None:
     """The single-owner derived cap reads 0 while the master flag is off, so
-    every ``deliver_handoff`` site skips the ``refutation_releases`` probe and
-    the default-off path stays byte-identical."""
+    ``prune_refuted_standdowns`` takes no release and the default-off path stays
+    byte-identical."""
     config = Config(
         refutable_standdown_enabled=False,
         standdown_refutation_release_cap=5,
@@ -1683,8 +1362,8 @@ def test_active_refutation_release_cap_zero_while_flag_off() -> None:
 
 
 def test_active_refutation_release_cap_passes_budget_through_when_on() -> None:
-    """With the master flag on, the derived cap is the configured budget —
-    the release path and the inspection projection read the same number."""
+    """With the master flag on, the derived cap is the configured budget that
+    ``prune_refuted_standdowns`` bounds its release probe by."""
     config = Config(
         refutable_standdown_enabled=True,
         standdown_refutation_release_cap=5,
@@ -1809,20 +1488,6 @@ def test_config_progress_aware_lap_budget_default_off() -> None:
     config.validate()
 
 
-def test_config_dropped_directive_replay_default_off() -> None:
-    """Proposal 090's dropped-directive replay gate ships disabled and inert."""
-    config = Config()
-    assert config.dropped_directive_replay_enabled is False
-    config.validate()
-
-
-def test_config_investigation_observable_gate_default_on() -> None:
-    """The investigation-observable gate ships enabled so it is falsifiable."""
-    config = Config()
-    assert config.investigation_observable_gate_enabled is True
-    config.validate()
-
-
 def test_config_plan_grounding_default_off() -> None:
     """Plan-premise grounding ships disabled — flag-off is byte-identical (114)."""
     config = Config()
@@ -1942,7 +1607,7 @@ def test_config_marker_pack_unknown_name_fails_loud_for_phase_route() -> None:
     """A per-phase cli_paced route gets the same registry check as a global
     selection — the pack matters wherever cli_paced serves a phase."""
     config = Config(
-        sdk_phase_providers={"contemplation": "cli_paced"},
+        sdk_phase_providers={"rejection": "cli_paced"},
         sdk_cli_paced_marker_pack="no-such-pack",
     )
     with pytest.raises(ValueError, match="names unknown pack"):
@@ -2025,55 +1690,6 @@ def test_validate_accepts_zero_executor_empty_response_retries() -> None:
     """``0`` disables the retry and is explicitly allowed."""
     cfg = Config(executor_empty_response_retries=0)
     cfg.validate()
-
-
-def test_investigation_streak_threshold_default() -> None:
-    """Default investigation_streak_threshold is 3."""
-    cfg = Config()
-    assert cfg.investigation_streak_threshold == 3
-
-
-def test_investigation_streak_enabled_default() -> None:
-    """Default investigation_streak_enabled is True."""
-    cfg = Config()
-    assert cfg.investigation_streak_enabled is True
-
-
-def test_branchless_streak_threshold_default() -> None:
-    """Default branchless_streak_threshold is 3."""
-    cfg = Config()
-    assert cfg.branchless_streak_threshold == 3
-
-
-def test_investigation_rate_window_default() -> None:
-    """Default investigation_rate_window is 10."""
-    cfg = Config()
-    assert cfg.investigation_rate_window == 10
-
-
-def test_investigation_rate_threshold_default() -> None:
-    """Default investigation_rate_threshold is 0.4."""
-    cfg = Config()
-    assert cfg.investigation_rate_threshold == 0.4
-
-
-def test_investigation_rate_enabled_default() -> None:
-    """Default investigation_rate_enabled is True."""
-    cfg = Config()
-    assert cfg.investigation_rate_enabled is True
-
-
-def test_readmission_construction_directive_defaults() -> None:
-    """Defaults are flag-off and a 0.5 ratio threshold."""
-    cfg = Config()
-    assert cfg.readmission_construction_directive_enabled is False
-    assert cfg.readmission_construction_ratio_threshold == 0.5
-
-
-def test_promotable_backlog_directive_enabled_default() -> None:
-    """Default promotable_backlog_directive_enabled is True."""
-    cfg = Config()
-    assert cfg.promotable_backlog_directive_enabled is True
 
 
 # =====================================================================
@@ -2450,7 +2066,8 @@ def test_config_from_env_email(
     config = Config.from_env(config_dir=Path("/fake/toml"))
     assert config.email_address == "agent@test.xyz"
     assert config.email_password == "secret123"
-    assert config.email_thomas == "thomas@test.xyz"
+    # email_thomas was removed: setting MAESTRO_EMAIL_THOMAS has no effect.
+    assert not hasattr(config, "email_thomas")
     assert config.email_smtp_host == "smtp.zoho.com"
     assert config.email_smtp_port == 587
 
@@ -3093,9 +2710,9 @@ def test_phase_cli_paced_nonmutating_logged_out_warns(
         config_module.Config, "_claude_cli_logged_in", staticmethod(lambda: False)
     )
     warnings = Config.check_secrets(
-        provider="anthropic", phase_providers={"contemplation": "cli_paced"}
+        provider="anthropic", phase_providers={"rejection": "cli_paced"}
     )
-    matching = [w for w in warnings if "contemplation" in w]
+    matching = [w for w in warnings if "rejection" in w]
     assert len(matching) == 1
     assert "claude auth login" in matching[0]
 
@@ -3125,7 +2742,7 @@ def test_phase_cli_paced_nonmutating_logged_in_passes_clean(
         config_module.Config, "_claude_cli_logged_in", staticmethod(lambda: True)
     )
     warnings = Config.check_secrets(
-        provider="anthropic", phase_providers={"contemplation": "cli_paced"}
+        provider="anthropic", phase_providers={"rejection": "cli_paced"}
     )
     assert warnings == []
 
@@ -3143,7 +2760,7 @@ def test_phase_cli_paced_mixed_phases_logged_out_exits(
         Config.check_secrets(
             provider="anthropic",
             phase_providers={
-                "contemplation": "cli_paced",
+                "rejection": "cli_paced",
                 "run_task": "cli_paced",
             },
         )
@@ -3165,7 +2782,7 @@ def test_phase_provider_same_as_global_checked_once(
         config_module.Config, "_check_provider_credential", staticmethod(_spy)
     )
     warnings = Config.check_secrets(
-        provider="anthropic", phase_providers={"contemplation": "anthropic"}
+        provider="anthropic", phase_providers={"rejection": "anthropic"}
     )
     assert warnings == []
     assert calls == ["anthropic"]
@@ -3188,11 +2805,11 @@ def test_phase_openai_nonmutating_missing_key_warns(
     """openai routed only to a non-mutating phase degrades to a warning."""
     _full_anthropic_env(monkeypatch)
     warnings = Config.check_secrets(
-        provider="anthropic", phase_providers={"contemplation": "openai"}
+        provider="anthropic", phase_providers={"rejection": "openai"}
     )
     matching = [w for w in warnings if "OPENAI_API_KEY" in w]
     assert len(matching) == 1
-    assert "contemplation" in matching[0]
+    assert "rejection" in matching[0]
 
 
 def test_phase_openai_nonmutating_bad_prefix_warning_passes_through(
@@ -3202,7 +2819,7 @@ def test_phase_openai_nonmutating_bad_prefix_warning_passes_through(
     _full_anthropic_env(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "bad-prefix-key")
     warnings = Config.check_secrets(
-        provider="anthropic", phase_providers={"contemplation": "openai"}
+        provider="anthropic", phase_providers={"rejection": "openai"}
     )
     assert any("OPENAI_API_KEY has unexpected prefix" in w for w in warnings)
 
@@ -3292,315 +2909,6 @@ def test_check_secrets_unknown_provider_exits(
 
 
 # =====================================================================
-# check_secrets — proposal 039 GITHUB_TOKEN scope soft-check
-# =====================================================================
-
-
-def _publication_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Standard env for the publication soft-check tests."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-test")
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test000000000000000000000000000000")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ABC-DEF1234ghIkl-zyx57W2v")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456789")
-    monkeypatch.setenv("MAESTRO_DASHBOARD_TOKEN", "tok")
-
-
-def test_check_secrets_publication_warns_when_repo_scope_missing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When publication_enabled=true and gh auth status omits 'repo',
-    a WARNING log is emitted referencing proposal 039."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr="Logged in as user. Token scopes: 'gist', 'workflow'",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    matches = [r for r in caplog.records if "proposal 039" in r.getMessage()]
-    assert len(matches) == 1
-    assert "repo" in matches[0].getMessage()
-
-
-def test_check_secrets_publication_no_warn_when_repo_scope_present(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When subprocess.run returns text containing 'repo', no warning."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr="Logged in as user. Token scopes: 'repo', 'workflow'",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_warns_when_only_public_repo_scope(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Token with only 'public_repo' (insufficient for `gh repo create` of
-    private repos) must still trigger the warning. The previous substring
-    check `"repo" in ...` matched 'public_repo' and silently passed —
-    defeating the soft-check. The fix uses `"'repo'"` (quoted) so only the
-    exact `repo` scope satisfies it."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr="Logged in as user. Token scopes: 'gist', 'public_repo', 'workflow'",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    matches = [r for r in caplog.records if "proposal 039" in r.getMessage()]
-    assert len(matches) == 1, (
-        "Token with only 'public_repo' scope should trigger the soft-warning; "
-        "substring check that matches 'public_repo' is a false negative."
-    )
-
-
-def test_check_secrets_publication_no_warn_when_repo_scope_double_quoted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Forward-compat: a future `gh` that switches to double quotes around
-    scopes must not trip the soft-check on a properly-scoped token."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr='Logged in as user. Token scopes: "repo", "workflow"',
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_no_warn_when_repo_scope_unquoted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Forward-compat: a future `gh` that drops quotes entirely around scopes
-    must not trip the soft-check on a properly-scoped token."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr="Logged in as user. Token scopes: repo, workflow",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_warns_when_only_repo_admin_scope(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Negative regression: a substring-style match that drops to
-    `re.search("repo", …)` (no word boundary) would silently pass on
-    `repo_admin` because `repo` is a prefix of it. Word-boundary matching
-    must reject `repo_admin` (the trailing `_` is a word character, so the
-    right boundary is absent) and still fire the warning."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr="Logged in as user. Token scopes: 'gist', 'repo_admin', 'workflow'",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    matches = [r for r in caplog.records if "proposal 039" in r.getMessage()]
-    assert len(matches) == 1, (
-        "Token with only 'repo_admin' scope should trigger the soft-warning; "
-        "a substring check that matches 'repo_admin' is a false negative."
-    )
-
-
-@pytest.mark.parametrize("subscope", ["repo:status", "repo:invite"])
-def test_check_secrets_publication_warns_when_only_repo_subscope(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    subscope: str,
-) -> None:
-    """Negative regression (#1842): GitHub OAuth exposes narrower
-    colon-delimited siblings of `repo` (`repo:status`, `repo:invite`,
-    `repo:deployment`) that do NOT confer the privileges `gh repo create`
-    needs. A bare `\\brepo\\b` match silently passed on these because `:`
-    is a non-word character, so `\\b` finds a boundary right after `repo`.
-    The tightened `\\brepo(?![\\w:])` must reject the sub-scopes and fire
-    the warning."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [],
-            returncode=0,
-            stdout="",
-            stderr=f"Logged in as user. Token scopes: 'gist', '{subscope}', 'workflow'",
-        )
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    matches = [r for r in caplog.records if "proposal 039" in r.getMessage()]
-    assert len(matches) == 1, (
-        f"Token with only '{subscope}' scope should trigger the soft-warning; "
-        f"matching '{subscope}' as full 'repo' is a false negative."
-    )
-
-
-def test_check_secrets_publication_swallows_subprocess_error(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When subprocess.run raises (e.g. FileNotFoundError, TimeoutExpired),
-    no warning, no exception, function returns normally."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise FileNotFoundError("gh not installed")
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        warnings = Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert isinstance(warnings, list)
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_swallows_timeout(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When subprocess.run raises TimeoutExpired (gh probe exceeded timeout=5),
-    no warning, no exception, function returns normally."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(cmd=["gh"], timeout=5)
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        warnings = Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert isinstance(warnings, list)
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_swallows_oserror(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """When subprocess.run raises an OSError subclass (e.g. PermissionError),
-    no warning, no exception, function returns normally."""
-    _publication_env(monkeypatch)
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise PermissionError("denied")
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        warnings = Config.check_secrets(publication_enabled=True, check_publication_scope=True)
-
-    assert isinstance(warnings, list)
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-def test_check_secrets_publication_disabled_skips_subprocess(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When publication_enabled=False, subprocess.run is not called at all."""
-    _publication_env(monkeypatch)
-
-    calls: list[Any] = []
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(args)
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    Config.check_secrets(publication_enabled=False)
-    assert calls == []
-
-
-def test_check_secrets_publication_smoke_skips_subprocess(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """In smoke mode the soft-check is skipped even with publication_enabled=True."""
-    _publication_env(monkeypatch)
-
-    calls: list[Any] = []
-
-    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(args)
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-    Config.check_secrets(publication_enabled=True, smoke=True)
-    assert calls == []
-
-
-def test_check_secrets_publication_skips_probe_when_scope_flag_false(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Issue #1601: short-lived CLI commands (`run`, `contemplate`, `evolve`,
-    `serve`) build the agent through `_build_agent`, which calls
-    `check_secrets(publication_enabled=config.publication_enabled)` without the
-    scope flag. With `publication_enabled=true` (the default), the proposal-039
-    probe used to fire on every invocation, paying a 5-second `gh`-not-on-PATH
-    timeout. The fix gates the probe behind `check_publication_scope=True`,
-    set only by `cmd_loop` and `cmd_preflight`. This test proves the gate
-    short-circuits before `subprocess.run` is reached when the scope flag is
-    False (or omitted, which defaults to False)."""
-    _publication_env(monkeypatch)
-
-    fake_run = Mock(side_effect=AssertionError("subprocess.run must not be called"))
-    monkeypatch.setattr("maestro.config.subprocess.run", fake_run)
-
-    with caplog.at_level(logging.WARNING, logger="maestro.config"):
-        Config.check_secrets(publication_enabled=True, check_publication_scope=False)
-        Config.check_secrets(publication_enabled=True)
-
-    assert fake_run.call_count == 0
-    assert not any("proposal 039" in r.getMessage() for r in caplog.records)
-
-
-# =====================================================================
 # _read_toml / external-section registry
 # =====================================================================
 
@@ -3608,7 +2916,7 @@ def test_check_secrets_publication_skips_probe_when_scope_flag_false(
 def test_external_sections_whitelist_is_module_level() -> None:
     """The external-section whitelist is a module-level constant, not in-body."""
     whitelist = toml_config._KNOWN_EXTERNAL_SECTIONS
-    assert whitelist == frozenset({"review"})
+    assert whitelist == frozenset()
 
 
 def test_read_toml_missing_file_returns_empty(mem_fs: dict[str, str]) -> None:
@@ -3688,26 +2996,6 @@ def test_pending_cluster_gate_defaults() -> None:
     config = Config()
     assert config.loop_pending_cluster_threshold == 0.35
     assert config.loop_pending_cluster_max == 2
-    # The mechanical sweep ships enabled by default.
-    assert config.loop_pending_cluster_sweep_enabled is True
-
-
-def test_restatement_sweep_defaults_on() -> None:
-    """The pending-plan restatement sweep ships enabled by default."""
-    config = Config()
-    assert config.loop_restatement_sweep_enabled is True
-
-
-def test_pending_plan_submit_block_threshold_default() -> None:
-    """The backlog-saturation submit-block ships with a default cap of 5."""
-    config = Config()
-    assert config.loop_pending_plan_submit_block_threshold == 5
-
-
-def test_plan_review_expiry_days_default() -> None:
-    """The pending-plan expiry horizon ships with a default of 21 days."""
-    config = Config()
-    assert config.loop_plan_review_expiry_days == 21
 
 
 def test_branch_resolved_gate_defaults() -> None:
@@ -3761,12 +3049,6 @@ def test_max_implementations_per_iteration_defaults_to_one() -> None:
     assert config.max_implementations_per_iteration == 1
 
 
-def test_audit_stale_entry_enabled_defaults_to_true() -> None:
-    """Default-on — rule 6 fires in every audit_self_model cycle."""
-    config = Config()
-    assert config.audit_stale_entry_enabled is True
-
-
 def test_orphaned_cure_retire_validation_accepts_boundary() -> None:
     """A ceiling exactly one above the flag threshold is the minimum accepted."""
     Config(
@@ -3784,12 +3066,12 @@ def test_config_phantom_resolution_keys_retired(
     ``phantom_resolution_*`` ``[audit]`` flags are gone from ``Config`` and none
     round-trips through the spec — a stray occurrence is now rejected by the
     declarative parser's ``extra="forbid"`` guard, not accepted. The still-present
-    ``phantom_escalation_delivery_enabled`` control proves the ``hasattr`` probe is
+    ``reconcile_near_miss_enabled`` control proves the ``hasattr`` probe is
     not vacuously true (the stale-field-drop idiom)."""
     config = Config()
-    # Control: a sibling forced-arm [audit] flag that stays, so the negative
+    # Control: a sibling [audit] flag that stays, so the negative
     # checks below cannot pass merely because ``hasattr`` is broken here.
-    assert hasattr(config, "phantom_escalation_delivery_enabled")
+    assert hasattr(config, "reconcile_near_miss_enabled")
     assert not hasattr(config, "phantom_resolution_enabled")
     assert not hasattr(config, "phantom_resolution_age_cycles")
     assert not hasattr(config, "phantom_resolution_forced_enabled")
@@ -3806,41 +3088,6 @@ def test_config_phantom_resolution_keys_retired(
         build_config_via_pydantic(Path("/fake/toml"))
 
 
-def test_self_model_external_anchor_default_off(
-    mem_fs: dict[str, str],
-) -> None:
-    """Committed default for the proposal-120 self-model external-capability
-    anchor (Phase C) loads from the base TOML and agrees with the dataclass
-    default (default-off switch)."""
-    mem_fs["/fake/config/maestro.toml"] = _BASE_TOML
-    built = build_config_via_pydantic(Path("/fake/config"))
-    assert built.self_model_external_anchor_enabled is False
-    cfg = Config()
-    assert cfg.self_model_external_anchor_enabled is False
-    cfg.validate()
-
-
-def test_self_model_external_anchor_override_from_toml(
-    mem_fs: dict[str, str],
-) -> None:
-    """A dev overlay flips the external-capability anchor on and it flows
-    through."""
-    mem_fs["/fake/config/maestro.toml"] = _BASE_TOML
-    mem_fs["/fake/config/maestro.dev.toml"] = (
-        "[loop]\n"
-        "self_model_external_anchor_enabled = true\n"
-    )
-    built = build_config_via_pydantic(Path("/fake/config"), env_name="dev")
-    assert built.self_model_external_anchor_enabled is True
-    cfg = Config(
-        self_model_external_anchor_enabled=(
-            built.self_model_external_anchor_enabled
-        ),
-    )
-    cfg.validate()
-    assert cfg.self_model_external_anchor_enabled is True
-
-
 def test_landing_credit_canary_flags_resolve_through_overlay(
     mem_fs: dict[str, str],
 ) -> None:
@@ -3849,29 +3096,26 @@ def test_landing_credit_canary_flags_resolve_through_overlay(
     The overlay-resolution complement of the committed-file guards in
     ``test_config_flag_lifecycle.py``: those assert the real ``maestro.toml`` /
     ``maestro.production.toml`` text resolves correctly, while this exercises the
-    merge machinery itself on a synthetic in-memory overlay — a base load leaves all
-    three off, and an overlay setting them across *two different sections*
-    (``[audit]`` for the two rules, ``[loop]`` for the write-time gate) flows every
+    merge machinery itself on a synthetic in-memory overlay — a base load leaves
+    both off, and an overlay setting them across *two different sections*
+    (``[audit]`` for the rule-21 flag, ``[loop]`` for the write-time gate) flows every
     one of them through to the built ``Config`` and survives ``validate()``. The
     split across sections is what makes this non-redundant: a section-routing bug
-    would land the ``[loop]`` key silently unapplied while the ``[audit]`` pair
+    would land the ``[loop]`` key silently unapplied while the ``[audit]`` key
     still worked.
     """
     mem_fs["/fake/config/maestro.toml"] = _BASE_TOML
     base_built = build_config_via_pydantic(Path("/fake/config"))
-    assert base_built.undercredited_landing_enabled is False
     assert base_built.reconcile_near_miss_enabled is False
     assert base_built.prestamp_merge_truth_gate_enabled is False
 
     mem_fs["/fake/config/maestro.prod-like.toml"] = (
         "[audit]\n"
-        "undercredited_landing_enabled = true\n"
         "reconcile_near_miss_enabled = true\n"
         "[loop]\n"
         "prestamp_merge_truth_gate_enabled = true\n"
     )
     built = build_config_via_pydantic(Path("/fake/config"), env_name="prod-like")
-    assert built.undercredited_landing_enabled is True
     assert built.reconcile_near_miss_enabled is True
     assert built.prestamp_merge_truth_gate_enabled is True
     # The near-band ceiling is deliberately not overridden — it inherits base.
@@ -3937,107 +3181,9 @@ def test_sdk_max_concurrent_queries_default() -> None:
     assert config.sdk_max_concurrent_queries == 2
 
 
-def test_sdk_single_use_evolution_calls_default_off() -> None:
-    """Proposal 139's single-use routing ships default-off."""
-    assert Config().sdk_single_use_evolution_calls_enabled is False
-
-
-def test_sdk_single_use_evolution_calls_from_toml(mem_fs: dict[str, str]) -> None:
-    """``[sdk] single_use_evolution_calls_enabled`` round-trips through from_env."""
-    old = "single_use_evolution_calls_enabled = false"
-    assert _BASE_TOML.count(old) == 1
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_single_use_evolution_calls_enabled is False
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML.replace(
-        old, "single_use_evolution_calls_enabled = true",
-    )
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_single_use_evolution_calls_enabled is True
-
-
-def test_sdk_call_policy_resolution_default_off() -> None:
-    """Proposal 140's seam effort resolution ships default-off."""
-    assert Config().sdk_call_policy_resolution_enabled is False
-
-
-def test_sdk_enforced_tool_surface_default_off() -> None:
-    """Proposal 142's seam tool-surface enforcement ships default-off."""
-    assert Config().sdk_enforced_tool_surface_enabled is False
-
-
-def test_sdk_enforced_tool_surface_from_toml(mem_fs: dict[str, str]) -> None:
-    """``[sdk] enforced_tool_surface_enabled`` round-trips from TOML."""
-    old = "enforced_tool_surface_enabled = false"
-    assert _BASE_TOML.count(old) == 1
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_enforced_tool_surface_enabled is False
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML.replace(
-        old, "enforced_tool_surface_enabled = true",
-    )
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_enforced_tool_surface_enabled is True
-
-
-def test_sdk_call_policy_resolution_from_toml(mem_fs: dict[str, str]) -> None:
-    """``[sdk] call_policy_resolution_enabled`` round-trips with its prerequisites."""
-    old = "call_policy_resolution_enabled = false"
-    assert _BASE_TOML.count(old) == 1
-
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_call_policy_resolution_enabled is False
-
-    mem_fs["/fake/toml/maestro.toml"] = (
-        _BASE_TOML.replace(old, "call_policy_resolution_enabled = true")
-        .replace(
-            "single_use_evolution_calls_enabled = false",
-            "single_use_evolution_calls_enabled = true",
-        )
-        .replace(
-            "self_review_own_session_enabled = false",
-            "self_review_own_session_enabled = true",
-        )
-    )
-    config = Config.from_env(env_file=None, config_dir=Path("/fake/toml"))
-    assert config.sdk_call_policy_resolution_enabled is True
-
-
-@pytest.mark.parametrize(
-    "missing",
-    ["sdk_single_use_evolution_calls_enabled", "self_review_own_session_enabled"],
-)
-def test_sdk_call_policy_resolution_requires_prerequisites(missing: str) -> None:
-    """The flag refuses to load unless both prerequisite flags are on."""
-    config = Config(
-        sdk_call_policy_resolution_enabled=True,
-        sdk_single_use_evolution_calls_enabled=True,
-        self_review_own_session_enabled=True,
-    )
-    setattr(config, missing, False)
-    with pytest.raises(ValueError, match=missing):
-        config.validate()
-
-
-def test_grounded_planning_requires_single_use_evolution_calls() -> None:
-    """Proposal 143: the flag refuses to load without the single-use arm."""
-    config = Config(grounded_planning_enabled=True)
-    with pytest.raises(
-        ValueError, match="sdk_single_use_evolution_calls_enabled",
-    ):
-        config.validate()
-
-
-def test_grounded_planning_loads_with_single_use_evolution_calls() -> None:
-    Config(
-        grounded_planning_enabled=True,
-        sdk_single_use_evolution_calls_enabled=True,
-    ).validate()
+def test_grounded_planning_loads_alone() -> None:
+    """Proposal 143's flag no longer needs a single-use prerequisite."""
+    Config(grounded_planning_enabled=True).validate()
 
 
 def test_config_grounded_planning_committed_toml_default_off() -> None:
@@ -4049,15 +3195,6 @@ def test_config_grounded_planning_rejection_tool_default_off() -> None:
     assert (
         _committed_toml_vals()["grounded_planning_rejection_tool_enabled"] is False
     )
-
-
-def test_sdk_call_policy_resolution_loads_with_prerequisites() -> None:
-    """Both prerequisites on → the flag validates."""
-    Config(
-        sdk_call_policy_resolution_enabled=True,
-        sdk_single_use_evolution_calls_enabled=True,
-        self_review_own_session_enabled=True,
-    ).validate()
 
 
 # =====================================================================
@@ -4365,71 +3502,6 @@ def test_sdk_tool_stream_idle_timeout_seconds_roundtrips_from_toml(
     assert config.sdk_tool_stream_idle_timeout_seconds == 2400.0
 
 
-# =====================================================================
-# Artifact review + publication — proposal 030 config scaffolding
-# =====================================================================
-
-
-def test_config_artifact_review_defaults() -> None:
-    config = Config()
-    assert config.artifact_review_enabled is True
-    assert config.artifact_review_every == 20
-    assert config.artifact_review_batch_size == 3
-    assert config.artifact_review_max_file_bytes == 4096
-    assert config.artifact_review_max_files_per_task == 10
-    assert config.artifact_review_max_bundle_bytes == 12288
-
-
-def test_config_publication_defaults() -> None:
-    config = Config()
-    # Proposal 032 flipped ``enabled`` to True — the dataclass default
-    # now matches the committed maestro.toml so the approval surface
-    # activates without an overlay.
-    assert config.publication_enabled is True
-    # Publications are created under the configured GitHub namespace.
-    assert config.publication_owner == "thomas-sodon"
-    assert config.publication_copyright_holder == "Thomas Sodon"
-    assert config.publication_license == "MIT"
-    assert config.publication_secret_scan_enabled is True
-    assert config.publication_executing_stale_timeout_seconds == 600
-    assert config.publication_push_retry_limit == 3
-
-
-def test_config_accepts_minute_executing_stale_timeout_seconds() -> None:
-    Config(publication_executing_stale_timeout_seconds=60).validate()
-
-
-def test_config_accepts_empty_publication_owner() -> None:
-    """Empty owner is the sentinel for 'derive at 032 startup'."""
-    Config(publication_owner="").validate()
-
-
-@patch("dotenv.load_dotenv")
-def test_config_from_env_applies_artifact_overlay(
-    mock_load: object,
-    mem_fs: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MAESTRO_ENV overlay can override artifact/publication keys."""
-    mem_fs["/fake/toml/maestro.toml"] = _BASE_TOML
-    mem_fs["/fake/toml/maestro.dev.toml"] = (
-        "[artifacts]\n"
-        "review_enabled = true\n"
-        "review_every = 7\n"
-        "[publication]\n"
-        "enabled = true\n"
-        'owner = "overlay-owner"\n'
-        "push_retry_limit = 5\n"
-    )
-    monkeypatch.setenv("MAESTRO_ENV", "dev")
-    config = Config.from_env(config_dir=Path("/fake/toml"))
-    assert config.artifact_review_enabled is True
-    assert config.artifact_review_every == 7
-    assert config.publication_enabled is True
-    assert config.publication_owner == "overlay-owner"
-    assert config.publication_push_retry_limit == 5
-
-
 # ---------------------------------------------------------------------------
 # archive_threshold_days — tiered-memory rotation knob
 # ---------------------------------------------------------------------------
@@ -4457,9 +3529,8 @@ def test_archive_threshold_days_inside_hot_window_rejected() -> None:
 
 
 def test_archive_threshold_days_above_floor_accepted() -> None:
-    """The plan-review expiry floor (21 days) binds, so 22 days clears it."""
-    Config(archive_threshold_days=22).validate()
-
+    """The solvency floor (31-day month-to-date) binds, so 32 days clears it."""
+    Config(archive_threshold_days=32).validate()
 
 
 def test_archive_threshold_days_raised_burn_rate_window_lifts_floor() -> None:
@@ -4468,12 +3539,10 @@ def test_archive_threshold_days_raised_burn_rate_window_lifts_floor() -> None:
         Config(
             archive_threshold_days=41,
             budget_rate_window_hours=1000.0,
-            loop_plan_review_expiry_days=0,
         ).validate()
     Config(
         archive_threshold_days=42,
         budget_rate_window_hours=1000.0,
-        loop_plan_review_expiry_days=0,
     ).validate()
 
 
@@ -4487,93 +3556,13 @@ def test_archive_threshold_days_bool_rejected() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Promotable-branch hint config
-# ---------------------------------------------------------------------------
-
-
-def test_promotable_branch_hint_defaults() -> None:
-    """Config defaults match maestro.toml values."""
-    cfg = Config()
-    assert cfg.promotable_branch_hint_enabled is True
-    assert cfg.promotable_branch_max_shown == 5
-
-
-def test_experiment_cadence_comment_uses_recorded_not_completed() -> None:
-    """The experiment_cadence comment block must consistently say 'recorded tasks'.
-
-    task_count() counts every non-empty line in task_history.jsonl regardless
-    of TaskOutcome (success, partial, failure).  Using 'completed'
-    would imply only successful tasks are counted, which is wrong.
-    """
-    toml_text = (Path(__file__).resolve().parent.parent / "maestro.toml").read_text(
-        encoding="utf-8"
-    )
-    lines = toml_text.splitlines()
-    # Find the experiment_cadence key line and scan the preceding comment
-    # block (up to 20 lines back) for the incorrect wording "completed tasks".
-    # Comment lines use "Experiment cadence" (capital E, space) not the token
-    # "experiment_cadence", so the guard must anchor on the key line and look
-    # back rather than matching the comment directly.
-    found = False
-    for i, line in enumerate(lines):
-        if line.strip().startswith("experiment_cadence"):
-            found = True
-            start = max(0, i - 20)
-            for j in range(start, i + 1):
-                if "completed tasks" in lines[j]:
-                    raise AssertionError(
-                        f"maestro.toml line {j + 1} uses 'completed tasks' in the "
-                        "experiment_cadence comment block; should be 'recorded tasks' "
-                        "to match task_count() which counts all outcomes: "
-                        + repr(lines[j])
-                    )
-            break
-    assert found, (
-        "experiment_cadence key not found in maestro.toml — comment guard is a no-op"
-    )
-
-
-def test_experiment_cadence_guard_is_not_vacuous_when_key_missing() -> None:
-    """Prove the guard is non-vacuous: without 'assert found' the test would
-    pass silently even when the banned phrase 'completed tasks' is present in
-    TOML that lacks the experiment_cadence key entirely."""
-    # TOML that omits experiment_cadence but has the banned phrase nearby
-    toml_without_key = (
-        "[loop]\n"
-        "# Experiment cadence — inject after every N completed tasks\n"
-        "# (wrong wording, no guard catches it without assert found)\n"
-        "interval = 60\n"
-    )
-    lines = toml_without_key.splitlines()
-    assertion_reached = False
-
-    for i, line in enumerate(lines):
-        if line.strip().startswith("experiment_cadence"):
-            start = max(0, i - 20)
-            for j in range(start, i + 1):
-                if "completed tasks" in lines[j]:
-                    assertion_reached = True
-                    raise AssertionError("should have caught banned phrase")
-            break
-
-    # Without assert found the loop exits cleanly — vacuous pass.
-    assert not assertion_reached, "guard somehow ran — unexpected"
-
-    # Demonstrate that assert found catches the missing key.
-    found = any(line.strip().startswith("experiment_cadence") for line in lines)
-    with pytest.raises(AssertionError, match="experiment_cadence key not found"):
-        assert found, (
-            "experiment_cadence key not found in maestro.toml — comment guard is a no-op"
-        )
-
-
-# ---------------------------------------------------------------------------
 # [evolution_fuel] gap keys (proposal 155)
 # ---------------------------------------------------------------------------
 
-#: Every ``[evolution_fuel]`` key at its committed default.
+#: Every ``[evolution_fuel]`` key at its Config/dataclass default.
 _FUEL_DEFAULTS: dict[str, Any] = {
     "max_plans_per_gap": 2,
+    "max_live_mints": 1,
     "red_main_grace_hours": 12.0,
     "operator_github_logins": [],
 }

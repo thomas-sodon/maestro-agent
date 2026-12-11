@@ -1,7 +1,7 @@
 """Tests for tend-phase routing of unresolved AI bug review comments.
 
 The tend phase scans each open evolution PR for unresolved 🐛 bug findings
-left by ``maestro-review`` and routes a comment-remediation task
+left by the Answerable reviewer and routes a comment-remediation task
 into ``pending_pr_requests`` — even when the PR is otherwise
 mergeable (the reviewer's advisory check is excluded from the CI rollup, so a
 PR can look CLEAN while a bug sits open).
@@ -10,7 +10,8 @@ Covered here: the pure :func:`_eligible_bug_comments` classifier, the
 ``evolution_tend._route_bug_comments`` helper, the ``tend_evolution_prs``
 integration (clean PR routes; flag-off skips the scan), and a pin of the
 reviewer's 🐛 bold-title comment format that the locally-defined bug regex
-must keep matching (``maestro`` may not import ``maestro_review``).
+must keep matching (``maestro`` does not import the reviewer at runtime; these
+tests import the SHA-pinned ``answerable`` dev dependency to pin the contract).
 """
 
 from __future__ import annotations
@@ -194,6 +195,125 @@ def test_non_terminal_reply_still_eligible() -> None:
     ]
 
 
+_PERSISTS_REPLY = (
+    "This finding was previously resolved, but the defect persists in the "
+    "current PR:\n\nstill off by one."
+)
+_AUTO_RESOLVED_REPLY = (
+    "Resolved automatically: this defect is no longer present in the current "
+    "PR, so this thread was resolved."
+)
+
+
+@pytest.mark.parametrize("reopen", [_PERSISTS_REPLY, _AUTO_RESOLVED_REPLY])
+def test_reviewer_reopen_reply_rearms_terminal_thread(reopen: str) -> None:
+    """A terminal verdict posted before the reviewer's own reopen reply no
+    longer closes the thread: the reviewer found the defect again (or someone
+    undid its resolve), and its reply-coverage gate counts the thread unanswered."""
+    thread = _thread(
+        comment_id=14,
+        replies=["Fixed automatically — patched.", reopen],
+    )
+    assert _eligible_bug_comments([thread]) == [
+        (14, "maestro/agent.py", "Off-by-one in loop", "bug"),
+    ]
+
+
+def test_terminal_reply_after_reopen_closes_thread() -> None:
+    """A terminal verdict posted after the reopen answers it again."""
+    thread = _thread(
+        replies=[
+            "Fixed automatically — patched.",
+            _PERSISTS_REPLY,
+            "Fixed locally with implementation-plan context. — patched again",
+        ],
+    )
+    assert _eligible_bug_comments([thread]) == []
+
+
+def test_reopen_reopens_human_thread() -> None:
+    """The reviewer reopens resolved threads of any author, human ones included."""
+    human = _thread(
+        comment_id=15, path="a.py",
+        body="Please rename this for clarity",
+        replies=["Answered with implementation-plan context. — renamed", _PERSISTS_REPLY],
+    )
+    assert _eligible_bug_comments([human]) == [
+        (15, "a.py", "Please rename this for clarity", "human"),
+    ]
+
+
+def test_quoted_reopen_marker_is_not_a_reopen() -> None:
+    """Only a reply *opening* with the marker is the reviewer's, as in the
+    reviewer's own prefix match; a reply quoting it does not re-arm the thread."""
+    thread = _thread(
+        replies=[
+            "Fixed automatically — patched.",
+            f"> {_PERSISTS_REPLY}\n\nAgreed, see above.",
+        ],
+    )
+    assert _eligible_bug_comments([thread]) == []
+
+
+def test_resolvable_after_persists_reopen_counts_later_replies_only() -> None:
+    """Once the loop answers a reopened thread, the reviewer's own reply does not
+    read as human participation: the replies after it decide."""
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    thread = _thread(
+        comment_id=16,
+        replies=[
+            "Fixed automatically — patched.",
+            _PERSISTS_REPLY,
+            "Fixed locally with implementation-plan context. — patched again",
+        ],
+    )
+    assert _resolvable_thread_ids([thread], {16}) == ["PRRT_16"]
+
+
+def test_unresolvable_with_no_reply_after_persists_reopen() -> None:
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    thread = _thread(
+        comment_id=17,
+        replies=["Fixed automatically — patched.", _PERSISTS_REPLY],
+    )
+    assert _resolvable_thread_ids([thread], {17}) == []
+
+
+def test_unresolvable_after_auto_resolve_was_undone() -> None:
+    """Someone unresolved a thread the reviewer resolved as fixed; that decision
+    stands, so the loop never resolves it either, whatever follows."""
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    thread = _thread(
+        comment_id=18,
+        replies=[
+            _AUTO_RESOLVED_REPLY,
+            "Fixed locally with implementation-plan context. — patched again",
+        ],
+    )
+    assert _resolvable_thread_ids([thread], {18}) == []
+
+
+def test_reviewer_reply_markers_match_review() -> None:
+    """The loop's copies of the reviewer's reopen/auto-resolve reply openings
+    must equal the producer's, or a reopened thread stays closed to the loop."""
+    from answerable.markers import (
+        _AUTO_RESOLVED_MARKER as review_auto_resolved,
+    )
+    from answerable.markers import (
+        _DEFECT_PERSISTS_MARKER as review_persists,
+    )
+
+    from maestro.evolution_tend import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
+
+    assert review_persists == _DEFECT_PERSISTS_MARKER
+    assert review_auto_resolved == _AUTO_RESOLVED_MARKER
+    assert _PERSISTS_REPLY.startswith(review_persists)
+    assert _AUTO_RESOLVED_REPLY.startswith(review_auto_resolved)
+
+
 def test_non_int_database_id_skipped() -> None:
     thread = _thread()
     thread["comments"]["nodes"][0]["databaseId"] = None
@@ -353,7 +473,7 @@ def test_resolvable_mixed_threads_returns_only_qualifying() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reviewer comment-format convention (maestro may not import maestro_review)
+# Reviewer comment-format convention (pinned against the answerable dev dep)
 # ---------------------------------------------------------------------------
 
 
@@ -365,9 +485,10 @@ def test_bug_regex_matches_review_emoji() -> None:
 
 def test_suggestion_and_nit_regexes_match_reviewer_rendered_bodies() -> None:
     """The locally-pinned suggestion/nit regexes match the reviewer's rendered
-    comment bodies (``maestro`` may not import ``maestro_review``)."""
+    comment bodies (``maestro`` does not import ``answerable`` at runtime)."""
+    from answerable.review import PRReviewer, ReviewFinding
+
     from maestro.evolution_tend import _AI_NIT_COMMENT_RE, _AI_SUGGESTION_COMMENT_RE
-    from maestro_review.review import PRReviewer, ReviewFinding
 
     suggestion_body = PRReviewer._format_finding_body(
         ReviewFinding(file="a.py", line=1, severity="suggestion",
@@ -1164,18 +1285,19 @@ def test_overflow_parser_empty_and_malformed_bodies() -> None:
 
 # ---------------------------------------------------------------------------
 # Cross-package overflow constant / fingerprint consistency
-# (maestro may not import maestro_review)
+# (pinned against the SHA-pinned answerable dev dependency)
 # ---------------------------------------------------------------------------
 
 
 def test_overflow_sentinels_match_review() -> None:
-    from maestro.evolution_tend import _OVERFLOW_SENTINEL_CLOSE, _OVERFLOW_SENTINEL_OPEN
-    from maestro_review.review import (
+    from answerable.review import (
         _OVERFLOW_SENTINEL_CLOSE as review_close,
     )
-    from maestro_review.review import (
+    from answerable.review import (
         _OVERFLOW_SENTINEL_OPEN as review_open,
     )
+
+    from maestro.evolution_tend import _OVERFLOW_SENTINEL_CLOSE, _OVERFLOW_SENTINEL_OPEN
 
     assert review_open == _OVERFLOW_SENTINEL_OPEN
     assert review_close == _OVERFLOW_SENTINEL_CLOSE
@@ -1184,10 +1306,11 @@ def test_overflow_sentinels_match_review() -> None:
 def test_overflow_ack_sentinel_matches_review() -> None:
     """The reviewer's read-side ack sentinel must equal the core writer's, so the
     reply-coverage gate (proposal 083) reads the same roll-up the loop writes."""
-    from maestro.evolution_tend import _OVERFLOW_ACK_SENTINEL
-    from maestro_review.review import (
+    from answerable.review import (
         _OVERFLOW_ACK_SENTINEL as review_ack,
     )
+
+    from maestro.evolution_tend import _OVERFLOW_ACK_SENTINEL
 
     assert review_ack == _OVERFLOW_ACK_SENTINEL
 
@@ -1195,10 +1318,11 @@ def test_overflow_ack_sentinel_matches_review() -> None:
 def test_overflow_legacy_header_matches_review() -> None:
     """The reviewer's read-side legacy header must equal the core constant so the
     sentinel-less fallback parses the same bodies on both sides."""
-    from maestro.evolution_tend import _OVERFLOW_LEGACY_HEADER
-    from maestro_review.review import (
+    from answerable.review import (
         _OVERFLOW_LEGACY_HEADER as review_header,
     )
+
+    from maestro.evolution_tend import _OVERFLOW_LEGACY_HEADER
 
     assert review_header == _OVERFLOW_LEGACY_HEADER
 
@@ -1207,10 +1331,11 @@ def test_all_comment_terminal_markers_match_review() -> None:
     """The reviewer's terminal-marker set (used by ``_parse_overflow_ack``) must
     equal the core union so both ack parsers agree on which lines close a finding;
     a drift here would let one side ack a verdict the other ignores."""
-    from maestro.evolution_tend import _ALL_COMMENT_TERMINAL_MARKERS
-    from maestro_review.markers import (
+    from answerable.markers import (
         _ALL_COMMENT_TERMINAL_MARKERS as review_markers,
     )
+
+    from maestro.evolution_tend import _ALL_COMMENT_TERMINAL_MARKERS
 
     assert review_markers == _ALL_COMMENT_TERMINAL_MARKERS
 
@@ -1220,8 +1345,9 @@ def test_overflow_ack_parsers_agree_terminal_only() -> None:
     core consumer does for the same roll-up body: only handles on a line carrying a
     terminal verdict.  A handle listed under the sentinel without one is
     acknowledged by neither — guarding the leniency flagged on PR #2694."""
+    from answerable.review import _parse_overflow_ack
+
     from maestro.evolution_tend import _OVERFLOW_ACK_SENTINEL, _acknowledged_overflow_fingerprints
-    from maestro_review.review import _parse_overflow_ack
 
     body = (
         f"{_OVERFLOW_ACK_SENTINEL}\n"
@@ -1244,7 +1370,7 @@ def test_overflow_ack_parsers_agree_terminal_only() -> None:
 def test_review_overflow_parser_reads_back_reviewer_payload() -> None:
     """The reviewer's own read-side parser round-trips the body it renders, keeping
     every severity and matching each finding's fingerprint."""
-    from maestro_review.review import (
+    from answerable.review import (
         PRReviewer,
         ReviewFinding,
         _overflow_fingerprint,
@@ -1269,13 +1395,14 @@ def test_review_overflow_parser_reads_back_reviewer_payload() -> None:
 
 
 def test_overflow_fingerprint_matches_review() -> None:
-    from maestro.evolution_tend import _overflow_fingerprint
-    from maestro_review.review import (
+    from answerable.review import (
         ReviewFinding,
     )
-    from maestro_review.review import (
+    from answerable.review import (
         _overflow_fingerprint as review_fingerprint,
     )
+
+    from maestro.evolution_tend import _overflow_fingerprint
 
     finding = ReviewFinding(
         file="maestro/agent.py", line=42, severity="bug",
@@ -1287,8 +1414,9 @@ def test_overflow_fingerprint_matches_review() -> None:
 
 
 def test_overflow_title_stopwords_match_review() -> None:
+    from answerable.review import _TITLE_STOPWORDS
+
     from maestro.evolution_tend import _OVERFLOW_TITLE_STOPWORDS
-    from maestro_review.review import _TITLE_STOPWORDS
 
     assert _OVERFLOW_TITLE_STOPWORDS == _TITLE_STOPWORDS
 
@@ -1296,12 +1424,13 @@ def test_overflow_title_stopwords_match_review() -> None:
 def test_overflow_parser_round_trips_reviewer_payload() -> None:
     """The core parser extracts the AI findings (all severities) the reviewer
     renders into the overflow block."""
-    from maestro.evolution_tend import _eligible_overflow_bug_findings
-    from maestro_review.review import (
+    from answerable.review import (
         PRReviewer,
         ReviewFinding,
         _overflow_fingerprint,
     )
+
+    from maestro.evolution_tend import _eligible_overflow_bug_findings
 
     reviewer = PRReviewer("owner/repo", code_host=MagicMock())
     findings = [
@@ -1323,15 +1452,16 @@ def test_overflow_legacy_header_matches_review_payload() -> None:
     """The legacy header constant matches the reviewer's rendered body verbatim.
 
     ``_OVERFLOW_LEGACY_HEADER`` is duplicated from the inline literal in
-    ``maestro_review.review._build_review_payload`` (``maestro`` may not import
-    ``maestro_review``).  The round-trip test above exercises the sentinel path,
+    ``answerable.review._build_review_payload`` (``maestro`` does not import
+    ``answerable`` at runtime).  The round-trip test above exercises the sentinel path,
     and the legacy-path tests build their bodies from this same constant — so
     nothing would catch the constant drifting from ``review.py``'s literal.
     Asserting the constant appears in an *actual* reviewer payload closes that
     circular gap: a rename of the inline header in ``review.py`` fails here.
     """
+    from answerable.review import PRReviewer, ReviewFinding
+
     from maestro.evolution_tend import _OVERFLOW_LEGACY_HEADER
-    from maestro_review.review import PRReviewer, ReviewFinding
 
     reviewer = PRReviewer("owner/repo", code_host=MagicMock())
     findings = [
@@ -1341,6 +1471,60 @@ def test_overflow_legacy_header_matches_review_payload() -> None:
     # line=0 never lands on a valid diff line, so this finding always overflows.
     payload = reviewer._build_review_payload(findings, {}, "Summary")
     assert _OVERFLOW_LEGACY_HEADER in payload["body"]
+
+
+#: A review body exactly as the retired in-tree reviewer rendered it (captured
+#: from its ``_build_review_payload`` before deletion): ``maestro:overflow``
+#: sentinels, preceded by the legacy header, with the ``of-<hash>`` handles
+#: embedded.  Open PRs reviewed before the switch to Answerable still carry it.
+_RETIRED_REVIEWER_BODY = (
+    "Summary\n\n\n**Additional findings** (could not be placed inline):\n"
+    "<!-- maestro:overflow -->\n"
+    "- of-f147abe7 **a.py:0** [bug] — Null line bug: off-hunk\n"
+    "- of-5c4ca040 **b.py:0** [suggestion] — Rename for clarity: d\n"
+    "<!-- /maestro:overflow -->\n\n\n---\n*AI-generated review — advisory only*"
+)
+
+
+def test_retired_reviewer_block_parses_identically_on_both_sides() -> None:
+    """A block the retired in-tree reviewer rendered is read through the legacy
+    header fallback by both the loop and Answerable's reply-coverage audit, and
+    both recover the same embedded handles — so an in-flight PR's findings stay
+    visible to the loop exactly as the merge gate sees them."""
+    from answerable.review import _parse_overflow_findings
+
+    from maestro.evolution_tend import _eligible_overflow_bug_findings
+
+    core = {(f.fingerprint, f.severity) for f in _eligible_overflow_bug_findings(_RETIRED_REVIEWER_BODY)}
+    gate = {(f.fingerprint, f.severity) for f in _parse_overflow_findings(_RETIRED_REVIEWER_BODY)}
+    assert core == gate
+    assert core == {("of-f147abe7", "bug"), ("of-5c4ca040", "suggestion")}
+
+
+def test_retired_reviewer_ack_sentinel_is_not_an_acknowledgement() -> None:
+    """A roll-up written under the retired ``maestro:overflow-ack`` sentinel is
+    ignored by Answerable's audit, so the loop must ignore it too and keep the
+    finding eligible until it is re-acknowledged under the live sentinel."""
+    from answerable.review import _parse_overflow_ack
+
+    from maestro.evolution_tend import _OVERFLOW_ACK_SENTINEL, _fetch_eligible_overflow_findings
+
+    legacy_ack = "<!-- maestro:overflow-ack -->\nof-f147abe7 — Fixed automatically\n"
+    live_ack = f"{_OVERFLOW_ACK_SENTINEL}\nof-f147abe7 — Fixed automatically\n"
+    assert _parse_overflow_ack([legacy_ack]) == set()
+    assert _parse_overflow_ack([live_ack]) == {"of-f147abe7"}
+
+    host = MagicMock()
+    host.get_pr_review_bodies_strict.return_value = [_RETIRED_REVIEWER_BODY]
+    host.get_pr_comment_bodies_strict.return_value = [legacy_ack]
+    findings, scan_ok = _fetch_eligible_overflow_findings(host, 7)
+    assert scan_ok is True
+    assert {f.fingerprint for f in findings} == {"of-f147abe7", "of-5c4ca040"}
+
+    host.get_pr_comment_bodies_strict.return_value = [live_ack]
+    findings, scan_ok = _fetch_eligible_overflow_findings(host, 7)
+    assert scan_ok is True
+    assert {f.fingerprint for f in findings} == {"of-5c4ca040"}
 
 
 def test_count_eligible_threads_fail_safe_counts_eligible_threads() -> None:
@@ -1366,3 +1550,14 @@ def test_count_eligible_threads_fail_safe_failed_scan_is_one_blocker() -> None:
     host = MagicMock()
     host.get_pr_review_threads_strict.side_effect = VCSError("graphql 403")
     assert count_eligible_threads_fail_safe(host, 7) == 1
+
+
+def test_scan_eligible_threads_reports_scan_outcome() -> None:
+    """A clean scan returns ``(count, True)``; a failed one ``(1, False)``."""
+    from maestro.evolution_tend import scan_eligible_threads
+
+    host = MagicMock()
+    host.get_pr_review_threads_strict.return_value = []
+    assert scan_eligible_threads(host, 7) == (0, True)
+    host.get_pr_review_threads_strict.side_effect = VCSError("down")
+    assert scan_eligible_threads(host, 7) == (1, False)

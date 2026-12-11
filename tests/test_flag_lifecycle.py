@@ -17,13 +17,15 @@ import pytest
 from maestro.flag_lifecycle import (
     _CLAUSE_SPLIT_RE,
     EXPERIMENTAL_FLAGS,
+    CutoverFlag,
     _flag_token_forms,
+    cutover_lifecycle,
     flag_graduation_grounding_verdict,
     parse_review_by,
 )
 
 # A real EXPERIMENTAL_FLAGS key whose review_by is comfortably future-dated.
-_FUTURE_FLAG = "sdk_single_use_evolution_calls_enabled"
+_FUTURE_FLAG = "loop_plan_feedback_enabled"
 # A ``today`` before every manifest horizon — so a future-review_by flag is live.
 _BEFORE_HORIZONS = date(2026, 1, 1)
 # A ``today`` past every manifest horizon — so every flag's window has closed.
@@ -49,8 +51,8 @@ def test_flag_token_forms_renders_code_and_toml_shapes() -> None:
     """Both the code form and the ``[section] key`` TOML form are produced."""
     forms = _flag_token_forms(_FUTURE_FLAG)
     assert _FUTURE_FLAG in forms
-    assert "[sdk] single_use_evolution_calls_enabled" in forms
-    assert "single_use_evolution_calls_enabled" in forms
+    assert "[loop] plan_feedback_enabled" in forms
+    assert "plan_feedback_enabled" in forms
 
 
 def test_flag_token_forms_no_underscore_has_single_form() -> None:
@@ -73,7 +75,7 @@ def test_matches_toml_form_of_the_flag_key() -> None:
     plan = _PlanStub(
         title="housekeeping",
         proposed_changes=[
-            "Promote [sdk] single_use_evolution_calls_enabled in maestro.toml",
+            "Promote [loop] plan_feedback_enabled in maestro.toml",
         ],
         files_affected=["maestro.toml"],
     )
@@ -393,9 +395,9 @@ def test_flag_token_forms_subset_of_authoritative_locations() -> None:
 
 
 def test_single_segment_bare_key_is_not_a_token_form() -> None:
-    """``publication_enabled`` keeps its header form but not bare ``enabled``."""
-    assert _flag_token_forms("publication_enabled") == (
-        "publication_enabled", "[publication] enabled",
+    """``dashboard_port`` keeps its header form but not bare ``port``."""
+    assert _flag_token_forms("dashboard_port") == (
+        "dashboard_port", "[dashboard] port",
     )
 
 
@@ -411,7 +413,6 @@ def test_plain_word_enabled_names_no_flag(clause: str) -> None:
     """The ordinary word ``enabled`` names no flag."""
     plan = _PlanStub(proposed_changes=[clause], files_affected=_TOML_ONLY)
     assert flag_graduation_grounding_verdict(plan, _BEFORE_HORIZONS) is None
-
 
 
 _HANDOFF_FLAG = "ci_pending_green_handoff_enabled"
@@ -438,10 +439,10 @@ def test_refuses_real_section_header_form() -> None:
 
 
 def test_generic_bare_alias_is_not_a_form() -> None:
-    """``publication_enabled``'s alias ``enabled`` is too generic to be a form."""
-    forms = _flag_token_forms("publication_enabled")
-    assert "enabled" not in forms
-    assert "[publication] enabled" in forms
+    """``dashboard_port``'s alias ``port`` is too generic to be a form."""
+    forms = _flag_token_forms("dashboard_port")
+    assert "port" not in forms
+    assert "[dashboard] port" in forms
 
 
 @pytest.mark.parametrize(
@@ -458,3 +459,20 @@ def test_admits_turn_off_wording(clause: str) -> None:
     """Turning a flag off is no cutover, even beside its current ``= true``."""
     plan = _PlanStub(proposed_changes=[clause], files_affected=_TOML_ONLY)
     assert flag_graduation_grounding_verdict(plan, _BEFORE_HORIZONS) is None
+
+
+@pytest.mark.parametrize(
+    "stage", ["cutover", "collapse_eligible", "collapsed", "retain"],
+)
+def test_cutover_lifecycle_returns_each_stage(stage: str) -> None:
+    """``cutover_lifecycle`` returns the flag's ``stage`` for every stage value."""
+    flag = CutoverFlag(
+        flag="some_flag",
+        proposal=None,
+        cutover_cycle="2026-01-01",
+        off_path_symbol="some_symbol",
+        review_by="2027-01-01",
+        stage=stage,  # type: ignore[arg-type]
+        note="x",
+    )
+    assert cutover_lifecycle(flag) == stage

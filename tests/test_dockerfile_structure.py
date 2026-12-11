@@ -76,7 +76,7 @@ def _pip_editable_sibling_dirs(text: str) -> set[str]:
     ``&&``/``;`` separators, then — only within segments that actually run
     ``pip install`` — walks the tokens collecting the argument after each ``-e``
     flag. A target's leading ``maestro_<name>`` component (e.g. ``maestro_sdk/`` or
-    ``maestro_review/[dev]``) is the sibling directory; the main package target
+    ``maestro_sdk/[dev]``) is the sibling directory; the main package target
     (``.``/``.[dev,email]``) has no such component and is ignored. Scoping to real
     ``pip install`` segments — never a bare ``re.search`` over the file text —
     means a sibling named only in a comment can never satisfy the guard.
@@ -239,7 +239,7 @@ def test_non_apt_launcher_requires_dockerfile_check_not_apt() -> None:
 def test_sibling_editable_installs_match_ci() -> None:
     """The image installs every sibling package the CI workflow installs editable.
 
-    ``maestro_sdk/`` and ``maestro_review/`` are excluded from maestro's own
+    ``maestro_sdk/`` is excluded from maestro's own
     distribution (``pyproject.toml`` ``packages.find`` exclude) and must be
     installed separately. CI does so explicitly
     (``.github/workflows/quality-gates.yml``), and ``docs/deployment.md`` documents
@@ -255,8 +255,8 @@ def test_sibling_editable_installs_match_ci() -> None:
     ci_siblings = _pip_editable_sibling_dirs(ci_text)
     # Pin the CI parse against the known sibling set so the parity assertion below
     # cannot pass vacuously if the parser stops matching the workflow.
-    assert {"maestro_sdk", "maestro_review"} <= ci_siblings, (
-        f"expected the CI workflow to install maestro_sdk and maestro_review "
+    assert {"maestro_sdk"} <= ci_siblings, (
+        f"expected the CI workflow to install maestro_sdk "
         f"editable, but the parser found {sorted(ci_siblings)}; the sibling-install "
         f"parser has drifted from .github/workflows/quality-gates.yml"
     )

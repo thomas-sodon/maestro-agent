@@ -7,14 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from maestro.audit_checks_phantom import (
-    _ON_BRANCH_HANDOFF_MARKERS,
-)
 from maestro.pr_facts import MergeTruth
 from maestro.pr_remediation_state import Marker, PrRemediationState
 from maestro.remediation_tracker import (
     _FETCH_REQUIRED_NARRATIVES,
-    _FORCED_QUIET_MARKERS,
     _UNDELIVERED_PARTIAL_MARKERS,
     BLOCKER_OWNERSHIP_EXTERNAL,
     BLOCKER_OWNERSHIP_OWNED,
@@ -56,8 +52,6 @@ from maestro.remediation_tracker import (
 # verdict`` OR-chain is not an importable set; its parity is covered
 # behaviourally in ``tests/test_evolution_tend.py``.
 _PUSH_MARKER_SETS: list[tuple[str, tuple[str, ...] | frozenset[str]]] = [
-    ("_ON_BRANCH_HANDOFF_MARKERS", _ON_BRANCH_HANDOFF_MARKERS),
-    ("_FORCED_QUIET_MARKERS", _FORCED_QUIET_MARKERS),
     ("_FETCH_REQUIRED_NARRATIVES", _FETCH_REQUIRED_NARRATIVES),
     ("_UNDELIVERED_PARTIAL_MARKERS", _UNDELIVERED_PARTIAL_MARKERS),
 ]

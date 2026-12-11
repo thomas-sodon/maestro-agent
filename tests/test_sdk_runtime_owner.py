@@ -188,17 +188,17 @@ def test_provider_restore_undoes_selection() -> None:
     assert registry._phase_provider_names == before_phases
 
 
-def test_scope_contains_workspace_counterfactual_leak(
+def test_scope_contains_evolve_leak(
     mem_fs: dict[str, str],
 ) -> None:
-    """The exact sequence that leaked into the live ledger stays in scope."""
+    """An SDK-configuring subcommand's runtime mutations stay in scope."""
     from maestro.cli import main
 
     before_backend = sdk._cost_sample_backend
     before_log_dir = sdk._sdk_log_dir
     with _sdk_runtime_scope():
-        with patch("sys.argv", ["maestro", "workspace-counterfactual"]), \
-                patch("maestro.cli.cmd_workspace_counterfactual"):
+        with patch("sys.argv", ["maestro", "evolve"]), \
+                patch("maestro.cli.cmd_evolve"):
             main()
         assert sdk._cost_sample_backend is not None
         assert sdk._sdk_log_dir is not None

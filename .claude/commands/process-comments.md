@@ -14,12 +14,40 @@ If `.env` is absent or `GITHUB_TOKEN` is empty, stop with `error=missing_github_
 
 ## Arguments
 
-`$ARGUMENTS` is optional, up to two whitespace-separated tokens:
+`$ARGUMENTS` is optional: up to two whitespace-separated positional tokens, plus the flags of *Lane mode* below and:
+
+- `--trailers-file=<path>` — a file whose lines are the commit/PR trailers to end with (e.g. a `Co-Authored-By:` line). Without it, use trailer lines given in the invoking prompt, else the session's attribution; never invent a trailer.
+
+The positional forms:
 
 - *(empty)* — resolve the PR from the current branch (see *Resolve the PR*); process **every** eligible comment.
 - `<PR#>` — a positive integer naming the PR to process; process every eligible comment on it.
 - `<PR#> <comment-id>` — narrow to a single review-comment `databaseId` (the integer GitHub assigns each inline comment). Use this to target one comment — of any type (bug, suggestion, nit, or human) — instead of the whole batch.
 - `<comment-id>` alone is **not** supported — always lead with the PR number when pinning a comment.
+
+## Lane mode
+
+Parallel overhaul lanes drive this command non-interactively, one lane per checkout. Lane mode is on when any of the flags below is present; without them the command behaves exactly as documented elsewhere. Every flag accepts both `--flag value` and `--flag=value`; any `--` token not documented by this command stops with `error=invalid_argument`. Strip the lane flags and their values from `$ARGUMENTS` before parsing positional arguments.
+
+- `--plan <abs-path>` — the plan file to use. Missing or empty → stop with `error=plan_not_found`. It suppresses the folder pointer and every global fallback.
+- `--no-session` — skip session-transcript recovery and every fallback that reads it; the plan file and the lane are the only context.
+- `--lane <json-file|key>` — the lane descriptor: a JSON file `{key, owned_files, invariant_lane, proposal, steps, bases}`, or a bare `key` whose descriptor fields come from the other flags.
+- `--owned <csv>` — the files this lane may change; overrides the descriptor's `owned_files`.
+- `--steps NNN.M[,NNN.M…]` — the in-scope proposal steps; overrides the descriptor's `steps`.
+- `--no-reconcile` — never write the proposal document or `docs/proposals/README.md`.
+
+Shared rules in lane mode:
+
+- **Read only what is in scope**: the in-scope steps and the owned files (plus what they import or are tested by, read narrowly).
+- **Large files are read as hunks.** A file over about 40 KB is never read in full: read the hunks you need ±60 lines plus the enclosing def/class.
+- **`NNN.M` dependencies resolve against the tree.** For a dependency on step `M` of proposal `NNN`, grep only that step's line in the proposal, then confirm its symbols in today's tree with the descriptor's `bases` merged in — work present on a base counts as landed, whatever its checkbox says.
+- **Never use the global newest plan.** There is no fallback to the most recently modified file in `~/.claude/plans/`.
+- **CLAUDE.md belongs to invariant lanes.** Edit `CLAUDE.md` only when an invariant changed **and** the lane is `invariant_lane: true`; otherwise report the needed line as `doc_debt: <line>` and leave the file alone. `docs/modules.md` rows stay required, as an alphabetical append-only edit.
+
+Specific to `/process-comments`:
+
+- `--plan` replaces *Load the implementation plan*.
+- A requested change outside `owned_files`, or a `CLAUDE.md` change in a lane that is not `invariant_lane: true`, is declined: reply with "Declined with implementation-plan context." plus "outside lane scope", and record `verdict=declined`.
 
 ## Resolve the PR
 
@@ -47,7 +75,7 @@ Keep the plan in working memory for the *Validate* and *Apply* steps below: it t
 
 ## Select the comments
 
-1. **Fetch unresolved review threads** via the GraphQL query below — a superset of the thread shape `maestro_review/github.py::GitHubClient.get_pr_review_threads` returns (it also selects `author.login` so human inline comments can be attributed and other bots' threads excluded):
+1. **Fetch unresolved review threads** via the GraphQL query below — a superset of the thread shape `maestro/vcs.py::SubprocessCodeHost.get_pr_review_threads` returns (it also selects `author.login` so human inline comments can be attributed and other bots' threads excluded):
    ```
    scripts/with-env.sh gh api graphql -f query='
      query($owner:String!,$repo:String!,$pr:Int!){
@@ -61,17 +89,17 @@ Keep the plan in working memory for the *Validate* and *Apply* steps below: it t
    ```
    Derive `<owner>/<repo>` from `scripts/with-env.sh gh repo view --json owner,name` or the `origin` remote.
 2. **Classify each thread's root comment** (the first comment in the thread):
-   - **AI finding.** Its first line is an emoji + a bold title: 🐛 = bug, 💡 = suggestion, ✏️ = nit. These are the icons the reviewer emits (`maestro_review/review.py`); the 🐛 subset matches `maestro/evolution_tend.py::_AI_BUG_COMMENT_RE` (`^🐛 **<title>**`). Take the **severity from the emoji** — earlier this command was bug-only; it now addresses all three. Read the root's `databaseId` (needed to reply) and `path`.
+   - **AI finding.** Its first line is an emoji + a bold title: 🐛 = bug, 💡 = suggestion, ✏️ = nit. These are the icons the Answerable reviewer emits (`answerable.review`, installed by the `[dev]` extra); the 🐛 subset matches `maestro/evolution_tend.py::_AI_BUG_COMMENT_RE` (`^🐛 **<title>**`). Take the **severity from the emoji** — earlier this command was bug-only; it now addresses all three. Read the root's `databaseId` (needed to reply) and `path`.
    - **Human comment.** The root body does **not** match the AI finding format and its `author.login` is a real user. Treat such a thread as a human change-request or question. **Skip** non-AI-finding roots whose `author.login` ends in `[bot]` (e.g. another bot's thread, CI status) — they are out of scope; only AI findings and human users are processed.
 3. **Filter to eligible threads:**
    - `isResolved` is false. **`isOutdated` does not exclude a thread** — an outdated-but-unresolved thread (its anchored code changed since the comment, but it was never resolved) is still in scope and must be driven to a reply. Carry each thread's `isOutdated` flag forward: it changes how the thread is *validated* (see *Validate*), not whether it is selected. (This is where this human-paced surface diverges from the autonomous path, which still skips outdated threads in `maestro/evolution_tend.py`.)
    - The root is an AI finding (any severity) **or** a human comment (per the classification above).
-   - No reply in the thread already carries a terminal marker — the canonical bug set is `maestro/evolution_tend.py::_BUG_COMMENT_TERMINAL_MARKERS` (`Could not prove this defect`, `Could not prove this bug`, `Fixed automatically`, `Fixed locally with implementation-plan context.`, `Tracked in #`); on **any** thread (regardless of severity) this command additionally treats its own `Answered with implementation-plan context.` reply as terminal — a human-question answer **and** an already-addressed outdated thread of any type (including a 🐛 bug, see *Validate*) both use it, so it must close the thread for every severity or an outdated bug thread would be re-selected and re-replied every run; and for non-bug comments it also treats its own `Declined with implementation-plan context.` reply as terminal (a declined 🐛 bug uses the canonical `Could not prove this defect` instead). A terminally-processed thread is done; skip it.
+   - No reply in the thread already carries a terminal marker — the canonical bug set is `maestro/evolution_tend.py::_BUG_COMMENT_TERMINAL_MARKERS` (`Could not prove this defect`, `Could not prove this bug`, `Fixed automatically`, `Fixed locally with implementation-plan context.`, `Tracked in #`); on **any** thread (regardless of severity) this command additionally treats its own `Answered with implementation-plan context.` reply as terminal — a human-question answer **and** an already-addressed outdated thread of any type (including a 🐛 bug, see *Validate*) both use it, so it must close the thread for every severity or an outdated bug thread would be re-selected and re-replied every run; and for non-bug comments it also treats its own `Declined with implementation-plan context.` reply as terminal (a declined 🐛 bug uses the canonical `Could not prove this defect` instead). Count only the replies **after** the reviewer's latest reply opening with `This finding was previously resolved, but the defect persists` or `Resolved automatically: this defect is no longer present` (`maestro/evolution_tend.py::_replies_since_reopen`): such a reply means the reviewer reopened the thread, or someone unresolved its automatic resolve, so an earlier verdict no longer answers it. A terminally-processed thread is done; skip it.
 4. **Parse the overflow findings (thread-less AI findings).** The reviewer puts findings it cannot place inline into an *overflow* block in the review **body** — these have no thread, no `databaseId`, and no resolved state, so the thread query above never sees them:
-   - Fetch the review bodies with `scripts/with-env.sh gh pr view <PR#> --json reviews` (the same accessor the autonomous path reads, `maestro/vcs.py::SubprocessCodeHost.get_pr_review_bodies`). Take the **most recent** review whose body contains the block between the `<!-- maestro:overflow -->` and `<!-- /maestro:overflow -->` sentinels (legacy fallback: the bullet list directly under the `**Additional findings** (could not be placed inline):` header).
+   - Fetch the review bodies with `scripts/with-env.sh gh pr view <PR#> --json reviews` (the same accessor the autonomous path reads, `maestro/vcs.py::SubprocessCodeHost.get_pr_review_bodies`). Take the **most recent** review whose body contains the block between the `<!-- answerable:overflow -->` and `<!-- /answerable:overflow -->` sentinels (legacy fallback: the bullet list directly under the `**Additional findings** (could not be placed inline):` header — which is also how a block from the retired in-tree reviewer, wrapped in `maestro:overflow` sentinels, is read).
    - Each block line has the shape `- of-<hash8> **<file>:<line>** [<severity>] — <title>: <description>`; the `of-<hash8>` fingerprint is the finding's stable handle. The canonical *bug* parser is `maestro/evolution_tend.py::_eligible_overflow_bug_findings`; this command extends it to **all** severities — keep `[bug]`, `[suggestion]`, and `[nit]` lines.
-   - Fetch the PR's issue comments (`scripts/with-env.sh gh pr view <PR#> --json comments`) and locate the roll-up acknowledgement comment containing `<!-- maestro:overflow-ack -->`. Skip any finding whose fingerprint already appears there on a line with one of the terminal markers from step 3 — it is done.
-5. **Parse top-level human PR comments (non-thread).** A human can also comment in the PR conversation rather than inline. From the same `gh pr view <PR#> --json comments` payload, keep a comment when its `author.login` is a real user (not ending in `[bot]`) and it asks for a change or a question about the code. **Exclude:** this command's own roll-up comments (those starting with `<!-- maestro:overflow-ack -->` or `<!-- maestro:human-ack -->`), automation/bot comments, and pure approvals or chatter (e.g. "LGTM", "thanks") that request nothing. Locate the human-acknowledgement roll-up comment containing `<!-- maestro:human-ack -->`; skip any comment whose id already appears there on a line with a terminal marker from step 3.
+   - Fetch the PR's issue comments (`scripts/with-env.sh gh pr view <PR#> --json comments`) and locate the roll-up acknowledgement comment containing `<!-- answerable:overflow-ack -->` (a roll-up under the retired `maestro:overflow-ack` sentinel does not count: the reply-coverage gate ignores it). Skip any finding whose fingerprint already appears there on a line with one of the terminal markers from step 3 — it is done.
+5. **Parse top-level human PR comments (non-thread).** A human can also comment in the PR conversation rather than inline. From the same `gh pr view <PR#> --json comments` payload, keep a comment when its `author.login` is a real user (not ending in `[bot]`) and it asks for a change or a question about the code. **Exclude:** this command's own roll-up comments (those starting with `<!-- answerable:overflow-ack -->`, the retired `<!-- maestro:overflow-ack -->`, or `<!-- maestro:human-ack -->`), automation/bot comments, and pure approvals or chatter (e.g. "LGTM", "thanks") that request nothing. Locate the human-acknowledgement roll-up comment containing `<!-- maestro:human-ack -->`; skip any comment whose id already appears there on a line with a terminal marker from step 3.
 6. **Build the work list:**
    - If `$ARGUMENTS` pinned a `<comment-id>`, the work list is just that inline thread; overflow findings and top-level human comments are excluded — the pin targets one inline comment. If the thread is resolved or already terminal (per the marker set in the filter bullet above), stop and say so rather than reprocessing; an **outdated** thread is processed normally (it is in scope).
    - Otherwise the work list is **every** eligible item: AI finding threads (in thread order), then eligible human inline threads, then every unacknowledged overflow finding (in block order), then every unacknowledged top-level human comment. Report how many of each you found, broken down by severity / type.
@@ -97,24 +125,22 @@ Process **every** item on the work list, applying a validate→apply/decline dis
 
 After all changes are applied, run the gates **once** over the combined change for the packages it touched (detect from `git diff`):
 
-**Core** (if `maestro/` or `tests/`):
+**Run gates through the gate semaphore, in the background.** The primary invocation is `${GATE:-scripts/gate-slot.sh} scripts/quality-gates.sh <scope>` from the checkout root (`<scope>` one or more of `maestro` / `sdk` / `browser`; its ruff and mypy already cover `maestro/ tests/ scripts/` and `maestro/ scripts/`). Start it with `run_in_background: true`, output redirected to a log in your scratch dir, and monitor that log until the run exits — no fixed `timeout`, and never end your turn while a gate run is pending. Exit 75 means every slot is busy: re-run the same command. Exit 125 (with a `gate-slot:` line on stderr) or 127 means the wrapper cannot run: report it, never bypass the wrapper. Any other exit code is the gated command's own result.
+
+**Single-group manual equivalent** (for a targeted re-run of one stage; run it through the same `${GATE:-scripts/gate-slot.sh}` wrapper, in the background):
+
+**Core** (if `maestro/`, `tests/` or `scripts/`):
 ```
-python3.14 -m ruff check maestro/ tests/ && python3.14 -m mypy maestro/ && python3.14 -m maestro.cli gate-lease -- python3.14 -m pytest tests/ -v {worker_args}
+python3.14 -m ruff check maestro/ tests/ scripts/ && python3.14 -m mypy maestro/ scripts/ && python3.14 -m maestro.cli gate-lease -- python3.14 -m pytest tests/ -v {worker_args}
 ```
 
 **Classify a failed core-suite run.** If the parallel core-suite run above fails, do not blindly re-run it — pipe its combined output to `python3.14 -m maestro.cli gate-classify --tool tests --returncode <rc>` (pass the run's exit status as `<rc>`), which prints one classification token. `FAILED` / `COLLECTION_ERROR` are an *answered* red: the run already enumerated the failures, so fix them rather than re-running. `COVERAGE` / `TIMEOUT` / `UNAVAILABLE` are resource artifacts — an OOM-killed xdist worker's lost coverage tripping `--cov-fail-under=100`, or a runner that was killed or could not start — so re-run the suite once through `python3.14 -m maestro.cli gate-lease` and let that result decide, rather than "fixing" a coverage drop that only appears under contention. This mirrors `scripts/quality-gates.sh gate_maestro`, which the agent may also invoke directly instead of the raw command. The `python3.14 -m maestro.cli` module form (rather than a bare `maestro`) mirrors that script's `maestro()` shell function so the CLI self-resolves to *this* checkout — a stale `~/.local/bin/maestro` from a sibling checkout would otherwise load its own config models against this checkout's `maestro.toml` and raise a spurious pydantic `extra_forbidden`.
-
-**Review** (if `maestro_review/` or `tests/test_maestro_review/`):
-```
-python3.14 -m ruff check maestro_review/ tests/test_maestro_review/ && python3.14 -m mypy maestro_review/ && python3.14 -m pytest tests/test_maestro_review/ -v --no-cov
-```
 
 **Browser** (if `maestro/dashboard/` or `tests/browser/`):
 ```
 python3.14 -m pytest tests/browser/ -v -m browser --no-cov --browser chromium
 ```
 
-**Run each of these in the foreground** with an explicit `Bash` `timeout` of `600000` (the 10-minute max) — never `run_in_background: true`. A backgrounded gate run is reaped when the turn yields, so the suite dies silently and the remediation stalls before the push. Run the package groups as separate foreground calls so each fits the ceiling. If a run is ever backgrounded anyway, poll it with `BashOutput` until the shell exits before doing anything else, and never end your turn while a gate run is still pending.
 
 Fix failures at the root cause — never silence with `# noqa`, `# type: ignore`, or pytest skips. If the same gate fails three times on the same root cause, stop and surface to the user. If a change is correct but broke other tests that relied on the old behavior, update those tests, not the change.
 
@@ -127,14 +153,14 @@ Run `git diff` and check the combined change: no leftover debug code or `breakpo
 A reply that says `Fixed locally …` is only true once the change is on the PR branch, so this command ships the changes **first**, then posts the per-comment replies itself. The push is the gate: if it fails, the replies are aborted (an un-pushed "Fixed" reply would misrepresent the PR state).
 
 1. **Nothing to ship?** If no item produced a code change (every verdict is `not-a-defect`, `declined`, `answer`, `already-addressed`, or `out-of-scope`), there is no code change to push. Skip steps 2–3 and post only the reply and acknowledgement lines in steps 4–6 — those don't depend on a pushed change.
-2. **Commit the changes.** Stage only the files you changed (explicit `git add <file>...`, never `git add -A`, never `.env`/secrets/credentials). Commit with a HEREDOC message that explains *why* the changes were needed (not just "address comments"), ending with `Co-Authored-By: Claude <noreply@anthropic.com>`:
+2. **Commit the changes.** Stage only the files you changed (explicit `git add <file>...`, never `git add -A`, never `.env`/secrets/credentials). Commit with a HEREDOC message that explains *why* the changes were needed (not just "address comments"), ending with the trailer lines from `--trailers-file=<path>` or given in the invoking prompt, else the session's attribution; never invent a trailer:
    ```
    git commit -m "$(cat <<'EOF'
    fix: address PR #<PR#> review comments
 
    <one line per applied change>
 
-   Co-Authored-By: Claude <noreply@anthropic.com>
+   <trailer lines>
    EOF
    )"
    ```
@@ -150,22 +176,22 @@ A reply that says `Fixed locally …` is only true once the change is on the PR 
    scripts/with-env.sh git push origin HEAD
    ```
    If the push fails for any reason, **stop here**: report the failure and the unposted replies, and do **not** post any reply — the changes are not on the branch.
-4. **Post the reply for each processed thread**, only after a successful push (or, in the nothing-to-ship case, directly). Use the canonical marker wording (`maestro_review/markers.py`) so the threads read consistently with autonomously-processed ones:
-   - **Applied** (bug fix, or suggestion/nit/human change applied): reply body `Fixed locally with implementation-plan context.\n\n<one-line reasoning>` (the `_FIXED_LOCALLY_MARKER` text from `maestro_review/markers.py` — a terminal marker, so later runs and the autonomous path treat the thread as done), posted via
+4. **Post the reply for each processed thread**, only after a successful push (or, in the nothing-to-ship case, directly). Use the canonical marker wording (`answerable.markers`) so the threads read consistently with autonomously-processed ones:
+   - **Applied** (bug fix, or suggestion/nit/human change applied): reply body `Fixed locally with implementation-plan context.\n\n<one-line reasoning>` (the `_FIXED_LOCALLY_MARKER` text from `answerable.markers` — a terminal marker, so later runs and the autonomous path treat the thread as done), posted via
      ```
      scripts/with-env.sh gh api repos/<owner>/<repo>/pulls/<PR#>/comments --method POST --input - <<'EOF'
      {"body":"Fixed locally with implementation-plan context.\n\n<reasoning>","in_reply_to":<comment-id>}
      EOF
      ```
-   - **Not a defect** (a 🐛 bug only): post the disagreement reply (`Could not prove this defect …`, the `_DISAGREEMENT_MARKER` text from `maestro_review/markers.py`) so the next `maestro-review` run detects the disagreement and escalates it to an issue rather than re-flagging.
+   - **Not a defect** (a 🐛 bug only): post the disagreement reply (`Could not prove this defect …`, the `_DISAGREEMENT_MARKER` text from `answerable.markers`) so the next Answerable review run detects the disagreement and escalates it to an issue rather than re-flagging.
    - **Declined** (a suggestion/nit or human request validated but not applied): reply `Declined with implementation-plan context.\n\n<reasoning>`. This is terminal for re-runs, but it is **not** the bug disagreement marker — a declined nit must not be escalated as a disputed bug.
    - **Answer** (a human question): reply `Answered with implementation-plan context.\n\n<answer>` — terminal for re-runs, no code change implied.
    - **Already addressed** (an outdated thread an intervening change resolved): reply `Answered with implementation-plan context.\n\n<one line: the flagged code changed since this comment so the concern no longer applies>` — the same terminal `Answered …` wording, since no code change was made this run and the thread is genuinely done.
-   - **Out of scope** (any type): post a **non-terminal** reply whose first line is the *out-of-scope marker* — the stable prefix `Surfaced for human review — out of scope for automated remediation.` — followed by `\n\n<one line on what acting on it would take>`, so the thread carries a response while staying open for the user to decide. This is the one new marker string this command introduces (it is **not** in `maestro_review/markers.py`); spell it out verbatim here and refer back to it as the *out-of-scope marker* below. It is deliberately **not** a terminal marker (a re-run will reprocess it, and it must not read as a fix or a closed disagreement) — **skip posting it if the thread already carries a reply beginning with the out-of-scope marker prefix** (match on that stable prefix, **not** the full reply, since the trailing reasoning line varies between runs), to avoid duplicates. Because it is non-terminal and **not** in `maestro/evolution_tend.py::_BUG_COMMENT_TERMINAL_MARKERS`, a **live** (non-outdated) out-of-scope 🐛 bug thread can still be selected by the autonomous path (`maestro/evolution_tend.py::_eligible_bug_comments` / `tend_evolution_prs`) and routed into a remediation task; only *outdated* threads are shielded there (the autonomous path skips outdated). So "out of scope for automated remediation" is best-effort for live bug threads — surfacing it for human review does not guarantee the loop will leave it alone — which is the user's cue to resolve or convert it to an issue if the loop should not retry it.
+   - **Out of scope** (any type): post a **non-terminal** reply whose first line is the *out-of-scope marker* — the stable prefix `Surfaced for human review — out of scope for automated remediation.` — followed by `\n\n<one line on what acting on it would take>`, so the thread carries a response while staying open for the user to decide. This is the one new marker string this command introduces (it is **not** in `answerable.markers`); spell it out verbatim here and refer back to it as the *out-of-scope marker* below. It is deliberately **not** a terminal marker (a re-run will reprocess it, and it must not read as a fix or a closed disagreement) — **skip posting it if the thread already carries a reply beginning with the out-of-scope marker prefix** (match on that stable prefix, **not** the full reply, since the trailing reasoning line varies between runs), to avoid duplicates. Because it is non-terminal and **not** in `maestro/evolution_tend.py::_BUG_COMMENT_TERMINAL_MARKERS`, a **live** (non-outdated) out-of-scope 🐛 bug thread can still be selected by the autonomous path (`maestro/evolution_tend.py::_eligible_bug_comments` / `tend_evolution_prs`) and routed into a remediation task; only *outdated* threads are shielded there (the autonomous path skips outdated). So "out of scope for automated remediation" is best-effort for live bug threads — surfacing it for human review does not guarantee the loop will leave it alone — which is the user's cue to resolve or convert it to an issue if the loop should not retry it.
    Post one reply per processed thread (including outdated threads); if an individual `gh api` reply call fails, record it and continue with the remaining threads rather than aborting the batch.
 5. **Record overflow verdicts on the acknowledgement comment**, behind the same push gate (or directly in the nothing-to-ship case). An overflow finding has no thread to reply to or resolve, so its terminal state lives on the single roll-up acknowledgement comment instead:
-   - Locate the PR issue comment containing `<!-- maestro:overflow-ack -->`. If none exists, create it with `scripts/with-env.sh gh pr comment <PR#> --body ...`, starting the body with that sentinel line.
-   - Append one line per processed finding, keyed by fingerprint and reusing the exact marker wording from `maestro_review/markers.py` so the autonomous parser (`maestro/evolution_tend.py::_eligible_overflow_bug_findings`) treats a bug as terminal: `of-<hash> — Fixed locally with implementation-plan context.` for an applied finding (`_FIXED_LOCALLY_MARKER`), `of-<hash> — Could not prove this defect — <reasoning>` for an unproven bug (`_DISAGREEMENT_MARKER`), or `of-<hash> — Declined with implementation-plan context. — <reasoning>` for a declined suggestion/nit (terminal for this command's re-runs; the autonomous bug parser ignores non-`[bug]` lines).
+   - Locate the PR issue comment containing `<!-- answerable:overflow-ack -->`. If none exists, create it with `scripts/with-env.sh gh pr comment <PR#> --body ...`, starting the body with that sentinel line.
+   - Append one line per processed finding, keyed by fingerprint and reusing the exact marker wording from `answerable.markers` so the autonomous parser (`maestro/evolution_tend.py::_eligible_overflow_bug_findings`) treats a bug as terminal: `of-<hash> — Fixed locally with implementation-plan context.` for an applied finding (`_FIXED_LOCALLY_MARKER`), `of-<hash> — Could not prove this defect — <reasoning>` for an unproven bug (`_DISAGREEMENT_MARKER`), or `of-<hash> — Declined with implementation-plan context. — <reasoning>` for a declined suggestion/nit (terminal for this command's re-runs; the autonomous bug parser ignores non-`[bug]` lines).
    - Update an existing comment via `scripts/with-env.sh gh api --method PATCH repos/<owner>/<repo>/issues/comments/<comment-id> -f body=<updated body>`. Never rewrite or remove existing acknowledgement lines — only append.
    - `out-of-scope` findings get a **non-terminal** line `of-<hash> — <out-of-scope marker> — <what acting on it would take>`, where `<out-of-scope marker>` is the stable prefix introduced in step 4, so they too carry an acknowledgement, while a re-run still reprocesses them. Append it only if the fingerprint does not already carry a line bearing the out-of-scope marker (match on `of-<hash>` + the stable prefix, **not** the full line, since the trailing text varies) — no duplicates; also surface them in the report.
 6. **Record top-level human verdicts on the human acknowledgement comment**, behind the same push gate (or directly in the nothing-to-ship case). A top-level PR comment is not a thread, so — mirroring the overflow roll-up — its terminal state lives on a single `<!-- maestro:human-ack -->` comment:

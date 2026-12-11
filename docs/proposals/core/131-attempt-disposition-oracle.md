@@ -96,7 +96,7 @@ rare exception, not the reflex.
 
 ## Production Evidence
 
-Live data via the host bind-mount at `/opt/maestro/data` (loop
+Live data via the host bind-mount at `/home/maestro/maestro/data` (loop
 container `maestro-loop`), strictly read-only. Window **2026-08-16 → 2026-09-09**
 (24 days) — the full extent of `evolution_plans.jsonl` on disk.
 
@@ -109,8 +109,8 @@ container `maestro-loop`), strictly read-only. Window **2026-08-16 → 2026-09-0
   most burning the full 3-attempt budget.
 - Turn-share-weighted implement-lineage SDK spend (`usage.jsonl`, callers
   `implement_plan` / `self_review` / `auto_fix` / `replan_for_scope` /
-  `assess_criteria_outcome`) is ≈ **$—** over the 24 days, corroborating 124's
-  independently-measured "$— of implement-lineage spend per 7 days
+  `assess_criteria_outcome`) is ≈ **$522** over the 24 days, corroborating 124's
+  independently-measured "$344.63 of implement-lineage spend per 7 days
   producing zero merges."
 
 **Failure classes** (`evolution_plans.jsonl`, all 14 rows with `failure_count > 0`):

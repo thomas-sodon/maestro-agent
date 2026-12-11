@@ -20,7 +20,6 @@ import pytest
 
 from maestro.ci_diagnosis import CIFailure
 from maestro.config import Config
-from maestro.consciousness import PendingPRRequest
 from maestro.evolution_tend import CI_FAILURE_ON_HEAD_SUMMARY
 from maestro.gate_check import build_gate_commands
 from maestro.gate_environment import GateRunnabilityVerdict, format_verdict
@@ -29,6 +28,7 @@ from maestro.loop.pr_remediation import (
     _DequeueContext,
     _format_quality_gates_problem,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import CIState, PRReadiness
 from maestro.red_root import (
     CheckRun,

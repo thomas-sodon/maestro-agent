@@ -50,8 +50,10 @@ def apply_telegram_plan_decision(
     """Record a Telegram approve/reject decision for *plan_id*.
 
     Returns the recorded status, or ``"ignored"`` when another surface
-    resolved the plan first. Raises ``ValueError`` when the plan is not
-    ``pending_review`` or when its content drifted from the notified
+    resolved the plan first — including a present plan already decided
+    elsewhere (its status is no longer ``pending_review``), which is a
+    routine race, not a failure. Raises ``ValueError`` only when the plan
+    id is missing, and raises when its content drifted from the notified
     snapshot — a decision about content the human never saw would break
     the human-in-the-loop guarantee, and for a rejection it would also
     poison rejection learning with feedback about the wrong body.
@@ -61,11 +63,17 @@ def apply_telegram_plan_decision(
     """
     verb = "approve" if status == "approved" else "reject"
     plan = memory.get_plan(plan_id)
-    if not plan or plan.status != "pending_review":
+    if not plan:
         logger.warning(
             "Telegram %s ignored: plan %s not in pending_review", verb, plan_id,
         )
         raise ValueError(f"plan {plan_id} not in pending_review")
+    if plan.status != "pending_review":
+        logger.warning(
+            "Telegram %s ignored: plan %s already resolved (status %s)",
+            verb, plan_id, plan.status,
+        )
+        return "ignored"
     current_hash = compute_plan_content_hash(plan)
     if rendered_hash_prefix is not None:
         # A short prefix would match a large share of hashes; only the

@@ -70,3 +70,21 @@ def test_redaction_regex_does_not_over_redact_short_ratios() -> None:
     assert compiled.search("14 of 40 tasks; ratio 5:3 over 9 days") is None, (
         f"Redaction regex {pattern!r} over-matches an innocuous ratio."
     )
+
+
+def test_number_scan_includes_deleted_numbers() -> None:
+    """A number deleted from history is never reminted."""
+    doc = _PROPOSE_DOC.read_text(encoding="utf-8")
+    assert "git log --diff-filter=D --name-only --format= -- docs/proposals" in doc
+    assert "reserved-numbers line" in doc
+    assert "both README tables" in doc
+
+
+def test_family_flag_documented() -> None:
+    doc = _PROPOSE_DOC.read_text(encoding="utf-8")
+    assert "- `--family`" in doc
+    assert "## Proposal families (`--family`)" in doc
+    assert "**no code steps**" in doc
+    assert "`NNN.M`" in doc
+    assert "> Superseded by NNN" in doc
+    assert "`superseded`" in doc

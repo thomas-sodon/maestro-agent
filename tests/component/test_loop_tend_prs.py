@@ -9,7 +9,6 @@ import pytest
 
 from maestro.evolution_tend import TendPRsResult
 from tests.component.conftest import write_self_model
-from tests.component.sdk_mock import SDKMock
 
 
 @pytest.mark.asyncio
@@ -17,12 +16,7 @@ async def test_tend_prs_invoked_on_first_iteration(make_agent, memory_dir):
     """First iteration after restart always runs tending, regardless of cadence."""
     write_self_model(memory_dir)
     agent, _ch, _vcs = make_agent()
-    sdk = SDKMock()
-    sdk.then(
-        "Reflection 1", json.dumps({"identity_statements": ["I am"]}),
-    )
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"), \
+    with patch.object(agent, "_install_signal_handlers"), \
          patch.object(
              agent.evolution, "tend_evolution_prs",
              new=AsyncMock(return_value=TendPRsResult()),
@@ -43,12 +37,7 @@ async def test_tend_prs_not_invoked_when_disabled(make_agent, memory_dir):
     write_self_model(memory_dir)
     agent, _ch, _vcs = make_agent()
     agent.config.tend_prs_enabled = False
-    sdk = SDKMock()
-    sdk.then(
-        "Reflection", json.dumps({"identity_statements": ["I am"]}),
-    )
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"), \
+    with patch.object(agent, "_install_signal_handlers"), \
          patch.object(
              agent.evolution, "tend_evolution_prs",
              new=AsyncMock(return_value=TendPRsResult()),
@@ -74,12 +63,7 @@ async def test_tend_prs_runs_during_budget_throttle(
         "budget_throttle_entered_at": "2026-04-22T00:00:00+00:00",
     }))
 
-    sdk = SDKMock()
-    sdk.then(
-        "Reflection", json.dumps({"identity_statements": ["I am"]}),
-    )
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"), \
+    with patch.object(agent, "_install_signal_handlers"), \
          patch.object(
              agent.evolution, "tend_evolution_prs",
              new=AsyncMock(return_value=TendPRsResult()),
@@ -95,12 +79,7 @@ async def test_tend_prs_runs_under_peak_throttle(
     """PR tending is top priority — peak-throttle does not gate it."""
     write_self_model(memory_dir)
     agent, _ch, _vcs = make_agent()
-    sdk = SDKMock()
-    sdk.then(
-        "Reflection", json.dumps({"identity_statements": ["I am"]}),
-    )
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"), \
+    with patch.object(agent, "_install_signal_handlers"), \
          patch(
              "maestro.loop.lifecycle._is_in_peak_throttle_window",
              return_value=True,
@@ -130,12 +109,7 @@ async def test_tend_prs_runs_under_maintenance_mode(
         "active": True, "since": "2026-04-22T00:00:00+00:00",
         "set_by": "telegram",
     }))
-    sdk = SDKMock()
-    sdk.then(
-        "Reflection", json.dumps({"identity_statements": ["I am"]}),
-    )
-    with sdk.patch("maestro.consciousness"), \
-         patch.object(agent, "_install_signal_handlers"), \
+    with patch.object(agent, "_install_signal_handlers"), \
          patch.object(
              agent.evolution, "tend_evolution_prs",
              new=AsyncMock(return_value=TendPRsResult()),

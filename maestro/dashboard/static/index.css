@@ -223,6 +223,42 @@
     resize: vertical;
   }
   .compose-form textarea:focus { outline: none; border-color: var(--accent); }
+  /* Decisions tab: the open gap-decision asks (index.js renderGapDecisions). */
+  .gap-decision-question {
+    margin-top: var(--space-2);
+    font-size: var(--text-sm);
+    white-space: pre-wrap;
+  }
+  .gap-decision-note {
+    display: block;
+    width: 100%;
+    min-height: 48px;
+    margin: var(--space-2) 0;
+    padding: var(--space-2) 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    font-family: inherit;
+    font-size: var(--text-sm);
+    resize: vertical;
+  }
+  .gap-decision-note:focus { outline: none; border-color: var(--accent); }
+  .gap-decision-drop {
+    margin-top: var(--space-1);
+    font-size: var(--text-sm);
+    color: var(--text-dim);
+  }
+  .gap-decision-queued {
+    display: inline-block;
+    margin-top: var(--space-2);
+    padding: 2px var(--space-2);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-sm);
+  }
   .compose-form button {
     padding: 8px 18px;
     border: none;
@@ -279,35 +315,9 @@
   .plan-card.approved { border-left: 3px solid var(--success); }
   .plan-card.rejected { border-left: 3px solid var(--danger); }
   .plan-card.implemented { border-left: 3px solid var(--accent); }
-  .plan-card.executing { border-left: 3px solid var(--info); }
-  .plan-card.published { border-left: 3px solid var(--success); }
   .plan-card.failed { border-left: 3px solid var(--danger); }
   .plan-card.obsolete { border-left: 3px solid var(--text-dim); }
   .plan-card.unknown { border-left: 3px solid var(--text-dim); }
-  .chip {
-    display: inline-block;
-    padding: 1px 8px;
-    margin-right: 4px;
-    border-radius: 10px;
-    font-size: 0.75em;
-    background: var(--accent-glow);
-    color: var(--accent);
-    border: 1px solid var(--border);
-  }
-  .chip.chip-warn { background: rgba(248,113,113,0.15); color: var(--danger); border-color: var(--danger); }
-  .readme-preview {
-    max-height: 300px;
-    overflow-y: auto;
-    padding: 8px;
-    margin-top: 6px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    font-size: 0.78em;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-family: var(--font-data);
-  }
   .plan-title { font-weight: bold; margin-bottom: 4px; }
   .plan-meta { font-size: 0.75em; color: var(--text-dim); }
   .btn {
@@ -494,6 +504,7 @@
   .log-filter-btn:focus-visible,
   .load-more-btn:focus-visible,
   .compose-form textarea:focus-visible,
+  .gap-decision-note:focus-visible,
   .compose-form button:focus-visible,
   .confirm-dialog-actions button:focus-visible {
     outline: 2px solid var(--accent);

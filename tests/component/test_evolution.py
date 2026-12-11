@@ -18,6 +18,7 @@ from tests.component.conftest import (
 )
 from tests.component.sdk_mock import SDKMock
 from tests.support.gap_fuel import fuel_patch as _fuel
+from tests.support.single_use import patch_evolution_calls, single_use_extras
 
 _OK_REVIEW = QualityGateResult(
     passed=True, ruff_ok=True, mypy_ok=True, tests_ok=True,
@@ -53,7 +54,7 @@ async def test_implement_creates_pr(make_agent, memory_dir, workspace_dir):
     # test still exercises the end-to-end create_pr path.
     sdk.on("reviewing an evolution implementation", "LGTM")
     sdk.on("", _mock_query)
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"), \
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW):
         await agent.implement_plan("cipass01")
 
@@ -71,7 +72,7 @@ async def test_implement_creates_pr(make_agent, memory_dir, workspace_dir):
 
     # PR creation must not bump evolution_count — it stays at the seeded value
     # and is incremented only when the PR actually merges.
-    model_data = json.loads((memory_dir / "self_model.json").read_text())
+    model_data = json.loads((memory_dir / "loop_state.json").read_text())
     assert model_data["evolution_count"] == 1
 
 
@@ -106,7 +107,7 @@ async def test_own_commit_records_evolution_hash(make_agent, memory_dir, workspa
     # test still exercises the end-to-end create_pr path.
     sdk.on("reviewing an evolution implementation", "LGTM")
     sdk.on("", _mock_query)
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"), \
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW):
         await agent.implement_plan("ownhash1")
 
@@ -152,7 +153,7 @@ async def test_submit_deduplication_skips_identical_title(make_agent, memory_dir
                      "files_affected": ["maestro/executor.py"],
                      "expected_impact": "Better errors"}),
     )
-    with _fuel(), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=make_quality_gates_mock()):
         await agent.evolve()
@@ -198,7 +199,7 @@ async def test_evolve_runs_no_quality_gates(make_agent, memory_dir):
                      "files_affected": ["maestro/config.py"],
                      "expected_impact": "More reliable CI"}),
     )
-    with _fuel(), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=_timeout_ruff_mock) as gates:
         await agent.evolve()
@@ -232,7 +233,7 @@ async def test_evolve_with_open_github_issues(make_agent, memory_dir):
                      "expected_impact": "Stable dashboard",
                      "issue_number": 9}),
     )
-    with _fuel(5), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(5), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=make_quality_gates_mock()):
         await agent.evolve()
@@ -254,7 +255,7 @@ async def test_evolve_handles_unparseable_proposal(make_agent, memory_dir):
     agent, _code_host, _vcs = make_agent()
     sdk = SDKMock()
     sdk.then("this is not valid JSON at all")  # propose_plan response
-    with _fuel(), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=make_quality_gates_mock()):
         await agent.evolve()
@@ -293,7 +294,7 @@ async def test_evolve_survives_structured_output_exhaustion(make_agent, memory_d
 
     sdk = SDKMock()
     sdk.on_any(handler)
-    with _fuel(), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=make_quality_gates_mock()):
         await agent.evolve()
@@ -317,7 +318,7 @@ async def test_evolve_propagates_sdk_error_in_propose_plan(make_agent, memory_di
     agent, _code_host, _vcs = make_agent()
 
     sdk = SDKMock()
-    with _fuel(), sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"), \
+    with _fuel(), sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch("maestro.evolution.subprocess.run",
                side_effect=make_quality_gates_mock()), \
          patch.object(agent.evolution, "propose_plan", new_callable=AsyncMock) as mock_propose, \
@@ -347,7 +348,7 @@ async def test_implement_approved_plan(make_agent, memory_dir, workspace_dir):
     # test still exercises the end-to-end create_pr path.
     sdk.on("reviewing an evolution implementation", "LGTM")
     sdk.on("", _mock_query)
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"), \
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW):
         await agent.implement_plan("impl001")
     plans = [json.loads(line) for line in (memory_dir / "evolution_plans.jsonl").read_text().strip().splitlines()]
@@ -356,7 +357,7 @@ async def test_implement_approved_plan(make_agent, memory_dir, workspace_dir):
     assert impl_plan["status"] == "implemented"
     assert impl_plan.get("pr_url") is not None
     # PR creation must not bump evolution_count — the increment fires on merge.
-    model = json.loads((memory_dir / "self_model.json").read_text())
+    model = json.loads((memory_dir / "loop_state.json").read_text())
     assert model["evolution_count"] == 1
     assert len(vcs.pushes) >= 1
     assert len(code_host.created_prs) >= 1
@@ -390,7 +391,7 @@ async def test_implement_recovers_stale_branch(make_agent, memory_dir, workspace
     # test still exercises the end-to-end create_pr path.
     sdk.on("reviewing an evolution implementation", "LGTM")
     sdk.on("", _mock_query)
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"), \
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW):
         await agent.implement_plan("impl001")
 
@@ -409,7 +410,7 @@ async def test_implement_unapproved_plan_noop(make_agent, memory_dir):
     agent, _code_host, _vcs = make_agent()
     sdk = SDKMock()
     sdk.then("should not be called")
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"):
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)):
         await agent.implement_plan("pending001")
     sdk.assert_not_called()
 
@@ -426,7 +427,7 @@ async def test_implement_plan_failure_resets_status(make_agent, memory_dir, work
     failing_query = AsyncMock(side_effect=RuntimeError("SDK exploded"))
 
     agent, _code_host, _vcs = make_agent()
-    with patch("maestro.evolution.query", failing_query), \
+    with patch_evolution_calls(failing_query), \
          pytest.raises(RuntimeError, match="SDK exploded"):
         await agent.implement_plan("fail001")
     plans = [json.loads(line) for line in
@@ -444,7 +445,7 @@ async def test_implement_plan_nonexistent_is_noop(make_agent, memory_dir):
     agent, _code_host, _vcs = make_agent()
     sdk = SDKMock()
     sdk.then("should not be called")
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"):
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)):
         await agent.implement_plan("nonexistent_id")
     sdk.assert_not_called()
 
@@ -467,7 +468,7 @@ async def test_implement_plan_records_own_commit(make_agent, memory_dir, workspa
     # test still exercises the end-to-end create_pr path.
     sdk.on("reviewing an evolution implementation", "LGTM")
     sdk.on("", _mock_query)
-    with sdk.patch("maestro.evolution", "maestro.evolution_quality"), \
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality", extras=single_use_extras(sdk.mock)), \
          patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW):
         await agent.implement_plan("rec001")
     own_commits_path = memory_dir / "own_commits.txt"
@@ -475,3 +476,11 @@ async def test_implement_plan_records_own_commit(make_agent, memory_dir, workspa
     lines = own_commits_path.read_text().strip().splitlines()
     assert len(lines) >= 1
     assert len(lines[0].strip()) == 40
+
+
+@pytest.fixture(autouse=True)
+def _no_label_actor_read():  # type: ignore[no-untyped-def]
+    """Proposal 165: evolve's admission reads the fuel's gap-label actor once
+    (for the ``fuel_selections.jsonl`` row); stub the host read here."""
+    with patch("maestro.issues.IssueTracker.label_actor", return_value=None):
+        yield

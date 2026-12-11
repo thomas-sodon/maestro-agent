@@ -10,6 +10,13 @@ scripts/with-env.sh <command>
 
 This ensures the token is available for GitHub API calls without requiring global shell configuration.
 
+## Arguments
+
+`$ARGUMENTS` is optional free text (used for the branch name in Step 2) plus these flags, each in `--flag=<value>` form:
+
+- `--trailers-file=<path>` — see Step 4.
+- `--evidence=<path>` — repeatable. A file of gate evidence to attach to the PR body under `## Evidence`: typically a saved `/quality-gates plan-eval live:<tier>` report, `scripts/live_compare.py` output, or `plan-eval --json` output. Use it for a PR that must carry measured evidence, such as a phase-gate or graduation PR (proposal 159's ship-only `requires_evidence`). Each file is checked in Step 1 and rendered in Step 8.
+
 ## Steps
 
 1. **Check prerequisites.** Run the shared GitHub-token precondition:
@@ -22,6 +29,8 @@ This ensures the token is available for GitHub API calls without requiring globa
 
    Only stop and tell the user if *both* are empty. A clean working tree with unpushed commits is a valid starting point — it's exactly the case this command exists to handle.
 
+   **Evidence files.** For each `--evidence=<path>`, check the file exists and is non-empty before anything is pushed. A missing or empty file stops the command with `error=evidence_missing` naming the path: a PR that needs evidence is not opened without it. Read each file in full and scan it for secrets (tokens, keys, `.env` values); a file that holds one stops the command with `error=evidence_secret`. Evidence is pasted into a public PR body, so it never carries credentials.
+
 2. **Determine branch name.** If already on a non-main feature branch, use it. Otherwise, ask the user for a branch name or derive one from $ARGUMENTS if provided. Branch naming convention: `feat/short-description`, `fix/short-description`, or `refactor/short-description`.
 
 3. **Create and switch to the branch** (if not already on a feature branch):
@@ -29,10 +38,7 @@ This ensures the token is available for GitHub API calls without requiring globa
    git checkout -b <branch-name>
    ```
 
-4. **Stage and commit changes.** If `git status --porcelain` is empty (clean tree with only unpushed commits), skip this step and go to Step 5. Otherwise, review all changes with `git diff` and `git status`. Stage relevant files (prefer explicit file names over `git add -A`). Write a clear commit message that explains *why*, not just *what*. End the commit message with:
-   ```
-   Co-Authored-By: Claude <noreply@anthropic.com>
-   ```
+4. **Stage and commit changes.** If `git status --porcelain` is empty (clean tree with only unpushed commits), skip this step and go to Step 5. Otherwise, review all changes with `git diff` and `git status`. Stage relevant files (prefer explicit file names over `git add -A`). Write a clear commit message that explains *why*, not just *what*. End the commit message with the trailer lines from `--trailers-file=<path>` or given in the invoking prompt, else the session's attribution; never invent a trailer. `$ARGUMENTS` may carry `--trailers-file=<path>`, a file whose lines are those trailers (the same lines end the PR body in Step 8).
    Use a HEREDOC for the commit message to preserve formatting.
 
 5. **Push the branch.** Push the current branch with the shared helper, which sets upstream tracking (`git push -u origin HEAD`) on the first push and pushes normally if it already tracks a remote, and never force-pushes:
@@ -49,7 +55,7 @@ This ensures the token is available for GitHub API calls without requiring globa
    scripts/with-env.sh gh pr view --json number,url,state
    ```
    `gh pr view` with no argument resolves the PR associated with the just-pushed current branch.
-   - **An open PR already exists** (`gh` exits 0 and `state` is `OPEN`) — report its URL and stop here. GitHub has already updated that PR with the pushed commits, so there is nothing more to do; do **not** run `gh pr create` (it would only error on the duplicate).
+   - **An open PR already exists** (`gh` exits 0 and `state` is `OPEN`) — report its URL and stop here. GitHub has already updated that PR with the pushed commits, so there is nothing more to do; do **not** run `gh pr create` (it would only error on the duplicate). The one exception is `--evidence`: first read the PR body (`scripts/with-env.sh gh pr view --json body --jq .body`), replace its `## Evidence` section (or insert one just above `## Test plan`) with the rendering from Step 8, and write it back with `scripts/with-env.sh gh pr edit --body-file <file>`, leaving every other section unchanged.
    - **No PR, or the branch's PR is closed/merged** (`gh` exits 0 with `state` `CLOSED` / `MERGED`, or `gh` exits non-zero *because no PR exists* — its output says "no pull requests found") — there is nothing to short-circuit. Continue to the issue-determination and create steps below. Only an **open** PR short-circuits creation: a previously closed or merged PR on the same branch name must not block a fresh `gh pr create`.
    - **`gh pr view` errored for an unrelated reason** (a non-zero exit whose output does **not** say "no pull requests found" — an auth error, a network/rate-limit failure, or a misconfigured `gh`) — do **not** treat this as "no PR" and fall through to `gh pr create`: were an open PR to actually exist, that create call would re-hit the raw "a pull request already exists" error this step exists to prevent. Stop and surface the failure to the user instead.
 
@@ -82,22 +88,27 @@ This ensures the token is available for GitHub API calls without requiring globa
 
    Fixes #<NNN>
 
+   ## Evidence
+   <only with --evidence: one block per file>
+
    ## Test plan
    - [ ] Quality gates pass (ruff, mypy, pytest)
    - [ ] <additional items as appropriate>
 
-   Co-Authored-By: Claude <noreply@anthropic.com>
+   <trailer lines>
 EOF
 )"
    ```
    Keep the title under 70 characters. Use the body for details.
 
-9. **Report the result.** Show the PR URL so the user can review it — whether it is a freshly created PR (Step 8) or the pre-existing open PR the push updated (Step 6). If a `Fixes #<NNN>` keyword was included, note which issue will auto-close on merge.
+   Without `--evidence`, omit the `## Evidence` section entirely. With it, render each file as a `### <file name>` heading, one line naming where it came from and when (the report stamp or git sha the file itself states; never invent one), then the file's content verbatim in a fenced block. A file over about 200 lines is cut to its first 200 lines with a `… (<N> more lines in <path>)` note, and any verdict line past the cut (`LIVE <tier>: …`, `OVERALL: …`) is appended after that note so it is never lost. Evidence is quoted, never paraphrased: a reader must see the same numbers the tool printed.
+
+9. **Report the result.** Show the PR URL so the user can review it — whether it is a freshly created PR (Step 8) or the pre-existing open PR the push updated (Step 6). If a `Fixes #<NNN>` keyword was included, note which issue will auto-close on merge. If evidence was attached, list the files and each one's verdict line.
 
 ## Safety
 
 - Never commit `.env`, credentials, or secret files.
 - Never force-push or push to `main` directly.
 - If the branch already exists on the remote, confirm with the user before pushing.
-- Do not run quality gates here — CI enforces them on the PR. `.claude/quality-gate-hook.sh` is an opt-in Stop hook you can register in `.claude/settings.local.json` to run scoped gates when the agent stops.
+- Do not run quality gates here — the stop hook handles that automatically. `--evidence` attaches files that already exist; it never runs a gate, `plan-eval` or the live suite to produce them.
 - Only add a `Fixes #<NNN>` keyword when Step 7 identifies an open issue with confidence — never guess a number, never close-reference an already-closed or non-existent issue, and never invent one for a `feat`/`refactor` PR that has no underlying issue.

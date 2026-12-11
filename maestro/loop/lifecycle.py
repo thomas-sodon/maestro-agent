@@ -1,7 +1,7 @@
 """Lifecycle/throttle cluster carved out of ``maestro.agent`` (proposal 068, step 3).
 
 Holds the phase-cadence gate (``phase_will_run``), the lifecycle-cursor
-reader, the iteration status update, the budget-throttle multiplier, and
+reader, the budget-throttle multiplier, and
 the throttle / peak-hours / maintenance transition notifiers behind
 :class:`LifecycleController`. ``MaestroAgent`` keeps thin delegating
 shims with the historical method names. Seam functions (``build_cost_rates``,
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from maestro.agent import MaestroAgent
     from maestro.config import Config
     from maestro.cost_tracking import CostRateSnapshot
-    from maestro.diagnostics import DiagnosticSnapshot
     from maestro.providers.base import Session
     from maestro.types import TaskOutcome, TaskSource
 
@@ -93,14 +92,12 @@ def _is_in_peak_throttle_window(
 
 # Phases that skip during a burn-rate throttle. ``respond_to_messages``
 # is intentionally excluded so Maestro stays responsive to Thomas during
-# throttle (it runs with an empty reflection). ``tend_evolution_prs`` is
+# throttle (it runs on its own tool-free session). ``tend_evolution_prs`` is
 # excluded because it is purely mechanical — merge / reminder / subprocess
 # gates — and never spends tokens.
 _BUDGET_GATED_PHASES: frozenset[str] = frozenset({
-    "contemplate",
     "implement_approved_plans",
     "process_rejected_plans",
-    "generate_task",
     "run_task",
     "evolve",
     "curate_pending_plans",
@@ -111,7 +108,6 @@ _BUDGET_GATED_PHASES: frozenset[str] = frozenset({
 # body runs, so a frozen ``iteration % N == 0`` under throttle does not re-fire
 # them; ``phase_will_run`` reads the stamp back.
 DEDUPED_CADENCE_PHASES: frozenset[str] = frozenset({
-    "review_artifacts",
     "tend_evolution_prs",
     "audit_self_model",
     "dream",
@@ -121,7 +117,7 @@ DEDUPED_CADENCE_PHASES: frozenset[str] = frozenset({
 
 # The fully-introspective phases the ``external_delivery`` focus profile
 # (proposal 107) drops so the loop's iteration slots flow to delivery work
-# (``generate_task`` / ``run_task`` / ``tend_evolution_prs``) instead of
+# (``run_task`` / ``tend_evolution_prs``) instead of
 # self-reflection. Mirrors ``_BUDGET_GATED_PHASES``: a membership set gated at
 # the top of ``phase_will_run``. Inert under the default ``self_evolution``
 # profile — the guard is a no-op and every cadence behaves exactly as before.
@@ -178,27 +174,6 @@ def _coerce_lifecycle_int(raw: object, field: str, default: int = 0) -> int:
             field, raw, default,
         )
         return default
-
-
-def _format_status_message(
-    iteration: int,
-    cost_rate: CostRateSnapshot | None,
-    health_summary: str,
-) -> str:
-    from html import escape
-
-    header = f"<b>Iter {iteration}</b> — Starting"
-    if cost_rate is not None:
-        cost_line = f"<b>${cost_rate.cost_per_hour:.2f}/hr</b>"
-    else:
-        cost_line = "Cost: unknown"
-    fragments = [f.strip() for f in health_summary.split(", ") if f.strip()]
-    if len(fragments) > 1:
-        bullets = "\n".join(f"  • {escape(f)}" for f in fragments)
-        health_line = f"<b>Health:</b>\n{bullets}"
-    else:
-        health_line = f"<b>Health:</b> {escape(health_summary)}"
-    return f"{header}\n{cost_line}\n{health_line}"
 
 
 class LifecycleController:
@@ -517,33 +492,6 @@ class LifecycleController:
                     "Maintenance exit journal entry failed", exc_info=True,
                 )
 
-    async def send_status_update(
-        self,
-        iteration: int,
-        diag_snapshot: DiagnosticSnapshot | None,
-    ) -> None:
-        agent = self._agent
-        cost_rate: CostRateSnapshot | None = None
-        try:
-            window_hours = agent.config.budget_rate_window_hours
-            cost_rate = build_cost_rates(
-                agent.cost_samples, window_hours=window_hours,
-            )
-        except Exception:
-            logger.debug("Failed to build cost rates for status", exc_info=True)
-        health = diag_snapshot.summary if diag_snapshot is not None else "Unknown"
-        msg = _format_status_message(
-            iteration=iteration,
-            cost_rate=cost_rate,
-            health_summary=health,
-        )
-        await agent._notify_best_effort(
-            msg,
-            parse_mode="HTML",
-            failure_log="Status update notification failed",
-            log_level=logging.DEBUG,
-        )
-
     def phase_will_run(
         self,
         phase: str,
@@ -556,7 +504,6 @@ class LifecycleController:
         dream_every: int,
         audit_self_every: int,
         body_frozen: bool,
-        contemplate_every: int = 1,
         curate_every: int = 0,
         curate_enabled: bool = False,
     ) -> bool:
@@ -598,6 +545,8 @@ class LifecycleController:
         if phase == "respond_to_messages":
             return not smoke and bool(agent._iter_reply_context)
         if phase == "implement_approved_plans":
+            if not agent.config.loop_implementation_enabled:
+                return False
             return not smoke
         if phase == "check_merged_plans":
             # Proposal 155 step 4: also every iteration an implemented plan
@@ -609,32 +558,6 @@ class LifecycleController:
                     for p in agent.memory.get_live_plan_records()
                 )
             )
-        if phase == "review_artifacts":
-            base = (
-                not smoke
-                and agent.config.artifact_review_enabled
-                and (
-                    first_iteration_after_restart
-                    or (
-                        agent.config.artifact_review_every > 0
-                        and iteration % agent.config.artifact_review_every == 0
-                    )
-                )
-            )
-            if not base:
-                return False
-            # ``first_iteration_after_restart`` is a one-shot signal that
-            # bypasses the dedup; otherwise short-circuit when this phase
-            # already fired at the current (possibly frozen) iteration value.
-            if first_iteration_after_restart:
-                return True
-            return agent._last_phase_iteration.get(phase) != iteration
-        if phase == "execute_approved_publications":
-            # Zero-SDK-cost executor that turns approved proposals into
-            # public repos. Not budget-gated: the queue must drain on
-            # every iteration so a burn-rate throttle never strands an
-            # approved proposal indefinitely.
-            return not smoke and agent.config.publication_enabled
         if phase == "tend_evolution_prs":
             base = (
                 not smoke
@@ -652,26 +575,8 @@ class LifecycleController:
             if first_iteration_after_restart:
                 return True
             return agent._last_phase_iteration.get(phase) != iteration
-        if phase == "attend":
-            # Observation-only conscious-access workspace (proposal 130): a
-            # zero-SDK phase gated purely on the opt-in flag. Without this
-            # explicit arm the unknown-phase fall-through returns True and the
-            # phase would run flag-off, breaking the byte-identity guarantee.
-            # Skipped under --smoke so the deploy-validation iteration stays
-            # byte-identical, matching the audit_self_model posture.
-            return not smoke and agent.config.conscious_workspace_observe_enabled
         if phase == "process_rejected_plans":
             return not smoke
-        if phase == "generate_task":
-            # Proposal 116 master switch: flag-off starves the self-directed
-            # channel by never scheduling ``generate_task``. ``run_task`` and
-            # every external / PR-remediation path stay untouched below.
-            return (
-                not smoke
-                and agent.config.self_directed_tasks_enabled
-                and task_every > 0
-                and iteration % task_every == 0
-            )
         if phase == "run_task":
             # Runs every iteration the loop is otherwise live — budget /
             # peak-throttle / smoke gates handled above. ``_has_runnable_work``
@@ -732,17 +637,6 @@ class LifecycleController:
             if not base:
                 return False
             return agent._last_phase_iteration.get(phase) != iteration
-        if phase == "contemplate":
-            # Priced introspection (introspect + update_self_model). Budget-gated
-            # above against the body-scoped freeze snapshot (not only the live
-            # flag), so a freeze skips it for the whole body; a resume-in-place
-            # retry at the same iteration is safe because contemplate keys its once-per-cycle
-            # writes (bet, backlog snapshot, sensor row) to *iteration* (#4106),
-            # so no _last_phase_iteration dedup is needed. Always exercised under --smoke so the deploy iteration
-            # validates the contemplate SDK path end-to-end; otherwise cadenced.
-            if smoke:
-                return True
-            return contemplate_every > 0 and iteration % contemplate_every == 0
         return True
 
     def read_lifecycle_progress(self) -> tuple[
@@ -751,10 +645,7 @@ class LifecycleController:
         str | None,
         int | None,
         bool,
-        str,
-        str,
         IterationUsage | None,
-        str | None,
         str | None,
         str | None,
         bool,
@@ -768,8 +659,7 @@ class LifecycleController:
         """Read the lifecycle file.
 
         Returns ``(last_shutdown, iteration, next_phase, last_exit_code,
-        crashed, message_context, reflection, iteration_usage, session_a_id,
-        session_b_id, budget_throttle_entered_at,
+        crashed, iteration_usage, session_b_id, budget_throttle_entered_at,
         peak_throttle_active_persisted, rate_limit_idle_entered_at,
         consecutive_rate_limits, consecutive_cli_crashes,
         consecutive_stream_stalls, consecutive_stale_sessions,
@@ -782,7 +672,9 @@ class LifecycleController:
         new writes emit ``budget_throttle_entered_at`` only. The four
         consecutive-failure counters were added later (the stale-session
         counter latest); lifecycle files written by older builds default to
-        0 with no warning.
+        0 with no warning. The retired ``message_context`` / ``reflection`` /
+        ``session_a_id`` keys an older build wrote are ignored on read and
+        dropped by the next write.
 
         Does not delete the file. The next ``_persist_progress`` (phase
         boundary) or ``_write_lifecycle_shutdown`` (graceful shutdown) call
@@ -827,11 +719,6 @@ class LifecycleController:
                 and (iteration > 0 or next_phase is not None)
             )
 
-            msg_raw = data.get("message_context", "")
-            message_context = msg_raw if isinstance(msg_raw, str) else ""
-            refl_raw = data.get("reflection", "")
-            reflection = refl_raw if isinstance(refl_raw, str) else ""
-
             iu_raw = data.get("iteration_usage")
             iteration_usage: IterationUsage | None = None
             if iu_raw is not None:
@@ -864,12 +751,6 @@ class LifecycleController:
                 )
                 iteration_usage = None
 
-            sa_raw = data.get("session_a_id")
-            session_a_id = sa_raw if isinstance(sa_raw, str) and sa_raw else None
-            if sa_raw is not None and session_a_id is None:
-                logger.warning(
-                    "Non-string session_a_id in lifecycle.json; ignoring",
-                )
             sb_raw = data.get("session_b_id")
             session_b_id = sb_raw if isinstance(sb_raw, str) and sb_raw else None
             if sb_raw is not None and session_b_id is None:
@@ -918,8 +799,7 @@ class LifecycleController:
 
             return (
                 last_shutdown, iteration, next_phase, last_exit_code, crashed,
-                message_context, reflection, iteration_usage,
-                session_a_id, session_b_id,
+                iteration_usage, session_b_id,
                 throttle_entered_at,
                 peak_throttle_active_persisted,
                 rate_limit_idle_entered_at,
@@ -931,8 +811,8 @@ class LifecycleController:
             )
         except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError, TypeError):
             return (
-                None, 0, None, None, False, "", "", None,
-                None, None, None, False, None,
+                None, 0, None, None, False, None,
+                None, None, False, None,
                 0, 0, 0, 0,
                 False,
             )
@@ -940,11 +820,11 @@ class LifecycleController:
     def read_reply_context(self) -> str:
         """Read the persisted reply context (pre-deploy notices excluded).
 
-        A single-field accessor, like :meth:`read_active_conscious_moment_id`,
-        rather than widening :meth:`read_lifecycle_progress`. A file without
-        ``reply_context`` (an older build) falls back to ``message_context``
-        so an in-flight upgrade never drops a real reply; a missing, corrupt,
-        or non-dict file yields ``""``.
+        A single-field accessor rather than widening
+        :meth:`read_lifecycle_progress`. A file without ``reply_context`` (an
+        older build) falls back to ``message_context`` so an in-flight upgrade
+        never drops a real reply; a missing, corrupt, or non-dict file yields
+        ``""``.
         """
         path = self._agent.config.lifecycle_path
         try:
@@ -959,16 +839,12 @@ class LifecycleController:
         legacy = data.get("message_context", "")
         return legacy if isinstance(legacy, str) else ""
 
-    def read_active_conscious_moment_id(self) -> str | None:
-        """Read the last recorded conscious-moment id from the lifecycle file.
+    def read_reply_to_id(self) -> str | None:
+        """Read the persisted id the saved reply threads ``reply_to`` to.
 
-        A single-field accessor (proposal 130) rather than widening the already
-        19-wide :meth:`read_lifecycle_progress` tuple. Returns the persisted
-        ``active_conscious_moment_id`` — the id ``attend`` stamped on the last
-        moment it recorded — or ``None`` when the file is missing, corrupt, or
-        carries no such key (a fresh install or a build predating this field).
-        The restored value is what makes the next ``attend`` pass's ``linked``
-        continuity classification provable.
+        A single-field accessor modelled on :meth:`read_reply_context`; a
+        missing, corrupt, or non-dict file, and a missing or non-``str``
+        value (an older build), yield ``None``.
         """
         path = self._agent.config.lifecycle_path
         try:
@@ -977,8 +853,8 @@ class LifecycleController:
             return None
         if not isinstance(data, dict):
             return None
-        value = data.get("active_conscious_moment_id")
-        return value if isinstance(value, str) and value else None
+        value = data.get("reply_to_id")
+        return value if isinstance(value, str) else None
 
 
 async def teardown_task_run(
@@ -1080,8 +956,6 @@ def resolve_preflight_standdown(
     pr_branch: str | None,
     source: TaskSource,
     linked_question: str | None,
-    workspace_moment_id: str | None = None,
-    workspace_item_ids: list[str] | None = None,
 ) -> TaskRecord | None:
     """Stand down before servicing a settled PR — ``run``'s merge-truth-first
     preflight (extracted).
@@ -1098,11 +972,9 @@ def resolve_preflight_standdown(
     silence: it emits the ``[stood-down]`` chosen-quiet marker and returns a
     no-op :class:`~maestro.memory.TaskRecord` (``outcome="partial"``,
     ``result_summary=_CHOSEN_QUIET_MARKER``, empty plan, ``branch=None``) after
-    persisting it via ``memory.record_task``, threading *source*,
-    *linked_question*, and the conscious-access citation
-    (*workspace_moment_id* / *workspace_item_ids*, proposal 130) onto the
-    record. Otherwise it returns ``None`` and ``run`` falls through to normal
-    servicing.
+    persisting it via ``memory.record_task``, threading *source*
+    and *linked_question* onto the record. Otherwise it returns ``None`` and
+    ``run`` falls through to normal servicing.
 
     Keyword-only after the agent, reassigns nothing in the caller's scope, and
     hands back exactly the record ``run`` returns early on. The record id is
@@ -1138,8 +1010,6 @@ def resolve_preflight_standdown(
             artifacts_dir=None,
             replans=0,
             linked_question=linked_question,
-            workspace_moment_id=workspace_moment_id,
-            workspace_item_ids=workspace_item_ids,
         )
         agent.memory.record_task(standdown_record)
         return standdown_record
@@ -1211,7 +1081,7 @@ async def open_run_session(
     A behaviour-preserving lift of the inline session-open block at the top
     of ``run``'s ``try``: when :attr:`Config.enable_session_reuse` is set it
     opens the run-scoped session (``planner.decompose``, ``planner.replan``,
-    and ``_distill_findings`` share one warm transcript so the identity
+    and the criteria assessment share one warm transcript so the identity
     prompt and shared context stay in the prompt cache) via
     :func:`maestro.sdk.create_session` — otherwise it returns ``None``. It
     reassigns nothing in the caller's scope — ``run`` assigns the returned

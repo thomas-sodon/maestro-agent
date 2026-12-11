@@ -3,12 +3,15 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | LOWER |
-| **Status** | proposed |
+| **Status** | superseded |
+| **Superseded by** | [169](../core/169-retirements-w-r.md) — r4 #4743 deleted `artifact_review`, `publication.py` and `Publisher`, so there is no publication pipeline left to preview; this proposal never shipped |
 | **Pre-condition drift** | 033's `Publisher._stage(self, proposal, artifacts_dir, staging_dir)` shipped **without** the `host=None` / `runner=None` keyword-only optionals this proposal pre-supposed (see Relevant Findings). Implementer must either land those parameters as a precondition slice or call `_stage` against a `Publisher` whose `host`/`runner` collaborators are no-ops. |
 | **Affects** | `maestro/cli.py`, `maestro/publication.py` (small `_stage` signature widening or no-op-collaborator wrapper — see Pre-condition drift above) |
 | **Depends on** | 030 (shipped), 031 (shipped), 032 (shipped), 033 (shipped) |
 
 ## Description
+
+> **Superseded by [169](../core/169-retirements-w-r.md).** r4 #4743 deleted `artifact_review`, `publication.py` and `Publisher`, so there is no publication pipeline left to preview; this proposal never shipped. The file is retained for history; do not implement its remaining steps.
 
 Adds `maestro publish-dry-run <task_id>`: an operator/developer CLI that simulates 033's `Publisher._stage()` against a `tempfile.TemporaryDirectory()` and prints what the publisher *would* do for a candidate task — without `gh`, without `git push`, without any network call, and without filesystem mutation outside the temp dir. Output is the staging file tree, accumulated `scrub_findings`, and the first 2000 chars of the rendered `README.md`.
 

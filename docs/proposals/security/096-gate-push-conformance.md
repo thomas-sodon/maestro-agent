@@ -33,7 +33,7 @@ The end state: whichever ordinary shell wrapper the agent puts around its push, 
 
 ## Production Evidence
 
-Live data via the host bind-mount of `maestro-loop` at `/opt/maestro/data` (strictly read-only). Windows stated per figure. No secrets appear in the quoted spans.
+Live data via the host bind-mount of `maestro-loop` at `/home/maestro/maestro/data` (strictly read-only). Windows stated per figure. No secrets appear in the quoted spans.
 
 **The gate denies the agent's own-branch push, with the branch in the allowed set (`logs/maestro.log`, 2026-07-15).** 16 own-branch push denials in one day across 5 distinct evolution branches (`maestro/evolve/{7a2d8d96e5a1, 7d8b03685a41, ec6266876b1c, f2ee34874fd1, 1d24eec7a9c3}`). The frozenset in the deny line *contains* the branch being pushed:
 
@@ -63,7 +63,7 @@ The redirect is the sole difference between allow and deny.
 
 **The agent resolves the conflict but cannot push the resolution (`messages.jsonl`, 2026-07-14).** *"PR #3001 conflict resolution — DONE and VERIFIED, but the push is action-gated. I checked out the PR branch (maestro/evolve/7a2d8d96e5a1), merged origin/main, and resolved all 4 conflicts … but the push is action-gated."* The gate denied pushes to `maestro/evolve/7a2d8d96e5a1` on 2026-07-15. This is the CONFLICTING treadmill's engine: the fix exists locally, the push is refused, the state never clears.
 
-**The instruction↔enforcement contradiction (`messages.jsonl`, paraphrased).** The operator told the agent it was allowed to push to its own branch. Maestro: *"Understood — that removes the blocker I kept citing. My branch pushes were never the gate I imagined; I own that excuse now."* Then on 2026-07-15 the gate denied its pushes 16 times, and the agent — told the block was imaginary — recorded *"The push is correctly blocked — the task executor must not push PR branches"* (`logs/maestro.log`, SDK text). The system taught the agent to disbelieve a real capability gap.
+**The instruction↔enforcement contradiction, in the operator's own words (`messages.jsonl`, 2026-07-14).** Thomas: *"You can git push to your own branch."* Maestro: *"Understood — that removes the blocker I kept citing. My branch pushes were never the gate I imagined; I own that excuse now."* Then on 2026-07-15 the gate denied its pushes 16 times, and the agent — told the block was imaginary — recorded *"The push is correctly blocked — the task executor must not push PR branches"* (`logs/maestro.log`, SDK text). The system taught the agent to disbelieve a real capability gap.
 
 ## Prior Point Fixes (whack-a-mole ledger)
 

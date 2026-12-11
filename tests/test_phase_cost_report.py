@@ -186,13 +186,13 @@ class TestReductionTarget:
 
     def test_known_phase_targets(self) -> None:
         """Each known phase returns its specific target string."""
-        assert _reduction_target("Contemplation", 1) == "increase cadence interval"
+        assert _reduction_target("Contemplation", 1) == "none (retired phase)"
+        assert _reduction_target("Task Generation", 1) == "none (retired phase)"
         assert _reduction_target("Evolution", 1) == "reduce context size"
         assert _reduction_target("Implementation", 1) == "reduce context size"
         assert _reduction_target("Purpose", 1) == "lower effort level"
         assert _reduction_target("Planning & Execution", 1) == "reduce context size"
         assert _reduction_target("Dreaming", 1) == "increase cadence interval"
-        assert _reduction_target("Task Generation", 1) == "increase cadence interval"
         assert _reduction_target("Probes", 1) == "lower effort level"
         assert _reduction_target("Artifacts & Docs", 1) == "increase cadence interval"
         assert _reduction_target("Other", 1) == "lower effort level"

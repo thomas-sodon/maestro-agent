@@ -25,38 +25,18 @@ from maestro.audit_checks import (
 )
 from maestro.audit_checks_calibration import (
     JsonlPredictionLedger,
-    JsonlPremiseLedger,
-    PremiseObservation,
     load_all_predictions,
-    load_all_premise_observations,
 )
 from maestro.audit_checks_phantom import (
     JsonOrphanedCureStore,
-    JsonUnconfirmedOwnLandingStore,
     load_all_orphaned_cure_seen,
-    load_all_unconfirmed_landing_seen,
 )
 from maestro.audit_checks_settlement import (
     JsonlSettledVerdictsLedger,
     SettledVerdictRecord,
     load_all_settled_verdicts,
 )
-from maestro.conscious_workspace import (
-    MAX_MOMENT_CHARS,
-    MAX_MOMENT_ITEMS,
-    AttentionSchema,
-    ConsciousEpisode,
-    ConsciousMoment,
-    JsonlConsciousEpisodeLedger,
-    build_workspace_item,
-    load_all_conscious_episodes,
-)
 from maestro.deed_ledger import DeedType, load_all_deeds, record_deed
-from maestro.directive_ledger import (
-    DroppedDirective,
-    JsonlDroppedDirectiveLedger,
-    load_all_dropped_directives,
-)
 from maestro.escalation_bridge import (
     JsonEscalationLedger,
     load_all_escalation_standdowns,
@@ -115,35 +95,10 @@ from maestro.state_store import (
     StateStore,
     _remediation_tracker_rows,
 )
-from maestro.stats import load_all_backlog_snapshots, record_owned_backlog_snapshot
 from maestro.task_queue import QueuedTask, TaskQueue
 
 #: The single fake ``memory_dir`` every populate call writes into (mem_fs).
 MEM = Path("/fake/mem")
-
-
-def _make_episode(moment_id: str, item_id: str) -> ConsciousEpisode:
-    """Build a minimal but valid conscious episode for the migration fixtures."""
-    item = build_workspace_item(
-        item_id=item_id, source_kind="audit_finding", source_ref="ref",
-        observed_at="2026-04-26T00:00:00+00:00", trust="mechanical_observation",
-        confidence=0.9, expires_at=None, summary="a bounded summary",
-    )
-    schema = AttentionSchema(
-        focus="focus", uncertainty=0.1, capacity_used=1, omitted_count=0,
-        permission_summary="all", blind_spots=(),
-    )
-    moment = ConsciousMoment(
-        moment_id=moment_id, predecessor_id=None, continuity="genesis",
-        assembled_at="2026-04-26T00:00:00+00:00", policy_version="v1",
-        items=(item,), excluded=(), schema=schema,
-        candidate_hash="ch", selection_hash="sh",
-        max_items=MAX_MOMENT_ITEMS, max_chars=MAX_MOMENT_CHARS,
-    )
-    return ConsciousEpisode(
-        moment=moment, receipts=(), cited_task_ids=(), cited_plan_ids=(),
-        recorded_at="2026-04-26T00:00:00+00:00",
-    )
 
 
 def _populate_all(d: Path) -> None:
@@ -221,9 +176,6 @@ def _populate_all(d: Path) -> None:
                 "timestamp": "2026-04-26T00:00:00+00:00"})
     pre.append({"task_id": "t2", "predicted_outcome": "partial",
                 "timestamp": "2026-04-26T00:00:01+00:00"})
-    # 13 owned_backlog
-    record_owned_backlog_snapshot(d, 1, 40, now="2026-01-01T00:00:01+00:00")
-    record_owned_backlog_snapshot(d, 2, 37, now="2026-01-01T00:00:02+00:00")
     # 14 pr_provenance
     log_pending_pr_provenance(d, 100, "tend_route")
     log_pending_pr_provenance(d, 200, "tend_route")
@@ -246,43 +198,25 @@ def _populate_all(d: Path) -> None:
     # 18 preflight_passes (2 distinct PRs)
     record_preflight_pass(1, "h1", d)
     record_preflight_pass(2, "h2", d)
-    # 19 dropped_directives
-    ddl = JsonlDroppedDirectiveLedger(d)
-    ddl.offer(DroppedDirective(text="a", source="s", pr_numbers=(1,), shas=(),
-                               recorded_at="2026-07-09T00:00:00+00:00"))
-    ddl.offer(DroppedDirective(text="b", source="s", pr_numbers=(2,), shas=(),
-                               recorded_at="2026-07-09T00:00:00+00:00"))
-    # 20 settled_verdicts (2 distinct PRs)
+    # 19 settled_verdicts (2 distinct PRs)
     JsonlSettledVerdictsLedger(d).append([
         SettledVerdictRecord(pr_number=100, settled=True, kind="merged",
                              iteration=1, verdict_task_id=None),
         SettledVerdictRecord(pr_number=200, settled=True, kind="closed",
                              iteration=1, verdict_task_id=None),
     ])
-    # 21 stand_down_verdicts (2 verdicts, NO releases)
+    # 20 stand_down_verdicts (2 verdicts, NO releases)
     sdv = JsonlStandDownVerdictLedger(d)
     record_stand_down(1, "a", sdv, now="t1", branch_ahead_of_origin=True)
     record_stand_down(2, "x", sdv, now="t2")
-    # 22 unconfirmed_landing (2 keys)
-    JsonUnconfirmedOwnLandingStore(d).prune_and_touch(["aaa", "bbb"], 5)
-    # 23 orphaned_cure (2 keys)
+    # 21 orphaned_cure (2 keys)
     JsonOrphanedCureStore(d).prune_and_touch(["ep1", "ep2"], 5)
-    # 24 impact_review_surfaced (2 members)
+    # 22 impact_review_surfaced (2 members)
     JsonImpactReviewSurfacedStore(d).record(["v1", "v2"])
-    # 25 mergeable_serviced (2 distinct PR keys)
+    # 23 mergeable_serviced (2 distinct PR keys)
     ms = JsonMergeRequestServicedStore(d)
     ms.record_serviced(2647, "abc")
     ms.record_serviced(9001, "abc")
-    # 26 premise_observations (registry position: right after gate_activations)
-    pmo = JsonlPremiseLedger(d)
-    pmo.append(PremiseObservation(task_id="t1", referenced=2, missing=1,
-                                  timestamp="2026-04-26T00:00:00+00:00"))
-    pmo.append(PremiseObservation(task_id="t2", referenced=1, missing=0,
-                                  timestamp="2026-04-26T00:00:01+00:00"))
-    # 27 conscious_episodes (2 episodes)
-    cel = JsonlConsciousEpisodeLedger(d)
-    cel.append(_make_episode("m1", "i1"))
-    cel.append(_make_episode("m2", "i2"))
 
 
 #: Per-store legacy row count. Every populated store carries exactly two
@@ -303,9 +237,7 @@ COUNT_LOADERS: dict[str, Callable[[Path], int]] = {
     "escalation_standdowns": lambda d: len(load_all_escalation_standdowns(d)),
     "question_resolutions": lambda d: len(load_all_question_resolutions(d)),
     "gate_activations": lambda d: len(load_all_gate_activations(d)),
-    "premise_observations": lambda d: len(load_all_premise_observations(d)),
     "predictions": lambda d: len(load_all_predictions(d)),
-    "owned_backlog": lambda d: len(load_all_backlog_snapshots(d)),
     "pr_provenance": lambda d: len(load_all_provenance_records(d)),
     "settlement_reconciliations": lambda d: len(
         load_all_settlement_reconciliations(d),
@@ -313,14 +245,11 @@ COUNT_LOADERS: dict[str, Callable[[Path], int]] = {
     "obligation_fork": lambda d: len(load_all_obligation_forks(d)),
     "fetch_truth": lambda d: len(load_all_fetch_truth_markers(d)),
     "preflight_passes": lambda d: len(load_all_preflight_passes(d)),
-    "dropped_directives": lambda d: len(load_all_dropped_directives(d)),
     "settled_verdicts": lambda d: len(load_all_settled_verdicts(d)),
     "stand_down_verdicts": lambda d: len(load_all_stand_down_records(d)),
-    "unconfirmed_landing": lambda d: len(load_all_unconfirmed_landing_seen(d)),
     "orphaned_cure": lambda d: len(load_all_orphaned_cure_seen(d)),
     "impact_review_surfaced": lambda d: len(load_all_impact_review_surfaced(d)),
     "mergeable_serviced": lambda d: len(load_all_serviced_merge_requests(d)),
-    "conscious_episodes": lambda d: len(load_all_conscious_episodes(d)),
 }
 
 #: The full seedable-store set, in registry order.
@@ -361,9 +290,6 @@ VALUE_PARITY: list[
     ("gate_activations",
      lambda s: s.load_gate_activations(),
      lambda d: load_all_gate_activations(d)),
-    ("premise_observations",
-     lambda s: s.load_premise_observations(),
-     lambda d: load_all_premise_observations(d)),
     ("predictions",
      lambda s: s.load_predictions(),
      lambda d: load_all_predictions(d)),
@@ -373,35 +299,24 @@ VALUE_PARITY: list[
     ("stand_down_verdicts",
      lambda s: s.stand_down_verdict_rows(),
      lambda d: load_all_stand_down_records(d)),
-    ("unconfirmed_landing",
-     lambda s: s.load_unconfirmed_landing_seen(),
-     lambda d: load_all_unconfirmed_landing_seen(d)),
     ("orphaned_cure",
      lambda s: s.load_orphaned_cure_seen(),
      lambda d: load_all_orphaned_cure_seen(d)),
     ("impact_review_surfaced",
      lambda s: s.load_impact_review_surfaced(),
      lambda d: load_all_impact_review_surfaced(d)),
-    ("conscious_episodes",
-     lambda s: s.load_conscious_episodes(),
-     lambda d: load_all_conscious_episodes(d)),
 ]
 
 #: Stores with no shape-matching SQLite list read — verified by count parity
 #: (above) plus a predicate spot-check that the migrated data is queryable.
 COUNT_CHECKS: list[tuple[str, Callable[[StateStore], bool]]] = [
     ("deed_ledger", lambda s: s.count_deeds_since() == 2),
-    ("owned_backlog", lambda s: len(s.recent_backlog_snapshots(10)) == 2),
     ("pr_provenance", lambda s: len(s.recent_provenance(10)) == 2),
     ("obligation_fork",
      lambda s: s.get_obligation_fork_for_task("t1") is not None),
     ("fetch_truth", lambda s: s.has_fetch_truth_for_task("t1") is True),
     ("preflight_passes", lambda s: s.should_skip_preflight(1, "h1") is True),
     ("settled_verdicts", lambda s: 100 in s.effective_settled_prs()),
-    ("dropped_directives",
-     lambda s: s._conn.execute(
-         "SELECT COUNT(*) AS n FROM dropped_directives",
-     ).fetchone()["n"] == 2),
     ("mergeable_serviced",
      lambda s: s.is_merge_request_serviced(2647, "abc") is True),
 ]
@@ -543,11 +458,11 @@ def test_registry_covers_every_is_seeded_predicate() -> None:
 
 
 def test_registry_store_names_are_unique_and_complete() -> None:
-    """Every store name is distinct and the fleet has exactly 27 stores."""
+    """Every store name is distinct and the fleet has exactly 22 stores."""
     store = StateStore(":memory:")
     names = [entry.store_name for entry in store._migration_entries(MEM)]
     assert len(names) == len(set(names))
-    assert len(names) == 27
+    assert len(names) == 22
 
 
 # ---------------------------------------------------------------------------

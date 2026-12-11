@@ -32,17 +32,19 @@ _OTHER_GROUP = "Other"
 # Phase-aware reduction targets.  When a phase lands in the top-3 by cost
 # we pick a target that matches the dominant cost driver for that group.
 _PHASE_REDUCTION_TARGETS: dict[str, str] = {
-    "Contemplation": "increase cadence interval",
     "Evolution": "reduce context size",
     "Implementation": "reduce context size",
     "Planning & Execution": "reduce context size",
     "Dreaming": "increase cadence interval",
-    "Task Generation": "increase cadence interval",
     "Probes": "lower effort level",
+    "Messaging": "lower effort level",
     "Artifacts & Docs": "increase cadence interval",
+    "Operational Review": "on demand only",
     # Retired phases: their callers no longer run; rows are history only.
     "Scouting": "none (retired phase)",
     "Engagements": "none (retired phase)",
+    "Contemplation": "none (retired phase)",
+    "Task Generation": "none (retired phase)",
     _OTHER_GROUP: "lower effort level",
 }
 

@@ -17,13 +17,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import (
     _COMMENT_REVIEW_PROBLEM_MARKERS,
     _REPLY_COMPLETION_PROBLEM_MARKER,
     PrRemediationController,
     _format_reply_completion_problem,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import PRReadiness
 
 

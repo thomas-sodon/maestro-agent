@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Single source of truth for Maestro's quality-gate command groups.
 #
-# Mirrors the four groups documented under "Quality Gates" in CLAUDE.md so the
+# Mirrors the three groups documented under "Quality Gates" in CLAUDE.md so the
 # gate definitions never drift between the /quality-gates and /merge-main slash
 # commands and the Stop hook (.claude/quality-gate-hook.sh). Each consumer
 # selects a scope; the command strings live only here.
 #
 # Usage: scripts/quality-gates.sh [scope ...]
 #   Scopes (default: all):
-#     all      maestro + review + sdk + browser
-#     unit     maestro + review + sdk            (skip browser)
+#     all      maestro + sdk + browser
+#     unit     maestro + sdk            (skip browser)
 #     maestro  the maestro/ package gates
-#     review   the maestro_review/ package gates
 #     sdk      the maestro_sdk/ package gates
 #     browser  the browser tests
-#     changed  auto-detect maestro/review/sdk from git changes; never browser;
+#     changed  auto-detect maestro/sdk from git changes; never browser;
 #              no source changes -> run nothing and exit 0 (Stop-hook mode)
 #
 # Output: streams each group's tool output, then one summary line per group:
@@ -144,11 +143,6 @@ gate_maestro() {
     $PY -m pytest tests/ -v || return 3
   fi
 }
-gate_review() {
-  $PY -m ruff check maestro_review/ tests/test_maestro_review/ || return 1
-  $PY -m mypy maestro_review/                                  || return 2
-  $PY -m pytest tests/test_maestro_review/ -v --no-cov         || return 3
-}
 gate_sdk() {
   ( cd maestro_sdk && $PY -m ruff check src/ tests/ ) || return 1
   ( cd maestro_sdk && $PY -m mypy src/ )              || return 2
@@ -193,29 +187,23 @@ detect_changed() {
   )
   src=$(echo "$changed" | grep -E '\.(py|toml)$' || true)
   [[ -z "$src" ]] && return 0
-  if echo "$src" | grep -qE '^maestro/'; then
-    add_group maestro
-  elif echo "$src" | grep -E '^tests/' | grep -qvE '^tests/test_maestro_review/'; then
-    add_group maestro
-  fi
-  echo "$src" | grep -qE '^(maestro_review/|tests/test_maestro_review/)' && add_group review
+  echo "$src" | grep -qE '^(maestro|tests)/' && add_group maestro
   echo "$src" | grep -qE '^maestro_sdk/' && add_group sdk
-  echo "$src" | grep -qE '^(pyproject\.toml|maestro\.toml|setup\.cfg)' && add_group maestro review
+  echo "$src" | grep -qE '^(pyproject\.toml|maestro\.toml|setup\.cfg)' && add_group maestro
 }
 
 SCOPES=("$@")
 [[ ${#SCOPES[@]} -eq 0 ]] && SCOPES=(all)
 for s in "${SCOPES[@]}"; do
   case "$s" in
-    all)     add_group maestro review sdk browser ;;
-    unit)    add_group maestro review sdk ;;
+    all)     add_group maestro sdk browser ;;
+    unit)    add_group maestro sdk ;;
     maestro) add_group maestro ;;
-    review)  add_group review ;;
     sdk)     add_group sdk ;;
     browser) add_group browser ;;
     changed) detect_changed ;;
     *) echo "quality-gates: unknown scope '$s' (treating as 'all')" >&2
-       add_group maestro review sdk browser ;;
+       add_group maestro sdk browser ;;
   esac
 done
 

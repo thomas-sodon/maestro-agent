@@ -32,7 +32,8 @@ The provider does three jobs (the adapter's original contract, unchanged):
    *Behaviour-shaping, raised as* :class:`NotImplementedError`: un-mappable SDK
    betas (every beta *except* long-context — see Step 7 below),
    ``output_format`` *on a session* (see Step 9 below — the one-shot ``query``
-   path enforces it client-side), and SDK lifecycle ``hooks`` — except the one
+   path enforces it client-side), any non-None ``setting_sources`` (the CLI
+   keeps its default sources), and SDK lifecycle ``hooks`` — except the one
    hooks payload the provider can replicate subprocess-natively: the task
    action-gate (``tool_gating.make_task_tool_hooks``) is recognised and
    re-expressed as the spawned CLI's own ``PreToolUse`` hook via an injected
@@ -303,6 +304,13 @@ _HOOKS_UNSUPPORTED = (
     "the spawned CLI via an injected --settings PreToolUse hook (proposal "
     "066); any other hooks payload fails loud so a silent drop cannot "
     "widen tool access"
+)
+
+_SETTING_SOURCES_UNSUPPORTED = (
+    "CLI-paced provider declares Capabilities.setting_sources=False: the "
+    "spawned claude CLI keeps its default setting sources, so a requested "
+    "setting_sources list cannot be honoured; route through the sdk seam, "
+    "which sends None to this provider"
 )
 
 # String → enum lookup for error translation. Every maestro_sdk category name
@@ -891,16 +899,20 @@ def _reject_unsupported_options(options: QueryOptions | None) -> None:
     ``output_format`` is no longer rejected universally either: the one-shot
     ``query`` path enforces it client-side via :func:`_query_structured` (proposal
     061 Step 9), so the *session* path rejects it separately (in
-    :meth:`CliPacedProvider.create_session`) rather than here. ``hooks`` stays the
-    one field this shared check still rejects — with a single carve-out
-    (proposal 066): the task action-gate mapping recognised by
+    :meth:`CliPacedProvider.create_session`) rather than here. ``hooks`` and
+    ``setting_sources`` are the fields this shared check rejects; ``hooks``
+    has a single carve-out (proposal 066): the task action-gate mapping recognised by
     :func:`maestro.tool_gating.task_gate_from_hooks` is *consumed* (replicated
     onto the spawned CLI via :func:`_gate_settings_flags` / :func:`_gate_env`)
     rather than rejected. Anything else under ``hooks`` — including a mapping
-    that merely contains the gate — still fails loud.
+    that merely contains the gate — still fails loud. Any non-None
+    ``setting_sources`` is refused: a provider declaring that capability
+    False must never silently load every source when specific ones were asked.
     """
     if options is None:
         return
+    if options.setting_sources is not None:
+        raise NotImplementedError(_SETTING_SOURCES_UNSUPPORTED)
     if options.hooks is not None and task_gate_from_hooks(options.hooks) is None:
         raise NotImplementedError(_HOOKS_UNSUPPORTED)
 
@@ -1556,6 +1568,9 @@ class CliPacedProvider:
         structured_output=True,
         usage_metering=True,
         streaming=True,
+        # The CLI keeps its default sources: the user source carries the
+        # delegated model and effort.
+        setting_sources=False,
     )
 
     async def query(

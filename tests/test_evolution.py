@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -30,8 +31,13 @@ from maestro.memory import (
     EvolutionPlan,
     Memory,
     RejectionRecord,
+    compute_plan_content_hash,
 )
-from maestro.notifications.base import CALLBACK_HASH_PREFIX_LEN, NullNotifier
+from maestro.notifications.base import (
+    CALLBACK_HASH_PREFIX_LEN,
+    NotifierTransportError,
+    NullNotifier,
+)
 from maestro.plan_feedback import PlanRef, format_plan_ref, parse_plan_ref
 from maestro.sdk import (
     ErrorCategory,
@@ -192,6 +198,35 @@ def _make_engine(mem_fs: dict[str, str]) -> EvolutionEngine:
     return EvolutionEngine(m, c, j, n, issues=issues, config=Config())
 
 
+def test_gap_context_inputs_includes_build_notes(mem_fs: dict[str, str]) -> None:
+    """``_gap_context_inputs`` reads episode build notes from the fuel owner."""
+    from unittest.mock import patch
+
+    from maestro.evolution_fuel import EvolutionFuel
+    from maestro.issues import Issue
+
+    engine = _make_engine(mem_fs)
+    issue = Issue(
+        number=7, title="t", body="b", labels=["gap:maestro"], created_at="2026-10-01",
+    )
+    fuel = EvolutionFuel(
+        issue=issue, owner=None, label="gap:maestro", fuel_class=4, trust="operator",
+    )
+    store = MagicMock()
+    with (
+        patch("maestro.evolution.build_gap_store", return_value=store) as build,
+        patch(
+            "maestro.evolution.current_episode_build_notes",
+            return_value=["scope it to the cli"],
+        ) as read,
+    ):
+        inputs = engine._gap_context_inputs(fuel)
+    build.assert_called_once_with(engine._config)
+    read.assert_called_once_with(store, 7)
+    store.close.assert_called_once_with()
+    assert list(inputs.build_notes) == ["scope it to the cli"]
+
+
 def _engine_with(
     config: Config,
     *,
@@ -269,7 +304,7 @@ def test_evolution_engine_code_host_property(mem_fs: dict[str, str]) -> None:
     """``EvolutionEngine.code_host`` is a public read-only handle to ``_host``.
 
     Callers outside the engine (``MaestroAgent``) need the configured
-    ``CodeHost`` for PR / publication / doc-proposal flows. Reaching into
+    ``CodeHost`` for PR / doc-proposal flows. Reaching into
     the private ``_host`` attribute would couple the agent to an
     implementation detail; the property gives the same identity through a
     public name. The test asserts identity in both default-construction
@@ -338,7 +373,7 @@ async def test_propose_plan_non_list_changes_uses_fallback(
         "expected_impact": "None",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -388,7 +423,7 @@ async def test_propose_plan_empty_normalised_changes_use_placeholder(
         "expected_impact": "None",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -436,10 +471,6 @@ class _RecordingGateBackend:
 
     def read_tail(self, limit: int) -> list[object]:
         return list(self.rows)[-limit:] if limit > 0 else []
-
-    def read_gate_tail(self, gate: str, limit: int) -> list[object]:
-        rows = [r for r in self.rows if getattr(r, "gate", None) == gate]
-        return rows[-limit:] if limit > 0 else []
 
 
 def _themed_obsolete(i: int) -> EvolutionPlan:
@@ -782,7 +813,7 @@ async def test_propose_plan_whitespace_only_changes_string(
         "files_affected": ["maestro/foo.py"], "expected_impact": "none",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -800,7 +831,7 @@ async def test_propose_plan_whitespace_only_files_string(
         "files_affected": "   ", "expected_impact": "none",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -818,7 +849,7 @@ async def test_propose_plan_null_title_uses_fallback(
         "files_affected": [], "expected_impact": "none",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -835,7 +866,7 @@ async def test_propose_plan_null_rationale_uses_fallback(
         "files_affected": [], "expected_impact": "none",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -854,7 +885,7 @@ async def test_propose_plan_none_in_proposed_changes_filtered(
         "rationale": "test", "proposed_changes": [None, "real change"],
         "files_affected": ["a.py"], "expected_impact": "none",
     }))
-    with patch("maestro.evolution.query", new_callable=AsyncMock, return_value=mock_result):
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock, return_value=mock_result):
         plan = await e.propose_plan(gap=GAP)
 
     assert "None" not in plan.proposed_changes
@@ -881,7 +912,7 @@ async def test_propose_plan_stringifies_expected_impact(
         "expected_impact": ["multiple", "impacts"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -893,7 +924,7 @@ async def test_propose_plan_list_response_does_not_crash(
     engine: EvolutionEngine,
 ) -> None:
     """If parse_json() returns a list instead of a dict, propose_plan should not crash."""
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response='["change 1", "change 2"]')
         plan = await engine.propose_plan(gap=GAP)
 
@@ -975,7 +1006,7 @@ async def test_propose_plan_all_none_changes_produce_non_empty_list(
         "issue_number": None,
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -999,7 +1030,7 @@ async def test_propose_plan_empty_string_changes_have_content(
         "expected_impact": "none",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -1024,7 +1055,7 @@ async def test_propose_plan_empty_string_files_affected_filtered(
         "expected_impact": "None",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = QueryResult(response=llm_response)
         plan = await engine.propose_plan(gap=GAP)
 
@@ -1749,6 +1780,7 @@ async def test_create_pr_catches_cancelled_error(mem_fs: dict[str, str]) -> None
 
     vcs = MagicMock()
     vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
     host = MagicMock()
     host.create_pr.return_value = "https://github.com/test/repo/pull/1"
     e._vcs = vcs
@@ -1765,13 +1797,55 @@ async def test_create_pr_catches_cancelled_error(mem_fs: dict[str, str]) -> None
 
 
 @pytest.mark.asyncio
+async def test_create_pr_absorbs_notifier_transport_error(
+    mem_fs: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A transient ``NotifierTransportError`` must not propagate out of
+    ``create_pr`` after the PR is open and the plan is marked implemented.
+
+    It is absorbed best-effort at WARNING (matching
+    ``MaestroAgent._notify_best_effort``), so the PR URL is still returned.
+    """
+    e, m, _c, _j = _make(mem_fs)
+
+    plan = EvolutionPlan(
+        plan_id="pr-transport-1", title="Transport test",
+        category="capability", rationale="r", proposed_changes=["x"],
+        files_affected=["f.py"], expected_impact="t",
+        status="approved", created_at="2025-01-01T00:00:00Z",
+    )
+    m.save_evolution_plan(plan)
+
+    vcs = MagicMock()
+    vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
+    host = MagicMock()
+    host.create_pr.return_value = "https://github.com/test/repo/pull/1"
+    e._vcs = vcs
+    e._host = host
+
+    notifier = AsyncMock()
+    notifier.notify.side_effect = NotifierTransportError("telegram blip")
+    e._notifier = notifier
+
+    with caplog.at_level(logging.WARNING, logger="maestro"):
+        pr_url = await e.create_pr(plan)
+
+    assert pr_url == "https://github.com/test/repo/pull/1"
+    notifier.notify.assert_awaited_once()
+    assert all(r.levelno < logging.ERROR for r in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_create_pr_propagates_generic_notification_exception(
     mem_fs: dict[str, str],
 ) -> None:
     """A generic ``Exception`` from notification crashes ``create_pr`` loud.
 
-    Only ``asyncio.CancelledError`` (the documented SDK-teardown leak)
-    is suppressed. Real bugs in the notifier propagate so they surface
+    Only ``asyncio.CancelledError`` (the documented SDK-teardown leak) and
+    the best-effort ``NotifierTransportError`` (a transient transport blip)
+    are suppressed. Real bugs in the notifier propagate so they surface
     for root-cause analysis instead of being hidden under WARNING logs.
     """
     e, m, _c, _j = _make(mem_fs)
@@ -1786,6 +1860,7 @@ async def test_create_pr_propagates_generic_notification_exception(
 
     vcs = MagicMock()
     vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
     host = MagicMock()
     host.create_pr.return_value = "https://github.com/test/repo/pull/1"
     e._vcs = vcs
@@ -1806,7 +1881,7 @@ async def test_create_pr_body_includes_acceptance_criteria(
     mem_fs: dict[str, str],
 ) -> None:
     """When acceptance_criteria is non-empty, the PR body carries an
-    ``### Acceptance Criteria`` bullet list so human and maestro_review
+    ``### Acceptance Criteria`` bullet list so human and AI
     reviewers see the same binding contract the self-review used."""
     e, m, _c, _j = _make(mem_fs)
 
@@ -1821,6 +1896,7 @@ async def test_create_pr_body_includes_acceptance_criteria(
 
     vcs = MagicMock()
     vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
     host = MagicMock()
     host.create_pr.return_value = "https://github.com/test/repo/pull/1"
     e._vcs = vcs
@@ -1853,6 +1929,7 @@ async def test_create_pr_body_omits_section_for_legacy_plan(
 
     vcs = MagicMock()
     vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
     host = MagicMock()
     host.create_pr.return_value = "https://github.com/test/repo/pull/1"
     e._vcs = vcs
@@ -1966,7 +2043,7 @@ async def test_propose_plan_unknown_priority_falls_back_to_capability(
         "rationale": "Test", "proposed_changes": [],
         "files_affected": [], "expected_impact": "",
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
     assert plan.priority == "capability"
@@ -2022,8 +2099,8 @@ def test_validate_success_criteria_whitespace_only() -> None:
 def test_validate_success_criteria_is_public_api() -> None:
     """The criterion validator is a public staticmethod (no leading underscore).
 
-    Both ``EvolutionEngine.propose_plan`` and ``Agent.generate_task`` consume
-    this helper, so the API surface must be honest about cross-module reuse.
+    ``EvolutionEngine.propose_plan`` consumes this helper; the name stays
+    public so the criterion contract is importable without a private reach.
     """
     import inspect
 
@@ -2056,7 +2133,7 @@ async def test_propose_plan_filters_vacuous_criteria(
         ],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -2092,7 +2169,7 @@ async def test_propose_plan_filter_runs_before_item_cap(
         "acceptance_criteria": vacuous + specific,
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -2182,7 +2259,7 @@ async def test_curate_refine_restamps_notified_hash(
     verdict = json.dumps({"action": "refine", "rationale": "Sharper rationale."})
 
     with patch(
-        "maestro.evolution.query",
+        "maestro.evolution.single_use_call",
         AsyncMock(return_value=MockQueryResult(response=verdict)),
     ):
         result = await e.curate_pending_plans()
@@ -2217,7 +2294,7 @@ async def test_curate_refine_skips_notified_stamp_when_plan_vanishes(
     verdict = json.dumps({"action": "refine", "rationale": "Sharper rationale."})
 
     with patch(
-        "maestro.evolution.query",
+        "maestro.evolution.single_use_call",
         AsyncMock(return_value=MockQueryResult(response=verdict)),
     ), patch.object(e._memory, "get_plan", return_value=None):
         result = await e.curate_pending_plans()
@@ -2347,22 +2424,20 @@ async def _call_planner(e: EvolutionEngine, method: str) -> object:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("single_use", [True, False])
 @pytest.mark.parametrize("method", ["propose_plan", "propose_plan_chain"])
 async def test_structured_output_exhaustion_raises_parse_error(
-    mem_fs: dict[str, str], method: str, single_use: bool,
+    mem_fs: dict[str, str], method: str,
 ) -> None:
     """A schema-exhausted call surfaces as the caller's unparseable-reply
-    contract, chaining the typed ``SDKError``, on both call arms."""
-    e = _engine_with(Config(sdk_single_use_evolution_calls_enabled=single_use))
+    contract, chaining the typed ``SDKError``."""
+    e = _engine_with(Config())
     err = SDKError(
         "schema exhausted",
         category=ErrorCategory.STRUCTURED_OUTPUT_INVALID,
         caller=method,
     )
-    target = "single_use_call" if single_use else "query"
     with patch(
-        f"maestro.evolution.{target}", new_callable=AsyncMock, side_effect=err,
+        "maestro.evolution.single_use_call", new_callable=AsyncMock, side_effect=err,
     ), pytest.raises(ProposalParseError) as ei:
         await _call_planner(e, method)
     assert ei.value.__cause__ is err
@@ -2375,7 +2450,7 @@ async def test_other_sdk_error_still_propagates(
     mem_fs: dict[str, str], method: str,
 ) -> None:
     """Any other category is not a parse failure: it re-raises unchanged."""
-    e = _engine_with(Config(sdk_single_use_evolution_calls_enabled=True))
+    e = _engine_with(Config())
     err = SDKError("boom", category=ErrorCategory.UNKNOWN, caller=method)
     with patch(
         "maestro.evolution.single_use_call",
@@ -2465,11 +2540,10 @@ _REREAD_PLAN_JSON = json.dumps({
 
 
 def _grounded_engine(
-    *, single_use: bool = True, grounded: bool = True,
+    *, grounded: bool = True,
     tracked: frozenset[str] = frozenset({"maestro/foo.py"}),
 ) -> EvolutionEngine:
     e = _engine_with(Config(
-        sdk_single_use_evolution_calls_enabled=single_use,
         grounded_planning_enabled=grounded,
         workspace=_GROUNDED_REPO,
     ))
@@ -2557,20 +2631,21 @@ async def test_reread_skipped_when_tree_read_none(mem_fs: dict[str, str]) -> Non
 
 
 @pytest.mark.asyncio
-async def test_reread_skipped_on_session_branch(mem_fs: dict[str, str]) -> None:
-    """On the session-attached branch (single-use off) no extra call fires."""
+async def test_passed_session_is_ignored(mem_fs: dict[str, str]) -> None:
+    """A passed session is never attached to: the call still runs single-use."""
     mem_fs["maestro/foo.py"] = "def foo():\n    return 1\n"
-    e = _grounded_engine(single_use=False, grounded=False)
-    with patch("maestro.evolution.single_use_call", new_callable=AsyncMock) as call, \
-            patch(
-                "maestro.evolution.query_on_session",
-                new_callable=AsyncMock,
-                return_value=MockQueryResult(response=_REREAD_PLAN_JSON),
-            ):
-        plan = await e.propose_plan(
-            gap=GAP, session=MagicMock(name="slot"), tree_reads=True,
-        )
-    assert call.await_count == 0
+    e = _grounded_engine(grounded=False)
+    session = MagicMock(name="slot")
+    with patch(
+        "maestro.evolution.single_use_call",
+        new_callable=AsyncMock,
+        return_value=MockQueryResult(response=_REREAD_PLAN_JSON),
+    ) as call, patch(
+        "maestro.evolution.query_on_session", new_callable=AsyncMock,
+    ) as turn:
+        plan = await e.propose_plan(gap=GAP, session=session, tree_reads=False)
+    assert call.await_count == 1
+    turn.assert_not_awaited()
     assert plan.grounded_reads is None
 
 
@@ -2622,3 +2697,45 @@ async def test_reread_second_call_sdk_error(
         with pytest.raises(expected):
             await e.propose_plan(gap=GAP, tree_reads=True)
     assert call.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_promote_slice_uses_computed_hash(mem_fs: dict[str, str]) -> None:
+    """promote_slice binds both the ``notified_content_hash`` stamp and the
+    ``notify_plan_for_review`` button prefix to ``compute_plan_content_hash``
+    (recomputed once), not the stored field — so a slice whose stored hash is
+    stale (#4794) is promoted without stranding its approval button at a 409."""
+    e, m, _c, _j = _make(mem_fs)
+    slice_plan = EvolutionPlan(
+        plan_id="slc1", title="Sliced",
+        category="capability", rationale="Test slice",
+        proposed_changes=["Change X"], files_affected=[], expected_impact="",
+        status="sliced", created_at="2025-01-01T00:00:00Z",
+    )
+    m.save_evolution_plan(slice_plan)
+
+    # Emulate a stale stored hash that diverged after a field retirement.
+    plans_path = str(Path("/fake/evo_async") / "evolution_plans.jsonl")
+    stale = "f" * 64
+    rows = []
+    for line in mem_fs[plans_path].strip().splitlines():
+        row = json.loads(line)
+        if row.get("plan_id") == "slc1":
+            row["plan_content_hash"] = stale
+        rows.append(json.dumps(row))
+    mem_fs[plans_path] = "\n".join(rows) + "\n"
+
+    current = m.get_plan("slc1")
+    assert current is not None
+    computed = compute_plan_content_hash(current)
+    assert computed != stale
+
+    e._notifier.notify_plan_for_review = AsyncMock()  # type: ignore[method-assign]
+    await e.promote_slice(slice_plan)
+
+    promoted = m.get_plan("slc1")
+    assert promoted is not None
+    assert promoted.status == "pending_review"
+    assert promoted.notified_content_hash == computed
+    e._notifier.notify_plan_for_review.assert_awaited_once()
+    assert e._notifier.notify_plan_for_review.await_args.args[2] == computed

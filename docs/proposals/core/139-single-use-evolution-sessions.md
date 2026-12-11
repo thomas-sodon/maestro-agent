@@ -55,9 +55,9 @@ Live data was read-only from the loop container's bind mount (`docker inspect ma
 
 Typical chain (2026-09-24 13:10–13:14): cache_read grows 0 → 23,447 → 36,086 → 52,138 → 56,180 across introspect → reflect → propose_plan → curate → dream. The dream prompt is 8.5K characters, yet the call runs at about 61K tokens.
 
-**3. Sharing does not save money.** Median cost per call: the standalone curate call ran about 10% below the chained one. The standalone call is *cheaper*, because the identity prefix still hits the cache and the smaller context bills less. Across the window, B-lineage spend was $— for reflect + propose_plan + curate + dream, plus $— for the 663 chain-head introspects.
+**3. Sharing does not save money.** Median cost per call: chained curate $0.131 vs standalone $0.118. The standalone call is *cheaper*, because the identity prefix still hits the cache and the smaller context bills less. Across the window, B-lineage spend was $556.75 for reflect + propose_plan + curate + dream, plus $226.42 for the 663 chain-head introspects.
 
-**4. Declared effort is silently overridden.** The chain-head `introspect` declares `effort="medium"` but runs at B's high/128K on 663 chains ($— in the window). `dream_validate` declares `low` but would run at high/128K. It is latent in production only because `dream_validation_enabled = false`.
+**4. Declared effort is silently overridden.** The chain-head `introspect` declares `effort="medium"` but runs at B's high/128K on 663 chains ($226.42 in the window). `dream_validate` declares `low` but would run at high/128K. It is latent in production only because `dream_validation_enabled = false`.
 
 ## Prior Point Fixes (whack-a-mole ledger)
 
@@ -119,7 +119,7 @@ This design retires, for the evolution lineage: slot B and its resume bookkeepin
 
 ## Risk Assessment
 
-- **Cache regression.** Single-use sessions lose the transcript prefix, but that prefix is exactly the bloat being removed. The identity slab stays a stable cached prefix. The measured standalone curate is already cheaper (about 10% below the chained call at p50). *Failure signal:* the mean cost of a B-lineage chain (introspect + reflect + propose_plan + curate + dream, from `cost_samples.jsonl`) rises more than 10% over the burn-in window.
+- **Cache regression.** Single-use sessions lose the transcript prefix, but that prefix is exactly the bloat being removed. The identity slab stays a stable cached prefix. The measured standalone curate is already cheaper ($0.118 vs $0.131 p50). *Failure signal:* the mean cost of a B-lineage chain (introspect + reflect + propose_plan + curate + dream, from `cost_samples.jsonl`) rises more than 10% over the burn-in window.
 - **Lost continuity.** A downstream call could have been depending on transcript context that is missing from its prompt. Every B caller already receives its inputs explicitly (Relevant Findings), and `reflect` reads the journaled introspection. *Failure signal:* `propose_plan` parse failures (`ProposalParseError`) or dream digest scores worsen against the pre-flip window.
 - **Connect overhead.** Each call pays one extra connect (about 1–3 seconds). That is negligible against a ~4-minute chain, and the calls are cadence-gated.
 - **Rollback.** Steps 1–5 are inert with the flag off. Before step 7, rollback is a config flip.

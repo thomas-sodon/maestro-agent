@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import pytest
+
 from maestro.memory import PlanStep
 from maestro.planner import (
     _FILE_PATH_RE,
     _VERIFICATION_RE,
-    _file_referenced_in,
     _find_unverified_code_files,
-    _paired_test_basename,
+    _is_test_file,
+    _paired_test_stem,
     _referenced_canonical_files,
     _resolve_file_to_steps,
     _stem_pascalcase_symbol,
@@ -16,6 +18,7 @@ from maestro.planner import (
     check_plan_scope,
     check_plan_scope_detailed,
 )
+from maestro.planning.plan_validity import _is_test_path
 
 
 def _step(desc: str) -> PlanStep:
@@ -364,11 +367,11 @@ def test_symbol_bridge_does_not_rescue_genuinely_unverified_file() -> None:
 
 def test_symbol_and_paired_test_bridge_helpers() -> None:
     """Guard branches of the two attribution bridges and their helpers."""
-    # _paired_test_basename: normal, non-.py, already-a-test, empty stem.
-    assert _paired_test_basename("maestro/memory.py") == "test_memory.py"
-    assert _paired_test_basename("maestro/data.toml") is None
-    assert _paired_test_basename("tests/test_memory.py") is None
-    assert _paired_test_basename(".py") is None
+    # _paired_test_stem: normal, non-.py, already-a-test, empty stem.
+    assert _paired_test_stem("maestro/memory.py") == "memory"
+    assert _paired_test_stem("maestro/data.toml") is None
+    assert _paired_test_stem("tests/test_memory.py") is None
+    assert _paired_test_stem(".py") is None
 
     # _stem_pascalcase_symbol: single word, snake_case, too-short stem,
     # non-.py, test file, and an all-underscore stem yielding no parts.
@@ -417,50 +420,6 @@ def test_symbol_and_paired_test_bridge_helpers() -> None:
         )
         is False
     )
-
-
-def test_file_referenced_in_handles_edge_cases() -> None:
-    """Helper guards: empty file path returns False; trailing-slash path
-    (empty basename) returns False; basenames match on whole-token boundary
-    (so ``a.py`` does not falsely match ``data.py``)."""
-    assert _file_referenced_in("Edit foo.py", "") is False
-    # Trailing-slash path produces an empty basename — guard returns False.
-    assert _file_referenced_in("Edit something", "dir/") is False
-    # Bare canonical name not present in description: boundary-anchored
-    # full-path regex misses, basename regex is identical and also misses.
-    assert _file_referenced_in("Edit something.py", "missing.py") is False
-    # Whole-token boundary: a canonical entry whose basename is ``a.py``
-    # must NOT match the description ``Edit data.py`` (the substring fails
-    # because the canonical entry includes a directory, and the basename
-    # pass uses a leading-boundary anchor).
-    assert _file_referenced_in("Edit data.py", "maestro/a.py") is False
-    # Full path substring still wins:
-    assert _file_referenced_in("Edit maestro/foo.py", "maestro/foo.py") is True
-    # Basename match against a canonical full-path entry:
-    assert _file_referenced_in("Verify foo.py works", "maestro/foo.py") is True
-
-
-def test_file_referenced_in_rejects_substring_inside_longer_filename() -> None:
-    """Bug: the full-path substring check (``file_path in description``) has
-    no word-boundary awareness.  A bare canonical filename like ``foo.py``
-    falsely matches inside a longer filename ``myfoo.py`` in the description
-    because Python ``in`` is a raw substring test — the boundary-anchored
-    basename regex never gets a chance to reject it.
-
-    Similarly, ``README.md`` should NOT match inside ``MY_README.md``.
-    """
-    # Bare canonical name is a suffix of a longer filename in description.
-    assert _file_referenced_in("Edit myfoo.py", "foo.py") is False
-    # Bare canonical name embedded inside another filename with underscore.
-    assert _file_referenced_in("Update MY_README.md", "README.md") is False
-    # Sanity: the *actual* filename should still match.
-    assert _file_referenced_in("Edit myfoo.py", "myfoo.py") is True
-    assert _file_referenced_in("Update MY_README.md", "MY_README.md") is True
-    # And a full-path entry whose basename is a suffix should also be
-    # rejected — the substring check fires on the full path too when it
-    # happens to appear inside the longer token.
-    assert _file_referenced_in("Edit myfoo.py", "src/foo.py") is False
-    assert _file_referenced_in("Update MY_README.md", "docs/README.md") is False
 
 
 def test_files_affected_basename_attribution() -> None:
@@ -827,37 +786,37 @@ def test_check_plan_scope_wrapper_matches_detailed() -> None:
 
 # --- same-basename collisions (#3967) ---
 
-_SAME_BASE = ["maestro/artifact_review.py", "maestro/prompts/artifact_review.py"]
+_SAME_BASE = ["maestro/notifications/base.py", "maestro/providers/base.py"]
 
 
 def test_check_plan_scope_same_basename_qualified_reference_does_not_cross_credit() -> None:
     """A qualified path names only its own file, never a same-basename sibling."""
     steps = [
-        PlanStep(step_id="s0", description="Update maestro/prompts/artifact_review.py"),
-        PlanStep(step_id="s1", description="Verify maestro/artifact_review.py"),
+        PlanStep(step_id="s0", description="Update maestro/providers/base.py"),
+        PlanStep(step_id="s1", description="Verify maestro/notifications/base.py"),
     ]
     ok, _reason, gaps = check_plan_scope_detailed(steps, _SAME_BASE)
     gap_paths = [path for path, _ in gaps]
     assert ok is False
-    assert gap_paths == ["maestro/prompts/artifact_review.py"]
+    assert gap_paths == ["maestro/providers/base.py"]
 
 
 def test_resolve_file_to_steps_same_basename_maps_exact_paths() -> None:
     steps = [
-        PlanStep(step_id="s0", description="Update maestro/prompts/artifact_review.py"),
-        PlanStep(step_id="s1", description="Verify maestro/artifact_review.py"),
+        PlanStep(step_id="s0", description="Update maestro/providers/base.py"),
+        PlanStep(step_id="s1", description="Verify maestro/notifications/base.py"),
     ]
     resolved = _resolve_file_to_steps(steps, _SAME_BASE)
     assert resolved == {
-        "maestro/artifact_review.py": [1],
-        "maestro/prompts/artifact_review.py": [0],
+        "maestro/notifications/base.py": [1],
+        "maestro/providers/base.py": [0],
     }
 
 
 def test_check_plan_scope_same_basename_both_verified_passes() -> None:
     steps = [
-        PlanStep(step_id="s0", description="Verify maestro/prompts/artifact_review.py"),
-        PlanStep(step_id="s1", description="Verify maestro/artifact_review.py."),
+        PlanStep(step_id="s0", description="Verify maestro/providers/base.py"),
+        PlanStep(step_id="s1", description="Verify maestro/notifications/base.py."),
     ]
     ok, _reason, gaps = check_plan_scope_detailed(steps, _SAME_BASE)
     assert ok is True
@@ -865,7 +824,7 @@ def test_check_plan_scope_same_basename_both_verified_passes() -> None:
 
 
 def test_check_plan_scope_ambiguous_basename_credits_neither() -> None:
-    steps = [PlanStep(step_id="s0", description="Verify artifact_review.py")]
+    steps = [PlanStep(step_id="s0", description="Verify base.py")]
     ok, _reason, gaps = check_plan_scope_detailed(steps, _SAME_BASE)
     gap_paths = [path for path, _ in gaps]
     assert ok is False
@@ -873,28 +832,88 @@ def test_check_plan_scope_ambiguous_basename_credits_neither() -> None:
 
 
 def test_resolve_file_to_steps_unique_partial_path_credits_only_its_file() -> None:
-    steps = [PlanStep(step_id="s0", description="Verify prompts/artifact_review.py")]
+    steps = [PlanStep(step_id="s0", description="Verify providers/base.py")]
     resolved = _resolve_file_to_steps(steps, _SAME_BASE)
     assert resolved == {
-        "maestro/artifact_review.py": [],
-        "maestro/prompts/artifact_review.py": [0],
+        "maestro/notifications/base.py": [],
+        "maestro/providers/base.py": [0],
     }
 
 
 def test_check_plan_scope_same_stem_bridges_are_ambiguous() -> None:
     """Paired-test and symbol bridges shared by two same-stem files credit neither."""
     steps = [
-        PlanStep(step_id="s0", description="Edit maestro/artifact_review.py"),
-        PlanStep(step_id="s1", description="Edit maestro/prompts/artifact_review.py"),
+        PlanStep(step_id="s0", description="Edit maestro/notifications/base.py"),
+        PlanStep(step_id="s1", description="Edit maestro/providers/base.py"),
         PlanStep(
             step_id="s2",
-            description="Tests in tests/test_artifact_review.py verify ArtifactReview",
+            description="Tests in tests/test_base.py verify Base",
         ),
     ]
     ok, _reason, gaps = check_plan_scope_detailed(steps, _SAME_BASE)
     gap_paths = [path for path, _ in gaps]
     assert ok is False
     assert gap_paths == _SAME_BASE
+
+
+def test_split_test_module_credits_its_code_file() -> None:
+    """A ``test_<stem>_<topic>.py`` split module credits its code file."""
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/memory.py"),
+        PlanStep(step_id="s1", description="Tests in tests/test_memory_archive.py"),
+        PlanStep(step_id="s2", description="Edit maestro/journal.py; verify it"),
+    ]
+    assert _symbol_or_test_verified("maestro/memory.py", steps) is True
+    # Two code files, so the single-code-file exemption cannot mask the bridge.
+    files = ["maestro/memory.py", "maestro/journal.py", "tests/test_memory_archive.py"]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert ok is True
+    assert gaps == []
+
+
+def test_split_test_module_respects_underscore_boundary() -> None:
+    steps = [PlanStep(step_id="s0", description="Tests in tests/test_memorial.py")]
+    assert _symbol_or_test_verified("maestro/memory.py", steps) is False
+
+
+def test_split_test_module_same_stem_is_ambiguous() -> None:
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/notifications/base.py"),
+        PlanStep(step_id="s1", description="Edit maestro/providers/base.py"),
+        PlanStep(step_id="s2", description="Tests in tests/test_base_extra.py"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, _SAME_BASE)
+    gap_paths = [path for path, _ in gaps]
+    assert ok is False
+    assert gap_paths == _SAME_BASE
+
+
+def test_split_test_module_longest_stem_wins() -> None:
+    files = ["maestro/gate.py", "maestro/gate_check.py"]
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/gate.py"),
+        PlanStep(step_id="s1", description="Edit maestro/gate_check.py"),
+        PlanStep(step_id="s2", description="Tests in tests/test_gate_check_x.py"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    gap_paths = [path for path, _ in gaps]
+    assert ok is False
+    assert gap_paths == ["maestro/gate.py"]
+
+
+def test_split_test_module_of_untouched_longer_sibling_still_credits() -> None:
+    """Accepted residual: the longest-stem guard sees only the plan's own
+    files, so ``test_evolution_tend.py`` credits ``evolution.py`` when
+    ``evolution_tend.py`` is not touched."""
+    files = ["maestro/evolution.py", "maestro/journal.py", "tests/test_evolution_tend.py"]
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/evolution.py"),
+        PlanStep(step_id="s1", description="Tests in tests/test_evolution_tend.py"),
+        PlanStep(step_id="s2", description="Edit maestro/journal.py; verify it"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert ok is True
+    assert gaps == []
 
 
 def test_symbol_or_test_verified_ignores_doc_siblings_in_collision_check() -> None:
@@ -912,3 +931,252 @@ def test_referenced_canonical_files_exact_path_never_credits_nested_suffix() -> 
     }
     assert _referenced_canonical_files("Verify tests/maestro/foo.py", canonical) == set()
     assert _referenced_canonical_files("Verify `foo.py`.", canonical) == {"foo.py"}
+
+
+def test_single_code_file_with_unpaired_test_passes() -> None:
+    """One code file plus a test whose stem does not pair with it is exempt."""
+    files = ["maestro/dashboard/routes.py", "tests/test_dashboard_plan_feedback.py"]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/dashboard/routes.py::create_router"),
+        PlanStep(
+            step_id="s1",
+            description="create tests/test_dashboard_plan_feedback.py::test_x",
+        ),
+    ]
+    assert check_plan_scope_detailed(steps, files) == (True, "", [])
+
+
+def test_single_code_file_with_test_and_doc_prose_passes() -> None:
+    steps = [
+        PlanStep(step_id="s0", description="Change maestro/dashboard/routes.py"),
+        PlanStep(step_id="s1", description="Add tests/test_dashboard_plan_feedback.py"),
+        PlanStep(step_id="s2", description="Update docs/self-evolution.md"),
+    ]
+    assert check_plan_scope_detailed(steps, None) == (True, "", [])
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_two_code_files_one_tested_still_refuses(canonical: bool) -> None:
+    files = ["maestro/memory.py", "maestro/journal.py", "tests/test_memory.py"]
+    steps = [
+        PlanStep(step_id="s0", description="Change maestro/memory.py"),
+        PlanStep(step_id="s1", description="Change maestro/journal.py"),
+        PlanStep(step_id="s2", description="Tests in tests/test_memory.py"),
+    ]
+    ok, reason, gaps = check_plan_scope_detailed(steps, files if canonical else None)
+    assert ok is False
+    assert [p for p, _ in gaps] == ["maestro/journal.py"]
+    assert reason.startswith("Plan-scope gate: multi-code-file plan")
+
+
+def test_unmentioned_test_file_never_in_gaps() -> None:
+    files = ["maestro/memory.py", "maestro/journal.py", "tests/test_unrelated.py"]
+    steps = [
+        PlanStep(step_id="s0", description="Change maestro/memory.py"),
+        PlanStep(step_id="s1", description="Change maestro/journal.py"),
+    ]
+    _ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert [p for p, _ in gaps] == ["maestro/journal.py", "maestro/memory.py"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/x.py", "tests/browser/test_y.py", "maestro/test_z.py", "conftest.py",
+        "maestro/conftest.py", "maestro/x.py", "test_x.txt", "maestro/testing.py",
+        "", "docs/tests.md",
+    ],
+)
+def test_is_test_file_matches_plan_validity(path: str) -> None:
+    assert _is_test_file(path) == _is_test_path(path)
+
+
+def test_root_toml_config_exempt_from_scope_gate() -> None:
+    """A repo-root TOML config beside a verified code file is never a gap.
+
+    The mint shape (bare ``<mode> <path>::<symbol>`` lines) cannot credit a
+    ``.toml`` path by verb or paired test, and V5 requires the production
+    overlay edit for a pinned flag, so refusing it made such plans unsatisfiable.
+    """
+    files = [
+        "maestro/config.py", "maestro.toml", "maestro.production.toml",
+        "tests/test_config.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/config.py::Config"),
+        PlanStep(step_id="s1", description="modify maestro.toml::[loop] foo_enabled"),
+        PlanStep(
+            step_id="s2",
+            description="modify maestro.production.toml::[loop] foo_enabled",
+        ),
+        PlanStep(step_id="s3", description="create tests/test_config.py::test_foo"),
+    ]
+    assert check_plan_scope_detailed(steps, files) == (True, "", [])
+
+
+def test_nested_toml_is_not_config_exempt() -> None:
+    files = ["maestro/memory.py", "deploy/runtime_contract.toml"]
+    steps = [
+        PlanStep(step_id="s0", description="Change maestro/memory.py"),
+        PlanStep(step_id="s1", description="Change deploy/runtime_contract.toml"),
+    ]
+    _ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert [p for p, _ in gaps] == ["deploy/runtime_contract.toml", "maestro/memory.py"]
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_root_toml_excluded_from_gaps_with_two_code_files(canonical: bool) -> None:
+    """Two verified ``.py`` files plus an unverified root TOML and no test file:
+    only the gap-list exclusion keeps ``maestro.toml`` out of the gaps (the
+    count is 2 either way, and no test file triggers the non-``.py`` credit)."""
+    files = ["maestro/config.py", "maestro/toml_config.py", "maestro.toml"]
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/config.py and check Config"),
+        PlanStep(
+            step_id="s1",
+            description="Edit maestro/toml_config.py and check TomlConfig",
+        ),
+        PlanStep(step_id="s2", description="Add a key to maestro.toml"),
+    ]
+    assert check_plan_scope_detailed(steps, files if canonical else None) == (
+        True, "", [],
+    )
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_root_toml_excluded_from_code_file_count(canonical: bool) -> None:
+    """One unverified ``.py`` file plus a root TOML is a single-code-file plan;
+    counting the TOML would make it multi-file and refuse the ``.py`` file."""
+    files = ["maestro/config.py", "maestro.toml"]
+    steps = [
+        PlanStep(step_id="s0", description="Edit maestro/config.py"),
+        PlanStep(step_id="s1", description="Add a key to maestro.toml"),
+    ]
+    assert check_plan_scope_detailed(steps, files if canonical else None) == (
+        True, "", [],
+    )
+
+
+def test_non_py_code_file_credited_when_plan_edits_a_test() -> None:
+    """Mint shape: a non-``.py`` code path (dashboard JS) named only by a bare
+    edit line is credited by any test edit in the plan and left out of the
+    code-file count, so its ``.py`` sibling keeps the single-code-file
+    exemption."""
+    files = [
+        "maestro/dashboard/routes.py", "maestro/dashboard/static/app.js",
+        "tests/test_dashboard_plan_feedback.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/dashboard/routes.py::create_router"),
+        PlanStep(step_id="s1", description="modify maestro/dashboard/static/app.js::x"),
+        PlanStep(step_id="s2", description="create tests/test_dashboard_plan_feedback.py::t"),
+    ]
+    assert check_plan_scope_detailed(steps, files) == (True, "", [])
+
+
+def test_credited_non_py_path_does_not_shield_second_py_file() -> None:
+    """Two ``.py`` code files still need their own family tests even when a
+    credited non-``.py`` path rides along."""
+    files = [
+        "maestro/dashboard/routes.py", "maestro/dashboard/auth.py",
+        "maestro/dashboard/static/app.js",
+        "tests/test_dashboard_plan_feedback.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/dashboard/routes.py::create_router"),
+        PlanStep(step_id="s1", description="modify maestro/dashboard/auth.py::login"),
+        PlanStep(step_id="s2", description="modify maestro/dashboard/static/app.js::x"),
+        PlanStep(step_id="s3", description="create tests/test_dashboard_plan_feedback.py::t"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert ok is False
+    assert [p for p, _ in gaps] == [
+        "maestro/dashboard/auth.py", "maestro/dashboard/routes.py",
+    ]
+
+
+@pytest.mark.parametrize("canonical", [True, False])
+def test_prose_non_py_step_keeps_verification_requirement(canonical: bool) -> None:
+    """AC8: a prose step naming a non-``.py`` path is not credited by the
+    plan's test edit; it still needs its own verification verb."""
+    files = [
+        "maestro/gate_check.py", "scripts/quality-gates.sh",
+        "tests/test_gate_check.py",
+    ]
+    steps = [
+        PlanStep(
+            step_id="s0",
+            description="Update maestro/gate_check.py; test in tests/test_gate_check.py",
+        ),
+        PlanStep(step_id="s1", description="Rewrite scripts/quality-gates.sh to add a flag"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(
+        steps, files if canonical else None,
+    )
+    assert ok is False
+    assert [p for p, _ in gaps] == ["scripts/quality-gates.sh"]
+
+
+def test_nested_toml_edit_line_with_spaced_symbol_is_credited() -> None:
+    """A mint edit line whose V4 TOML symbol holds a space (``[section] key``)
+    is still a bare edit line, so the test edit credits the nested TOML."""
+    files = [
+        "maestro/runtime_contract.py", "deploy/runtime_contract.toml",
+        "tests/test_runtime_contract.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/runtime_contract.py::check"),
+        PlanStep(step_id="s1", description="modify deploy/runtime_contract.toml::[launchers] npx"),
+        PlanStep(step_id="s2", description="create tests/test_runtime_contract.py::test_x"),
+    ]
+    assert check_plan_scope_detailed(steps, files) == (True, "", [])
+
+
+def test_package_prefixed_test_module_credits_its_code_file() -> None:
+    """Plan c9cc4f75557e (#4816): ``maestro/loop/self_health.py`` is tested in
+    ``tests/test_loop_self_health.py``, the ``test_<package>_<stem>`` naming,
+    in a multi-code-file mint plan."""
+    files = [
+        "maestro/gap_store.py", "maestro/evolution_fuel.py",
+        "maestro/loop/self_health.py", "tests/test_gap_store.py",
+        "tests/test_evolution_fuel_select.py", "tests/test_loop_self_health.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/gap_store.py::GapStore"),
+        PlanStep(step_id="s1", description="modify maestro/evolution_fuel.py::render_gap_block"),
+        PlanStep(step_id="s2", description="modify maestro/loop/self_health.py::apply_gap_decision_reply"),
+        PlanStep(step_id="s3", description="create tests/test_gap_store.py::test_a"),
+        PlanStep(step_id="s4", description="create tests/test_evolution_fuel_select.py::test_b"),
+        PlanStep(step_id="s5", description="create tests/test_loop_self_health.py::test_c"),
+    ]
+    assert check_plan_scope_detailed(steps, files) == (True, "", [])
+
+
+def test_package_prefix_does_not_credit_a_top_level_module() -> None:
+    """``test_loop_self_health.py`` credits ``maestro/loop/self_health.py`` only:
+    a top-level ``maestro/self_health.py`` gets no package prefix, so with a
+    second untested code file it is still refused."""
+    files = [
+        "maestro/self_health.py", "maestro/gap_store.py",
+        "tests/test_gap_store.py", "tests/test_loop_self_health.py",
+    ]
+    steps = [
+        PlanStep(step_id="s0", description="modify maestro/self_health.py::f"),
+        PlanStep(step_id="s1", description="modify maestro/gap_store.py::GapStore"),
+        PlanStep(step_id="s2", description="create tests/test_gap_store.py::test_a"),
+        PlanStep(step_id="s3", description="create tests/test_loop_self_health.py::test_c"),
+    ]
+    ok, _reason, gaps = check_plan_scope_detailed(steps, files)
+    assert ok is False
+    assert [p for p, _ in gaps] == ["maestro/self_health.py"]
+
+
+def test_shared_package_prefixed_family_key_credits_neither_file() -> None:
+    """A ``<package>_<stem>`` key equal to another file's stem is ambiguous."""
+    canonical = ["maestro/loop/state.py", "maestro/loop_state.py"]
+    steps = [_step("Verify via tests/test_loop_state.py")]
+    assert _symbol_or_test_verified("maestro/loop_state.py", steps, canonical) is False
+    assert _symbol_or_test_verified("maestro/loop/state.py", steps, canonical) is False
+    # The unshared ``state`` key still credits the subpackage file.
+    own = [_step("Verify via tests/test_state.py")]
+    assert _symbol_or_test_verified("maestro/loop/state.py", own, canonical) is True

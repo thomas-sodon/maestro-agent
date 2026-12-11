@@ -5,25 +5,23 @@
 declares for itself: effort, named tool surface (a
 :class:`~maestro.tool_surface.ToolSurface` — required, no "default toolbelt"),
 provider phase and session scope.
-Effort is seeded from each call site's stateless-arm ``QueryOptions`` literals — the call's own declared policy —
-rather than from whatever a persistent session's opener chose. For
-``SINGLE_USE`` callers the tool surface and provider phase are seeded from the
-evolution slot (slot B) they run on today, so moving a caller onto
-:func:`single_use_call` keeps its tools and provider routing.
+Effort is the caller's declared tier (``EFFORT_TIERS``), never whatever a
+persistent session's opener chose. ``SINGLE_USE`` callers declare their
+own tool surface and provider phase, which :func:`single_use_call`
+applies to the session it opens for each call.
 
-:func:`single_use_call` is the registry's first reader: it runs one
-``SINGLE_USE`` caller on a session opened for that call alone. The
-evolution-lineage callers route through it when
-``[sdk] single_use_evolution_calls_enabled`` is on (default-off);
+:func:`single_use_call` runs one ``SINGLE_USE`` caller on a session opened
+for that call alone; the evolution-lineage callers always route through it
+(proposal 139), so slot B is no longer opened for evolve or curate.
 ``tests/test_call_policy.py`` keeps the registry complete against the tree.
 It refuses an action-gated phase (``tool_surface.action_gated_phases()``) unless the caller
 supplies per-call ``options`` carrying the plan's #2280 action-gate hooks, so a
 hook-less session there can never bypass the Bash gate.
 
-Two declarations sit beside the registry as data no seam reads yet (proposal
-140): ``EFFORT_TIERS`` — the named effort tiers (review ``high``, planning and
-refinement ``medium``, everything else ``low``) the seam will resolve to — and
-``SESSION_LINEAGES`` — each shared-session opener and the callers whose turns
+Two declarations sit beside the registry (proposal 140): ``EFFORT_TIERS`` —
+the named effort tiers (review ``high``, planning and refinement ``medium``,
+everything else ``low``) the SDK seam resolves every call's effort to,
+unconditionally — and ``SESSION_LINEAGES`` — each shared-session opener and the callers whose turns
 run on it, so the tests can assert every lineage agrees on one tier effort
 and one :func:`~maestro.tool_surface.effective_surface` (proposal 142).
 """
@@ -46,7 +44,7 @@ from maestro.sdk import (
     query_on_session,
 )
 from maestro.tool_surface import (
-    REFLECTION_READ_ONLY,
+    PLANNING_READ_ONLY,
     REPO_MUTATING,
     TOOL_FREE,
     TREE_READ_ONLY,
@@ -70,8 +68,10 @@ class CallPolicy:
     ``effort=None`` means "provider default" (the call passes no effort), not
     "unknown". ``surface`` is the caller's declared named tool surface;
     :func:`single_use_call` enforces a tool-free one, and the SDK seam derives
-    every call's ``tools`` from it under ``[sdk] enforced_tool_surface_enabled``
-    (proposal 142).
+    every call's ``tools`` from it (proposal 142). Each caller's filesystem
+    setting sources are declared in
+    ``maestro/setting_sources.py::CALLER_SETTING_SOURCES``, completeness pinned
+    by ``tests/test_setting_sources.py``.
     """
 
     effort: str | None
@@ -85,45 +85,40 @@ _SHARED = SessionScope.SHARED
 
 CALL_POLICIES: Mapping[str, CallPolicy] = MappingProxyType({
     # Evolution lineage — single-use scope.
-    "propose_plan": CallPolicy("high", TREE_READ_ONLY, "evolution", _SINGLE),
-    "propose_plan_chain": CallPolicy("high", TREE_READ_ONLY, "evolution", _SINGLE),
-    "curate_pending_plans": CallPolicy("high", TREE_READ_ONLY, "evolution", _SINGLE),
+    "propose_plan": CallPolicy("medium", TREE_READ_ONLY, "evolution", _SINGLE),
+    "propose_plan_chain": CallPolicy("medium", TREE_READ_ONLY, "evolution", _SINGLE),
+    "plan_author": CallPolicy("medium", TREE_READ_ONLY, "evolution", _SINGLE),
+    "curate_pending_plans": CallPolicy("medium", TREE_READ_ONLY, "evolution", _SINGLE),
+    # Plan critics K1-K3 (proposal 166) — single-use workflow nodes.
+    "plan_critic_needed": CallPolicy("medium", PLANNING_READ_ONLY, "evolution", _SINGLE),
+    "plan_critic_premise": CallPolicy("high", PLANNING_READ_ONLY, "evolution", _SINGLE),
+    "plan_critic_mechanism": CallPolicy("high", PLANNING_READ_ONLY, "evolution", _SINGLE),
+    # Workflow nodes — single-use scope.
+    "ops_review_lens": CallPolicy("low", TOOL_FREE, None, _SINGLE),
+    "ops_review_synth": CallPolicy("low", TOOL_FREE, None, _SINGLE),
     # Shared-session calls.
-    "introspect": CallPolicy("medium", REFLECTION_READ_ONLY, None, _SHARED),
-    "update_self_model": CallPolicy("high", REFLECTION_READ_ONLY, None, _SHARED),
-    "respond_to_messages": CallPolicy("low", TOOL_FREE, "contemplation", _SHARED),
+    "respond_to_messages": CallPolicy("low", TOOL_FREE, "messages", _SHARED),
     "planner": CallPolicy("medium", TOOL_FREE, None, _SHARED),
     "replan": CallPolicy("medium", TOOL_FREE, None, _SHARED),
     "replan_for_scope": CallPolicy("low", TOOL_FREE, None, _SHARED),
-    "distill_findings": CallPolicy("low", TOOL_FREE, None, _SHARED),
-    "assess_criteria_outcome": CallPolicy("low", TOOL_FREE, None, _SHARED),
     "execute_step": CallPolicy(None, REPO_MUTATING, "run_task", _SHARED),
     "implement_plan": CallPolicy(None, REPO_MUTATING, "implementation", _SHARED),
     "self_review": CallPolicy("high", REPO_MUTATING, "implementation", _SINGLE),
     "auto_fix": CallPolicy("high", REPO_MUTATING, "implementation", _SHARED),
     "rejection_classifier": CallPolicy("low", TOOL_FREE, None, _SHARED),
-    "generate_task": CallPolicy("low", TOOL_FREE, None, _SHARED),
-    "artifact_review": CallPolicy("medium", TOOL_FREE, None, _SHARED),
-    "workspace_counterfactual": CallPolicy("low", TOOL_FREE, None, _SHARED),
     "startup_probe": CallPolicy("low", TOOL_FREE, "startup_probe", _SHARED),
     "rate_limit_idle_probe": CallPolicy("low", TOOL_FREE, None, _SHARED),
     "warning_hold_probe": CallPolicy("low", TOOL_FREE, None, _SHARED),
+    "smoke_probe": CallPolicy("low", TOOL_FREE, None, _SHARED),
     # Session openers.
-    "evolution_session": CallPolicy("high", TOOL_FREE, "evolution", _SHARED),
-    "curate_session": CallPolicy("high", TOOL_FREE, "evolution", _SHARED),
-    "contemplation_session": CallPolicy(
-        "high", REFLECTION_READ_ONLY, "contemplation", _SHARED,
-    ),
+    "evolution_session": CallPolicy("low", TOOL_FREE, "evolution", _SHARED),
+    "curate_session": CallPolicy("low", TOOL_FREE, "evolution", _SHARED),
     "implementation_session": CallPolicy(
         "high", REPO_MUTATING, "implementation", _SHARED,
     ),
     "run_session": CallPolicy("medium", TOOL_FREE, "run_task", _SHARED),
-    "task_generation_session": CallPolicy("low", TOOL_FREE, "task_generation", _SHARED),
-    "artifact_review_session": CallPolicy(
-        "medium", TOOL_FREE, "artifact_review", _SHARED,
-    ),
     "rejection_session": CallPolicy("low", TOOL_FREE, "rejection", _SHARED),
-    "rejection_self_model_session": CallPolicy("high", TOOL_FREE, "rejection", _SHARED),
+    "respond_session": CallPolicy("low", TOOL_FREE, "messages", _SHARED),
 })
 
 
@@ -145,9 +140,11 @@ TIER_EFFORT: Mapping[EffortTier, str] = MappingProxyType({
 
 #: Members of the non-default tiers; every other registered caller is DEFAULT.
 EFFORT_TIERS: Mapping[EffortTier, frozenset[str]] = MappingProxyType({
-    EffortTier.REVIEW: frozenset({"self_review"}),
+    EffortTier.REVIEW: frozenset({
+        "self_review", "plan_critic_premise", "plan_critic_mechanism",
+    }),
     EffortTier.PLANNING: frozenset({
-        "propose_plan", "propose_plan_chain",
+        "propose_plan", "propose_plan_chain", "plan_author", "plan_critic_needed",
     }),
     EffortTier.REFINEMENT: frozenset({
         "curate_pending_plans", "replan_for_scope",
@@ -161,17 +158,12 @@ EFFORT_TIERS: Mapping[EffortTier, frozenset[str]] = MappingProxyType({
 #: ``curate_session`` carry no lineage — every caller riding them is
 #: ``SINGLE_USE``.
 SESSION_LINEAGES: Mapping[str, frozenset[str]] = MappingProxyType({
-    "contemplation_session": frozenset({"introspect", "update_self_model"}),
     "implementation_session": frozenset({"implement_plan", "auto_fix"}),
-    "run_session": frozenset({
-        "planner", "replan", "distill_findings", "assess_criteria_outcome",
-    }),
+    "run_session": frozenset({"planner", "replan"}),
     "rejection_session": frozenset({"rejection_classifier"}),
-    "rejection_self_model_session": frozenset({"update_self_model"}),
-    "task_generation_session": frozenset({"generate_task"}),
-    "artifact_review_session": frozenset({"artifact_review"}),
     "execute_step": frozenset({"execute_step"}),
-    "workspace_counterfactual": frozenset({"workspace_counterfactual"}),
+    "respond_session": frozenset({"respond_to_messages"}),
+    "smoke_probe": frozenset({"smoke_probe"}),
 })
 
 
@@ -191,13 +183,14 @@ def tier_effort(caller: str) -> str:
 
 
 def evolution_slot_system(system: str) -> str:
-    """Prefix *system* with the objective framing slot B's system carries.
+    """Prefix *system* with the objective framing an evolution call carries.
 
-    The shared evolution session is created with the objective prompt
-    (``select_objective_prompt``) ahead of the identity slab; an
-    evolution-lineage caller moved onto its own single-use session keeps that
-    framing so the flag changes only the session scope and effort, not the
-    prompt.
+    Every evolution-lineage caller *outside the planner and critics* runs on
+    its own single-use session, and that session's system carries the
+    objective prompt (``select_objective_prompt``) ahead of the identity slab,
+    the same framing every other loop session carries. The planner and critics
+    use ``planning.framing.planner_system`` instead: ``OBJECTIVE_PROMPT`` with
+    no slab.
     """
     return f"{select_objective_prompt()}\n\n{system}"
 
@@ -216,7 +209,8 @@ async def single_use_call(
 
     The session is created with *caller*'s registered policy (effort, tools,
     phase), receives exactly one ``query_on_session`` turn, and
-    is disconnected in ``finally``. ``output_format`` is per call because it is
+    is disconnected in ``finally``. The planner callers pass
+    ``planner_system(caller)`` as *system*. ``output_format`` is per call because it is
     fixed at session creation and some callers vary it. *options* carries the
     per-call fields a static registry cannot declare (tools, MCP servers,
     ``cwd``, model, betas, hooks); effort, caller and phase stay the
@@ -250,8 +244,7 @@ async def single_use_call(
         )
     # Only a tool-free surface is enforced here; a built-in-bearing one (the
     # REPO_MUTATING ``self_review``) keeps its caller's ``options.tools``, which
-    # the seam derives from the surface under
-    # ``[sdk] enforced_tool_surface_enabled`` (proposal 142).
+    # the seam derives from the surface (proposal 142).
     surface = effective_surface(caller, grounded=False)
     tools: list[str] | None = None if surface.builtins else []
     if options is None:

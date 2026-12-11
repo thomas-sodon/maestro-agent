@@ -45,7 +45,7 @@ class TestProtocol:
         assert isinstance(AnthropicProvider(), base.Provider)
 
     def test_capabilities_all_true(self) -> None:
-        """Every one of the eight capability flags is advertised as ``True``."""
+        """Every one of the nine capability flags is advertised as ``True``."""
         caps = AnthropicProvider.capabilities
         assert caps.sessions is True
         assert caps.in_process_tools is True
@@ -55,6 +55,7 @@ class TestProtocol:
         assert caps.structured_output is True
         assert caps.usage_metering is True
         assert caps.streaming is True
+        assert caps.setting_sources is True
 
     def test_owns_anthropic_tool_adapter(self) -> None:
         """The provider exposes the Step-2 adapter for Phase 2 to reach."""

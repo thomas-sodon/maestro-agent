@@ -24,8 +24,8 @@ Definitions:
   declared set (every built-in, for an undeclared caller), minus the calls the
   CLI refused (``No such tool available: <Name>``), which are counted separately.
 - **declared MCP servers** — the servers of the registry caller's *grounded*
-  :func:`effective_surface` (a grounded ``introspect`` legitimately carries the
-  reflection servers), ``None`` for an unregistered tag.
+  :func:`effective_surface` (a grounded ``propose_plan`` legitimately carries
+  the ``tree`` server), ``None`` for an unregistered tag.
 - **advertised-undeclared servers** — names in ``mcp_servers_advertised`` that
   are not declared (every name, for an unregistered caller). An
   ``external_mcp`` surface admits any server: the external set is
@@ -80,7 +80,7 @@ _REFUSAL_RE = re.compile(r"No such tool available: ([A-Za-z_][\w-]*)")
 
 # ── Named surface vocabulary (proposal 142, step 3) ─────────────────────────
 # Pure data plus pure resolvers; the SDK seam reads ``resolve_call_options``
-# under ``[sdk] enforced_tool_surface_enabled``. ``call_policy`` imports
+# on every call. ``call_policy`` imports
 # this vocabulary, so ``CALL_POLICIES`` is imported inside the functions that
 # read it (``effective_surface``, ``declared_builtins``), never at module level.
 
@@ -99,13 +99,17 @@ _INTROSPECTION_SERVERS: frozenset[str] = frozenset({
 })
 
 TOOL_FREE = ToolSurface(frozenset(), frozenset(), external_mcp=False)
-REFLECTION_READ_ONLY = ToolSurface(
-    frozenset(), _INTROSPECTION_SERVERS, external_mcp=False,
-)
 #: The planner's bounded read-only tree surface (proposal 143): no built-ins,
 #: only the in-process ``tree`` server.
 TREE_READ_ONLY = ToolSurface(
     frozenset(), frozenset({TREE_SERVER_NAME}), external_mcp=False,
+)
+#: The planning critics' read-only surface (proposal 166): no built-ins, the
+#: in-process ``tree`` and ``evidence`` servers. The literal mirrors
+#: ``planning.evidence_tools.EVIDENCE_SERVER_NAME`` (pinned by a test; importing
+#: it here would pull the planning package into the SDK seam's import graph).
+PLANNING_READ_ONLY = ToolSurface(
+    frozenset(), frozenset({TREE_SERVER_NAME, "evidence"}), external_mcp=False,
 )
 REPO_MUTATING = ToolSurface(
     TASK_TOOL_BUILTINS | {"TaskOutput", "TaskStop"},
@@ -116,8 +120,8 @@ REPO_MUTATING = ToolSurface(
 #: The closed set of named surfaces.
 NAMED_SURFACES: Mapping[str, ToolSurface] = MappingProxyType({
     "tool_free": TOOL_FREE,
-    "reflection_read_only": REFLECTION_READ_ONLY,
     "tree_read_only": TREE_READ_ONLY,
+    "planning_read_only": PLANNING_READ_ONLY,
     "repo_mutating": REPO_MUTATING,
 })
 
@@ -128,7 +132,8 @@ GATE_MATCHED_TOOLS: frozenset[str] = frozenset({"Bash"})
 
 #: Declared surfaces whose grant is a runtime fact: ungrounded, they are tool-free.
 RUNTIME_GROUNDED_SURFACES: frozenset[ToolSurface] = frozenset({
-    REFLECTION_READ_ONLY, TREE_READ_ONLY,
+    TREE_READ_ONLY,
+    PLANNING_READ_ONLY,
 })
 
 
@@ -208,8 +213,7 @@ def ungated_shell_builtins() -> frozenset[str]:
 def deny_ungated_shell(disallowed: list[str] | None) -> list[str]:
     """Union *disallowed* (``None`` → ``["Agent"]``) with :func:`ungated_shell_builtins`.
 
-    Both provider seams route their deny list through here regardless of
-    ``[sdk] enforced_tool_surface_enabled``, so no session can reach a shell
+    Both provider seams route their deny list through here, so no session can reach a shell
     the installed gate never sees. Order is stable and duplicates are dropped.
     """
     names = list(disallowed) if disallowed is not None else ["Agent"]
@@ -226,12 +230,21 @@ class ResolvedToolOptions:
 
 
 def resolve_tool_options(
-    surface: ToolSurface, config: Config,
+    surface: ToolSurface, config: Config | None,
 ) -> ResolvedToolOptions:
-    """Resolve *surface* into enforcing ``tools`` / server / deny-list values."""
+    """Resolve *surface* into enforcing ``tools`` / server / deny-list values.
+
+    An external-MCP surface needs *config* for its server set and deny list;
+    ``None`` there raises ``ValueError`` (the seam was never configured).
+    """
     servers = surface.mcp_servers
     disallowed: list[str] | None = None
     if surface.external_mcp:
+        if config is None:
+            raise ValueError(
+                "tool_surface: seam not configured "
+                "(configure_tool_surface_config) for external-MCP surface"
+            )
         servers = servers | frozenset(config.mcp_servers_config() or {})
         disallowed = config.external_mcp_disallowed_tools()
     return ResolvedToolOptions(
@@ -241,7 +254,9 @@ def resolve_tool_options(
     )
 
 
-def admits_tool_name(surface: ToolSurface, name: str, config: Config) -> bool:
+def admits_tool_name(
+    surface: ToolSurface, name: str, config: Config | None,
+) -> bool:
     """Whether *surface* grants the tool *name* (built-in or ``mcp__`` name)."""
     if name in _EXCLUDED_TOOLS:
         return True
@@ -270,7 +285,7 @@ def call_effective_surface(caller: str, options: QueryOptions) -> ToolSurface:
 
 
 def resolve_call_options(
-    options: QueryOptions | None, config: Config,
+    options: QueryOptions | None, config: Config | None,
 ) -> QueryOptions:
     """Return *options* with ``tools`` derived from its caller's surface.
 
@@ -279,11 +294,12 @@ def resolve_call_options(
     surface does not admit, or a shell-capable surface without action-gate
     hooks (a ``hooks`` mapping with no ``PreToolUse`` entry installs no gate).
     The call-site ``disallowed_tools`` is unioned with the surface's deny
-    list, so a caller's own denials can never drop a surface denial.
+    list, so a caller's own denials can never drop a surface denial. An
+    external-MCP surface with no *config* (seam never configured) raises too.
     """
     from maestro.call_policy import CALL_POLICIES
 
-    prefix = "enforced_tool_surface_enabled"
+    prefix = "tool_surface"
     if options is None:
         raise ValueError(f"{prefix}: SDK call carries no QueryOptions")
     caller = options.caller

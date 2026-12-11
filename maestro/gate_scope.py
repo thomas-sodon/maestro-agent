@@ -32,7 +32,7 @@ falsifiable:
   is derived from the *changed module itself* rather than from that function's
   hand-maintained registry — so a module added this week is never invisible to
   the selection. The non-``.py`` and already-a-test rejections agree with
-  :func:`maestro.planner._paired_test_basename`.
+  :func:`maestro.planner._paired_test_stem`.
 * **Import graph** (:func:`_imported_modules`) — a test module that imports the
   changed module under any of the three spellings (``import maestro.red_root``,
   ``from maestro.red_root import x``, ``from maestro import red_root``) selects,
@@ -88,7 +88,7 @@ def _paired_test_stems(
 
     ``maestro/red_root.py`` → ``red_root``. Skips a non-``.py`` file, a file
     outside *source_path*, and a file whose stem already starts ``test_`` —
-    the same three rejections :func:`maestro.planner._paired_test_basename`
+    the same three rejections :func:`maestro.planner._paired_test_stem`
     makes, so a test file is never bridged to a paired test of its own.
 
     The family comes from the changed module's own stem rather than from any

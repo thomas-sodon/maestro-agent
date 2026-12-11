@@ -7,7 +7,8 @@ This command is for **systemic design, not spot fixes**. The free-form text in `
 Recognized tokens:
 - `--data-dir=PATH` — explicit path to the live `data/` directory (overrides auto-detection)
 - `--container=NAME` — read live data via `docker exec` on this container when the host bind-mount lookup fails (default: `maestro-loop`)
-- `--category=<name>` — force the proposal category; must be one of `core`, `security`, `publication`, `audience`, `research`, `ux`, `technical-plan`, `operations`, else `error=invalid_argument`
+- `--category=<name>` — force the proposal category; must name an existing subfolder of `docs/proposals/` (the categories in the README's "How to pick the category" decision tree), else `error=invalid_argument`
+- `--family` — author a **proposal family** instead of one doc: an umbrella proposal plus consecutively numbered child proposals (see *Proposal families*)
 - `--dry-run` — print the full proposal body and the README table row to stdout; write nothing
 
 ## Locate the live data directory
@@ -23,7 +24,7 @@ Production evidence is a first-class input but its absence is not fatal — the 
 3. Else fall back to `docker exec` against `--container` (default `maestro-loop`); all reads become `docker exec <container> cat <path>` / `... ls <dir>`. Note the fallback in the proposal's evidence section.
 4. If none work, proceed without live data and record `no live data available — evidence is code + git history only` in the proposal.
 
-Record the resolved dir as `$DATA_DIR`. Never read from `/opt/maestro-dev/data` — a stale dev-tree directory the live loop does not write to. All reads of `$DATA_DIR` are **strictly read-only**.
+Record the resolved dir as `$DATA_DIR`. Never read from `/home/maestro/maestro.dev/data` — a stale dev-tree directory the live loop does not write to. All reads of `$DATA_DIR` are **strictly read-only**.
 
 ## Mine the production evidence
 
@@ -32,10 +33,10 @@ The point of this step is **quantification and enumeration**: how often does the
 | Concern domain | Files under `$DATA_DIR` |
 |---|---|
 | Task outcomes, remediation laps, repeated `Remediate PR #N` | `task_history.jsonl` (+ cold sibling if rotated), `task_queue.json` |
-| Loop health, phase failures, crashes, throttling | `lifecycle.json`, `logs/maestro.log` (tail ~400 lines), `crash` milestones in `journal.jsonl` |
+| Loop health, phase failures, crashes, throttling | `lifecycle.json`, `logs/maestro.log` (tail ~400 lines), `crash` milestones and other code-written records in `events.jsonl` |
 | Self-model / audit findings, stalled questions | `audit_history.jsonl`, `self_model.json`, `self_model_archive.jsonl`, `question_resolutions.jsonl` |
 | Evolution plans, rejected/failed/obsolete churn | `evolution_plans.jsonl`, `rejection_history.jsonl`, `version_archive.jsonl` |
-| Gate firings, directives, escalations, standdowns | `gate_activations.jsonl`, `stand_down_verdicts.jsonl`, `dropped_directives.jsonl`, `lever_attempts.jsonl`, `escalation_standdowns.json` if present |
+| Gate firings, escalations, standdowns | `gate_activations.jsonl`, `stand_down_verdicts.jsonl`, `lever_attempts.jsonl`, `escalation_standdowns.json` if present |
 | Cost / call volume | `usage.jsonl` |
 | SDK turn content around a specific incident | `logs/sdk/<date>/` (quote only the decisive span; redact) |
 | Operator communication | `messages.jsonl` |
@@ -94,8 +95,8 @@ The Implementation Plan MUST NOT be built from these (same family as `/rca`'s fo
 
 ## Author the proposal document
 
-1. **Number.** `NNN = max + 1` over every number that appears in `docs/proposals/**/[0-9][0-9][0-9]-*.md` filenames *and* both README tables (Shipped reserves its numbers). Zero-pad to 3 digits.
-2. **Category.** Use `--category` if given; otherwise apply the eight-rule decision tree in `docs/proposals/README.md` § "How to pick the category" in order, first match wins.
+1. **Number.** `NNN = max + 1` over the union of every number that appears in: `docs/proposals/**/[0-9][0-9][0-9]-*.md` filenames; both README tables (Shipped reserves its numbers); any reserved-numbers line in the README; and every proposal file ever **deleted** from history — `git log --diff-filter=D --name-only --format= -- docs/proposals`, taking the `NNN` of each `NNN-*.md` path it lists. A deleted number is never reused: it still names the old doc in commit messages, PR bodies, and plans. Zero-pad to 3 digits.
+2. **Category.** Use `--category` if given; otherwise apply the decision tree in `docs/proposals/README.md` § "How to pick the category" in order, first match wins.
 3. **Slug.** Short kebab-case from the title; file is `docs/proposals/<category>/NNN-<slug>.md`.
 4. **Layout.** Follow `docs/proposals/TEMPLATE.md` exactly (do not modify the template itself): metadata table (`Impact` HIGH/MEDIUM/LOWER, `Status` `proposed`, `Affects` with real current paths, `Depends on` from the overlap step, `Derived from` → `live production data via /propose, <date>`), then `## Description`, `## Relevant Findings`, `## Implementation Plan`, `## Testing Strategy`, `## Risk Assessment`. Add two optional sections the template's optional-section convention accommodates:
    - `## Production Evidence` — the quantified findings from the mining step, each with its measurement window and the `$DATA_DIR` file it came from (quoted spans tight, 5–15 lines, redacted). If no live data was available, this section says so in one line.
@@ -104,9 +105,19 @@ The Implementation Plan MUST NOT be built from these (same family as `/rca`'s fo
 6. **Implementation Plan shape.** Numbered `[ ]` checkbox steps per the template: bold title + files touched, 1–3 sentences, `Depends on:` step numbers, `Acceptance:` one testable invariant. Order so an interrupted run leaves the codebase working; flag-gate behavior changes. Steps that retire subsumed moles come after the replacement is proven, never before.
 7. **Testing Strategy.** Honour CLAUDE.md testing principles (`mem_fs`, no real network/sleep/subprocess, mocked externals); name the deterministic enforcement test from the remedy design explicitly.
 
+## Proposal families (`--family`)
+
+Use `--family` when the remedy is too large for one reviewable doc and splits into independently landable children. Everything above still applies to each child; the differences:
+
+1. **Numbers.** Allocate the umbrella `NNN` per *Author the proposal document* step 1, then the children as the next consecutive numbers (`NNN+1`, `NNN+2`, …). Never skip or reuse a number.
+2. **Umbrella.** One doc, `Status` `proposed`, with **no code steps**: the context and failure class, a children table (`| # | Title | Scope | Depends on |`), and the lane DAG — which children (or child steps) can run in parallel and which wait on which.
+3. **Children.** Each child is a full proposal with its own `## Implementation Plan`. A child's `Depends on` may cite a step of a sibling as `NNN.M` (proposal `NNN`, step `M`), not only a whole proposal.
+4. **Superseding an existing doc.** When a child replaces an existing proposal, the **only** edit allowed to that existing doc is a one-line `> Superseded by NNN` banner directly under its title, plus flipping its README status to `superseded`. Nothing else in it changes.
+5. **README.** One Open Proposals row per new doc (umbrella and each child), in numeric order.
+
 ## Register it in README.md
 
-Insert one row into the **Open Proposals** table of `docs/proposals/README.md`, in numeric order: `| [NNN](<category>/NNN-<slug>.md) | <Title> | <Impact> | proposed |`. Touch nothing else in the README — not the Shipped table, not the Recommended Implementation Order, not the track prose (prioritization is curated by hand).
+Insert one row into the **Open Proposals** table of `docs/proposals/README.md`, in numeric order: `| [NNN](<category>/NNN-<slug>.md) | <Title> | <Impact> | proposed |`. Touch nothing else in the README — not the Shipped table, not the Recommended Implementation Order, not the track prose (prioritization is curated by hand). Exception: under `--family`, follow *Proposal families*' README rules instead — one row per umbrella and child, and the `superseded` flip of an existing row.
 
 ## Verify
 
@@ -120,7 +131,7 @@ End with, in order: the proposal path and number; the one-sentence failure class
 ## What to skip
 
 - Do not commit, stage, push, or open a PR — the proposal lands in the working tree for human review via `/create-pr`.
-- Do not edit CLAUDE.md, `docs/proposals/TEMPLATE.md`, any existing proposal file, source code, or tests.
+- Do not edit CLAUDE.md, `docs/proposals/TEMPLATE.md`, any existing proposal file, source code, or tests. The one exception is `--family`'s `> Superseded by NNN` banner on a doc a child replaces (plus its README status flip to `superseded`) — exactly that banner, nothing more.
 - Do not implement any part of the remedy, however small.
 - Do not file GitHub issues (`/rca` and `/bug-hunt` own that surface).
 - Do not add the proposal to the Recommended Implementation Order.
@@ -128,6 +139,6 @@ End with, in order: the proposal path and number; the one-sentence failure class
 ## Safety
 
 - **Strictly read-only against `$DATA_DIR` and the live containers.** No writes to `data/`, no `docker stop`/`restart`/`compose` against the loop or dashboard — the loop's fail-loud posture depends on dead containers staying inspectable.
-- The only writes are the new proposal file, the one README table row, and stdout in `--dry-run`.
+- The only writes are the new proposal file (or, under `--family`, the umbrella and its children plus any `> Superseded by` banners), their README table rows, and stdout in `--dry-run`.
 - Redact tokens, OAuth headers, API keys, and Telegram bot tokens from every quoted span before it enters the proposal — the doc is destined for a public PR.
 - If the evidence is too thin to defend a structural claim (no live data *and* no fix trail *and* the code reads clean), say so and stop rather than authoring speculation; a proposal built on impressions is worse than none.

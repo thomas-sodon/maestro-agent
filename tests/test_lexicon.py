@@ -15,7 +15,6 @@ from maestro.lexicon import (
     LexiconEntry,
     all_spellings,
     canonical_terms,
-    concept_key,
     extract_coinages,
     extract_prose_coinages,
     extract_sensor_tag_map_table,
@@ -240,58 +239,6 @@ def test_extract_prose_coinages_empty_and_whitespace_return_empty() -> None:
 
 
 # ---------------------------------------------------------------------------
-# concept_key — hyphenation + light-morphology fold for restatement matching
-# ---------------------------------------------------------------------------
-
-
-def test_concept_key_collapses_self_extinguish_family() -> None:
-    """The three self-extinguish spellings fold to one key."""
-    base = concept_key("self-extinguish")
-    assert concept_key("self-extinguishing") == base
-    assert concept_key("self-extinguishes") == base
-    # And the fold actually stripped the hyphen and the inflection.
-    assert base == "selfextinguish"
-
-
-def test_concept_key_collapses_stand_down_plural() -> None:
-    """stand-down and its plural fold to one key."""
-    assert concept_key("stand-downs") == concept_key("stand-down") == "standdown"
-
-
-def test_concept_key_strips_hyphens() -> None:
-    """Every hyphen is removed before matching, regardless of morphology."""
-    assert concept_key("merge-truth") == "mergetruth"
-    assert concept_key("owned-act-drought") == "ownedactdrought"
-
-
-def test_concept_key_minimum_stem_guard_leaves_short_words() -> None:
-    """A short word is not over-stripped below the minimum-stem length."""
-    # Stripping the trailing ``s`` would leave a 2-char stem (< 4), so it is kept.
-    assert concept_key("gas") == "gas"
-    assert concept_key("bus") == "bus"
-
-
-def test_concept_key_is_idempotent() -> None:
-    """concept_key(concept_key(x)) == concept_key(x) for varied inputs."""
-    for term in (
-        "self-extinguishing",
-        "stand-downs",
-        "merge-truth",
-        "processes",
-        "gas",
-        "restatement",
-    ):
-        once = concept_key(term)
-        assert concept_key(once) == once
-
-
-def test_concept_key_empty_and_non_string_return_empty() -> None:
-    """Empty and non-string inputs yield the empty key."""
-    assert concept_key("") == ""
-    assert concept_key(None) == ""  # type: ignore[arg-type]
-
-
-# ---------------------------------------------------------------------------
 # extract_sensor_tags — behavioural-sensor tag-map reader
 # ---------------------------------------------------------------------------
 
@@ -304,7 +251,7 @@ Intro prose that is not a table row.
 
 | Tag | Sensor |
 |---|---|
-| (task shape / origin) | `classify_task_shape`, `classify_task_origin` |
+| (task shape) | `classify_task_shape` |
 | `SETTLED-RELAP` | `classify_settled_relap`, `measure_relap_rate` |
 | `PENDING-PLAN BACKLOG` | `format_pending_plan_backlog` |
 | `PR-READY` / `PR-STUCK` / `PR-ROTATING` | `format_pr_churn_summary` |
@@ -316,7 +263,7 @@ Trailing prose after the table.
 def test_extract_sensor_tags_reads_every_tag_in_document_order() -> None:
     """Every backtick tag token is pulled, first-appearance order preserved.
 
-    The no-backtick ``(task shape / origin)`` placeholder contributes nothing,
+    The no-backtick ``(task shape)`` placeholder contributes nothing,
     the slash-composite row splits into one token per span, the space-containing
     tag is preserved verbatim, and the intro/trailing prose is ignored.
     """
@@ -345,7 +292,7 @@ def test_extract_sensor_tags_skips_no_backtick_placeholder_row() -> None:
     text = (
         "| Tag | Sensor |\n"
         "|---|---|\n"
-        "| (task shape / origin) | `classify_task_shape` |\n"
+        "| (task shape) | `classify_task_shape` |\n"
         "| `SETTLED-RELAP` | `measure_relap_rate` |\n"
     )
 
@@ -404,8 +351,7 @@ _SENSOR_MINTED = "behavioral-sensor tag map"
 _RENDER_PREFIX = (
     "| Tag | Sensor |\n"
     "|---|---|\n"
-    "| (task shape / origin) | `classify_task_shape`, "
-    "`classify_task_origin`, `measure_success_by_origin` |"
+    "| (task shape) | `classify_task_shape` |"
 )
 
 
@@ -543,7 +489,7 @@ Intro prose that is not a table row.
 
 | Tag | Sensor |
 |---|---|
-| (task shape / origin) | `classify_task_shape` |
+| (task shape) | `classify_task_shape` |
 | `SETTLED-RELAP` | `measure_relap_rate` |
 | `PROMOTABLE BACKLOG` | `format_promotable_summary` |
 
@@ -556,7 +502,7 @@ def test_extract_sensor_tag_map_table_slices_the_block() -> None:
     assert extract_sensor_tag_map_table(_TAG_MAP_DOC) == (
         "| Tag | Sensor |\n"
         "|---|---|\n"
-        "| (task shape / origin) | `classify_task_shape` |\n"
+        "| (task shape) | `classify_task_shape` |\n"
         "| `SETTLED-RELAP` | `measure_relap_rate` |\n"
         "| `PROMOTABLE BACKLOG` | `format_promotable_summary` |"
     )

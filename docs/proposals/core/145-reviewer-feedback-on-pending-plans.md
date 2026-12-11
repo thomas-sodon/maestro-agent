@@ -144,7 +144,7 @@ the falsifiability reading in Step 9 once the canary runs. Before opening the
 canary, read the baseline from the production `evolution_plans.jsonl`:
 human-rejection rate over the trailing 30 days, and the share of those
 rejections whose `rejection_reason` names a concrete edit rather than a
-verdict on the idea. `maestro measure-rejection-classes --json` covers the
+verdict on the idea. `maestro plan-validity --json` covers the
 already-shipped / false-premise / not-needed classes and is the existing
 sensor for the rest of the rejection mix.
 

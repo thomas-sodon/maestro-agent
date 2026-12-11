@@ -35,7 +35,6 @@ async def test_submit_for_review_delegates_to_door(self_initiated: bool) -> None
         )
     spy.assert_awaited_once_with(
         engine, plan, self_initiated=self_initiated,
-        exempt_saturation=False,
     )
 
 
@@ -140,6 +139,31 @@ def test_record_obsolete_duplicate_rejects_bad_reason_before_save(
         )
     assert m.get_plan("bad-reason") is None
     assert all(p.plan_id != "bad-reason" for p in m.get_pending_plans())
+
+
+def test_record_obsolete_duplicate_single_write(mem_fs: dict[str, str]) -> None:
+    """A refused submission is born obsolete in one write, no mark_plan_obsolete."""
+    from maestro.planning.plan_status_history import load_plan_status_history
+
+    e, m, _c, j = _make(mem_fs)
+    plan = _plain_plan("single-write")
+    with patch.object(m, "mark_plan_obsolete") as spy:
+        recorded = evolution_submission._record_obsolete_duplicate(
+            e, plan, obsolete_reason="duplicate of q",
+            journal_content="refused as duplicate", triggered_by="dup_guard",
+        )
+    assert recorded is True
+    spy.assert_not_called()
+    stored = m.get_plan("single-write")
+    assert stored is not None
+    assert stored.status == "obsolete"
+    assert stored.refused_at_submission is True
+    assert stored.obsolete_reason == "duplicate of q"
+    rows = load_plan_status_history(m._plan_status_history_path)
+    obsolete_rows = [r for r in rows if r.plan_id == "single-write"]
+    assert len(obsolete_rows) == 1
+    assert obsolete_rows[0].kind == "obsolete"
+    assert "refused as duplicate" in _journal_text(j)
 
 
 def test_bounded_reason_list_under_budget_verbatim() -> None:

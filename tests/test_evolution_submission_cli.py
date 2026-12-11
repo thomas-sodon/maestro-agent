@@ -759,31 +759,19 @@ async def test_learn_from_rejection(mem_fs: dict[str, str]) -> None:
     e, m, c, j = _make(mem_fs)
     plan = _make_rejected_plan()
 
-    update_json = json.dumps({
-        "limitations_known": ["I can be too aggressive in proposals"],
-    })
-
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response=update_json)
         mock_evo_q.return_value = MockQueryResult(response="scope_too_large")
         await e.learn_from_rejection(plan, "Too aggressive")
 
-    mock_cons_q.assert_called_once()
-    prompt = mock_cons_q.call_args.kwargs.get(
-        "prompt", mock_cons_q.call_args[1].get("prompt", ""),
-    )
-    assert "Too aggressive" in prompt
 
     entries = j.read_events_by_type("realization")
     assert len(entries) == 1
     assert "rejected" in entries[0].content.lower()
 
     model = c.load_self_model()
-    assert "I can be too aggressive in proposals" in model.limitations_known
+    assert model.limitations_known == []
 
     # Classifier ran once and the structured record was persisted.
     assert mock_evo_q.call_count == 1
@@ -817,11 +805,8 @@ async def test_learn_from_rejection_classifier_parses(
     plan = _make_rejected_plan(plan_id=f"p_{expected}")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_evo_q.return_value = MockQueryResult(response=response)
         await e.learn_from_rejection(plan, plan.rejection_reason or "")
 
@@ -840,27 +825,19 @@ async def test_learn_from_rejection_classifier_failure_defaults_to_other(
     category: ErrorCategory,
 ) -> None:
     """A *transient* classifier failure must not prevent persistence — the
-    record still lands with ``other`` and a warning is logged, and
-    ``update_self_model`` still runs.
+    record still lands with ``other`` and a warning is logged.
 
     Parameterized over every member of ``TRANSIENT_SDK_CATEGORIES`` so the
     ``other`` fallback stays pinned to exactly that set: a category added to
     the policy without being considered here would show up as a new case,
     and a category removed from it falls to the propagation test below.
     """
-    e, m, c, _j = _make(mem_fs)
+    e, m, _c, _j = _make(mem_fs)
     plan = _make_rejected_plan(plan_id=f"err_{category.value}")
 
-    update_json = json.dumps({
-        "limitations_known": ["I can be too aggressive"],
-    })
-
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q, caplog.at_level("WARNING", logger="maestro"):
-        mock_cons_q.return_value = MockQueryResult(response=update_json)
         mock_evo_q.side_effect = SDKError(
             "transient classifier failure", category=category,
         )
@@ -871,9 +848,6 @@ async def test_learn_from_rejection_classifier_failure_defaults_to_other(
     assert any(
         "Rejection classifier failed" in r.message for r in caplog.records
     )
-    # Self-model update still happened.
-    model = c.load_self_model()
-    assert "I can be too aggressive" in model.limitations_known
 
 
 @pytest.mark.asyncio
@@ -900,11 +874,8 @@ async def test_learn_from_rejection_non_transient_classifier_error_propagates(
     plan = _make_rejected_plan(plan_id=f"hard_{category.value}")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_evo_q.side_effect = SDKError(
             "unrecoverable classifier failure", category=category,
         )
@@ -933,11 +904,8 @@ async def test_learn_from_rejection_bare_timeout_propagates(
     plan = _make_rejected_plan(plan_id="bare_timeout1")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_evo_q.side_effect = TimeoutError("transport timeout")
         with pytest.raises(TimeoutError, match="transport timeout"):
             await e.learn_from_rejection(plan, "Too aggressive")
@@ -964,11 +932,8 @@ async def test_learn_from_rejection_retries_after_non_transient_error(
     plan = _make_rejected_plan(plan_id="retry_after_hard1")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_evo_q.side_effect = SDKError(
             "expired token", category=ErrorCategory.AUTH,
         )
@@ -1013,11 +978,8 @@ async def test_learn_from_rejection_parser_bug_propagates(
     plan = _make_rejected_plan(plan_id="parse_bug1")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_evo_q.return_value = _ExplodingResponse()
         with pytest.raises(AttributeError, match="simulated parser regression"):
             await e.learn_from_rejection(plan, "Too aggressive")
@@ -1032,30 +994,22 @@ async def test_learn_from_rejection_is_idempotent(
     mem_fs: dict[str, str],
 ) -> None:
     """Calling ``learn_from_rejection`` twice for the same plan must produce
-    only one realization journal entry, one ``update_self_model`` SDK call,
-    and one structured record — the second call short-circuits before the
+    only one realization journal entry, one classifier call, and one
+    structured record — the second call short-circuits before the
     classifier runs.
     """
     e, m, _c, j = _make(mem_fs)
     plan = _make_rejected_plan(plan_id="dup1")
 
-    update_json = json.dumps({
-        "limitations_known": ["I can be too aggressive in proposals"],
-    })
-
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response=update_json)
         mock_evo_q.return_value = MockQueryResult(response="duplicate")
         await e.learn_from_rejection(plan, "Too aggressive")
         await e.learn_from_rejection(plan, "Too aggressive")
 
-    # Both update_self_model and the classifier should each be called exactly
-    # once — second invocation short-circuits on the journal guard.
-    assert mock_cons_q.call_count == 1
+    # The classifier runs exactly once — the second invocation
+    # short-circuits on the journal guard.
     assert mock_evo_q.call_count == 1
 
     entries = [
@@ -1087,13 +1041,10 @@ async def test_learn_from_rejection_short_circuits_on_existing_realization(
     )
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q:
         await e.learn_from_rejection(plan, "Too aggressive")
 
-    mock_cons_q.assert_not_called()
     mock_evo_q.assert_not_called()
     entries = [
         ent for ent in j.read_events_by_type("realization")
@@ -1114,20 +1065,17 @@ async def test_learn_from_rejection_session_path_uses_query_on_session(
     e, m, _c, _j = _make(mem_fs)
     plan = _make_rejected_plan(plan_id="sess1")
 
-    update_json = json.dumps({
+    json.dumps({
         "limitations_known": ["scope was too broad"],
     })
 
     fake_session = MagicMock(name="ClaudeSDKClient")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q, patch(
         "maestro.evolution.query_on_session", new_callable=AsyncMock,
     ) as mock_qos:
-        mock_cons_q.return_value = MockQueryResult(response=update_json)
         mock_qos.return_value = MockQueryResult(response="scope_too_large")
         await e.learn_from_rejection(
             plan, "Too aggressive", session=fake_session,
@@ -1139,71 +1087,6 @@ async def test_learn_from_rejection_session_path_uses_query_on_session(
     mock_evo_q.assert_not_called()
     [rec] = m.get_recent_rejections()
     assert rec.rejection_category == "scope_too_large"
-
-
-@pytest.mark.asyncio
-async def test_learn_from_rejection_self_model_session_path(
-    mem_fs: dict[str, str],
-) -> None:
-    """When a *self_model_session* is supplied, the self-model update is
-    dispatched on it and the consciousness one-shot ``query()`` is never
-    awaited — the interprocedural session drop of #3803.
-    """
-    e, _m, _c, _j = _make(mem_fs)
-    plan = _make_rejected_plan(plan_id="sm_sess")
-
-    classifier_session = MagicMock(name="ClassifierSession")
-    self_model_session = MagicMock(name="SelfModelSession")
-
-    with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
-        "maestro.consciousness.query_on_session", new_callable=AsyncMock,
-    ) as mock_cons_qos, patch(
-        "maestro.evolution.query_on_session", new_callable=AsyncMock,
-    ) as mock_qos:
-        mock_cons_qos.return_value = MockQueryResult(response=json.dumps({
-            "limitations_known": ["scope was too broad"],
-        }))
-        mock_qos.return_value = MockQueryResult(response="scope_too_large")
-        await e.learn_from_rejection(
-            plan, "Too aggressive",
-            session=classifier_session,
-            self_model_session=self_model_session,
-        )
-
-    mock_cons_q.assert_not_called()
-    mock_cons_qos.assert_awaited_once()
-    assert mock_cons_qos.call_args.args[0] is self_model_session
-    assert mock_cons_qos.call_args.kwargs["caller"] == "update_self_model"
-    # The classifier keeps its own, separate session.
-    assert mock_qos.call_args.args[0] is classifier_session
-
-
-@pytest.mark.asyncio
-async def test_learn_from_rejection_no_self_model_session_uses_bare_query(
-    mem_fs: dict[str, str],
-) -> None:
-    """Without a *self_model_session* the documented one-shot ``query()``
-    arm of ``update_self_model`` is unchanged (#3803)."""
-    e, _m, _c, _j = _make(mem_fs)
-    plan = _make_rejected_plan(plan_id="sm_bare")
-
-    with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
-        "maestro.consciousness.query_on_session", new_callable=AsyncMock,
-    ) as mock_cons_qos, patch(
-        "maestro.evolution.query", new_callable=AsyncMock,
-    ) as mock_evo_q:
-        mock_cons_q.return_value = MockQueryResult(response=json.dumps({
-            "limitations_known": ["scope was too broad"],
-        }))
-        mock_evo_q.return_value = MockQueryResult(response="scope_too_large")
-        await e.learn_from_rejection(plan, "Too aggressive")
-
-    mock_cons_q.assert_awaited_once()
-    mock_cons_qos.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1232,13 +1115,10 @@ async def test_learn_from_rejection_session_path_classifier_parses(
     fake_session = MagicMock(name="ClaudeSDKClient")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ) as mock_evo_q, patch(
         "maestro.evolution.query_on_session", new_callable=AsyncMock,
     ) as mock_qos:
-        mock_cons_q.return_value = MockQueryResult(response="{}")
         mock_qos.return_value = MockQueryResult(response=response)
         await e.learn_from_rejection(
             plan, plan.rejection_reason or "", session=fake_session,
@@ -1266,20 +1146,17 @@ async def test_learn_from_rejection_session_path_includes_classifier_instruction
     e, _m, _c, _j = _make(mem_fs)
     plan = _make_rejected_plan(plan_id="sess_instr")
 
-    update_json = json.dumps({
+    json.dumps({
         "limitations_known": ["scope was too broad"],
     })
 
     fake_session = MagicMock(name="ClaudeSDKClient")
 
     with patch(
-        "maestro.consciousness.query", new_callable=AsyncMock,
-    ) as mock_cons_q, patch(
         "maestro.evolution.query", new_callable=AsyncMock,
     ), patch(
         "maestro.evolution.query_on_session", new_callable=AsyncMock,
     ) as mock_qos:
-        mock_cons_q.return_value = MockQueryResult(response=update_json)
         mock_qos.return_value = MockQueryResult(response="scope_too_large")
         await e.learn_from_rejection(
             plan, "Too aggressive", session=fake_session,

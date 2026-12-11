@@ -21,7 +21,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from maestro import audit_checks
-from maestro.directive_ledger import DirectiveGrounding, offer_directive
 from maestro.escalation_bridge import UnlandedCureHandoff, deliver_handoff_cfg
 from maestro.frame_discharge import assess_frame_discharge
 from maestro.outcome_authority import (
@@ -125,7 +124,7 @@ def apply_mechanical_outcome_authority(
     The durable JSONL ledger — not a ``logger.warning`` — is deliberate: an
     expected per-remediation divergence stream must not feed the loop's
     warning-saturation hold gate, and the row shape is what ``maestro
-    measure-gate-triggers`` (and the phantom-landing sensor) tallies. Only a
+    measure-gate-triggers`` tallies. Only a
     landing-relevant record (an actual remediation PR) is authored: a
     non-remediation task can never diverge — ``decide_outcome`` returns the
     candidate unchanged when not landing-relevant — so logging its
@@ -234,9 +233,7 @@ def apply_ci_red_read_bind(
     that set so a costume merge claim is neutralised rather than over-claiming
     CAUSED), keeps the outcome
     ``partial``, appends a ``[red-unread]`` note to the uncapped
-    *key_findings*, and offers an open-the-red-gate directive into an EMPTY
-    ``next_task_directive`` slot (never overwriting; routed through the 090
-    dropped-directive ledger like 5c-iii/iv). The ``CI_FAILING`` fact is
+    *key_findings*, and logs one ``fired`` gate-activation row. The ``CI_FAILING`` fact is
     read straight off the host CI rollup (``get_pr_check_conclusion`` →
     ``ci_state_from_conclusion``), NOT the readiness chokepoint, so it never
     triggers the gated readiness snapshot / thread probe; and it is read
@@ -318,7 +315,7 @@ def apply_ci_red_read_bind(
             summary,
             key_findings,
             red_read_outcome,
-            red_read_directive,
+            red_read_fired,
         ) = bind_ci_failing_verdict_to_red_read(
             summary,
             key_findings,
@@ -330,26 +327,13 @@ def apply_ci_red_read_bind(
             protected_note=remediation_note,
         )
         outcome = cast("TaskOutcome", red_read_outcome)
-        if red_read_directive is not None:
-            model = agent.consciousness.load_self_model()
-            offered = offer_directive(
-                model,
-                red_read_directive,
-                source="bind_ci_failing_verdict_to_red_read",
-                grounding=DirectiveGrounding(
-                    pr_numbers=(remediation_pr_num,),
-                ),
-                backend=agent.dropped_directives,
-                enabled=agent.config.dropped_directive_replay_enabled,
-            )
+        if red_read_fired:
             audit_checks.log_gate_activation(
                 agent.gate_activations,
                 gate="bind_ci_failing_verdict_to_red_read",
-                action="directive_set" if offered else "dropped",
+                action="fired",
                 detail=f"pr=#{remediation_pr_num}",
             )
-            if offered:
-                agent.consciousness.save_self_model(model)
     return summary, key_findings, outcome
 
 
@@ -478,8 +462,8 @@ def apply_remediation_narration_framing(
 
     ``# 5c.`` then frames a remediation the stamp gate downgraded: it
     prepends the host verdict to both the summary and the distilled findings
-    so prior-task context injection and ``format_known_state_summary``
-    report "awaiting tend push" rather than "delivered" (#2457). Summary
+    so the recorded task reports "awaiting tend push" rather than
+    "delivered" (#2457). Summary
     keeps its 500-char cap.
 
     The two live in one method because their **order is load-bearing**: the

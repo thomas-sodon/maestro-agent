@@ -28,13 +28,13 @@ Lives in `maestro/dashboard/auth.py`. Double-submit pattern:
 Lives in `maestro/dashboard/ratelimit.py`, reusing the same `SlidingWindowLimiter` primitive as the public API. Two independent per-IP budgets (sliding 60 s window, `Retry-After` on 429):
 
 - `POST /login` — brute-force guard; failed attempts count.
-- `POST /api/{plans,publications}/{id}/{approve,reject}` — caps how fast the human-approval surface can be flipped.
+- `POST /api/plans/{id}/{approve,reject}` — caps how fast the human-approval surface can be flipped.
 
 Client IP resolution goes through `resolve_client_ip()` (see below) — `X-Real-IP` only when trusted, never `X-Forwarded-For`.
 
 ## Strict Request Schemas (proposal 022)
 
-`maestro/dashboard/routes.py` validates mutation bodies with Pydantic models carrying `model_config = ConfigDict(extra="forbid")`, so unknown fields and wrong types are refused instead of being silently dropped or coerced. Plan approve takes a `PlanApproveBody` (`content_hash` required); FastAPI validates it at parameter binding, so a missing hash or an extra field is a 422. Plan reject takes a `PlanRejectBody` (`content_hash` required, `reason` optional), validated inside the route, so an invalid body is a 400. `RejectRequest` covers publication reject, and `MessageRequest` covers `POST /api/messages`; both are 400s on an invalid body. The `message_max_length` clamp and blank-reason fallback are preserved. Publication approve is the only approve endpoint that takes no body. A stale `content_hash` on plan approve or reject returns 409; the authoritative check is `update_plan_status`'s `expect_content_hash`, evaluated under the plan `file_lock` (proposal 021).
+`maestro/dashboard/routes.py` validates mutation bodies with Pydantic models carrying `model_config = ConfigDict(extra="forbid")`, so unknown fields and wrong types are refused instead of being silently dropped or coerced. Plan approve takes a `PlanApproveBody` (`content_hash` required); FastAPI validates it at parameter binding, so a missing hash or an extra field is a 422. Plan reject takes a `PlanRejectBody` (`content_hash` required, `reason` optional), validated inside the route, so an invalid body is a 400. `MessageRequest` covers `POST /api/messages`; it is a 400 on an invalid body. The `message_max_length` clamp is preserved. Every approve endpoint takes a body. A stale `content_hash` on plan approve or reject returns 409; the authoritative check is `update_plan_status`'s `expect_content_hash`, evaluated under the plan `file_lock` (proposal 021).
 
 ## `PublicApiMiddleware`
 
@@ -112,7 +112,7 @@ Narrowing the handler is not an improvement to chase: the contract genuinely cov
 
 ## Response Schemas
 
-Response schemas live in `maestro/dashboard/public_schemas.py` as TypedDicts. `public_identity()` constructs a `PublicIdentityResponse`, and a test asserts `set(handler.keys()) == set(TypedDict.__annotations__)` so adding a new key without widening the schema fails the test.
+Response schemas live in `maestro/dashboard/public_schemas.py` as TypedDicts. `public_identity()` constructs a `PublicIdentityResponse`, and a test asserts `set(handler.keys()) == set(TypedDict.__annotations__)` so adding a new key without widening the schema fails the test. `PublicIdentityResponse` carries only `framing` (`PUBLIC_FRAMING`) plus the mechanical `awakened_at`, `evolution_count` and `current_phase` — no `SelfModel` prose — pinned by `tests/test_public_framing_frozen.py`.
 
 ## Bind Address
 
@@ -128,4 +128,4 @@ Response schemas live in `maestro/dashboard/public_schemas.py` as TypedDicts. `p
 | `[dashboard] security_headers_enabled` | `true` | Master gate for `SecurityHeadersMiddleware` |
 | `[dashboard] trust_forwarded_for` | `false` | Read `X-Real-IP` (set by nginx) in `resolve_client_ip()` |
 | `[dashboard] login_rate_limit_per_minute` | 10/min | Per-IP `POST /login` budget (brute-force guard) |
-| `[dashboard] approval_rate_limit_per_minute` | 30/min | Per-IP plan/publication approve+reject budget |
+| `[dashboard] approval_rate_limit_per_minute` | 30/min | Per-IP plan approve+reject budget |

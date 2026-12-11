@@ -304,19 +304,20 @@ async def test_approval_posts_beyond_limit_get_429(mem_fs: dict[str, str]) -> No
     assert int(r2.headers["Retry-After"]) >= 1
 
 
-@pytest.mark.asyncio
-async def test_publication_approvals_share_the_approval_bucket(
-    mem_fs: dict[str, str],
-) -> None:
-    app = _make_app(mem_fs, approval_rate_limit_per_minute=1)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        r1 = await client.post("/api/publications/p-x/approve", headers=_BEARER)
-        r2 = await client.post(
-            "/api/publications/p-y/reject", headers=_BEARER, json={"reason": "no"},
-        )
-    assert r1.status_code == 404
-    assert r2.status_code == 429
+@pytest.mark.parametrize(
+    ("path", "matched"),
+    [
+        ("/api/plans/p1/approve", True),
+        ("/api/plans/p1/reject", True),
+        ("/api/publications/p1/approve", False),
+        ("/api/publications/p1/reject", False),
+        ("/api/plans/p1/feedback", False),
+    ],
+)
+def test_approval_path_re_matches_plan_decisions_only(path: str, matched: bool) -> None:
+    from maestro.dashboard.ratelimit import _APPROVAL_PATH_RE
 
+    assert (_APPROVAL_PATH_RE.match(path) is not None) is matched
 
 
 @pytest.mark.asyncio

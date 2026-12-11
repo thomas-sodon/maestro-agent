@@ -126,6 +126,95 @@ async def test_send_message_to_thomas_delivery_failure() -> None:
     mock_store.save_message.assert_called_once()
 
 
+def _plan_ref_marker() -> str:
+    from maestro.plan_feedback import format_plan_ref_marker
+
+    return format_plan_ref_marker("abc123", "deadbeef" * 8)
+
+
+def _review_body_from_composer() -> str:
+    """The genuine review body the sole plan composer produces (#4759)."""
+    from maestro.plan_review_message import compose_review_message
+
+    return compose_review_message(EvolutionPlan(
+        plan_id="p4759", title="Add feature X",
+        category="capability", rationale="Needed for autonomy",
+        proposed_changes=["change.py"], files_affected=["change.py"],
+        expected_impact="medium", priority="capability",
+        acceptance_criteria=["X works"],
+        status="pending_review",
+    ))
+
+
+_PLAN_REVIEW_COSTUMES = [
+    pytest.param(
+        lambda: (
+            "\U0001f4cb Evolution proposal for approval — X\n"
+            "WHY: the journal is noisy\n"
+            "CHANGE: trim it\n"
+            "ACCEPTANCE CRITERIA: quieter journal"
+        ),
+        id="approval-request-costume",
+    ),
+    pytest.param(
+        lambda: f"New Evolution Plan {_plan_ref_marker()}: t",
+        id="composer-heading-with-marker",
+    ),
+    pytest.param(
+        lambda: (
+            "Status update\nline two\nline three\nline four\n"
+            f"see {_plan_ref_marker()} for details"
+        ),
+        id="marker-past-scan-window",
+    ),
+    pytest.param(
+        lambda: (
+            "I drafted a change.\n\n"
+            "Review on dashboard or use the buttons below."
+        ),
+        id="composer-closing-line",
+    ),
+    pytest.param(_review_body_from_composer, id="composer-round-trip"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("costume", _PLAN_REVIEW_COSTUMES)
+async def test_send_message_to_thomas_refuses_plan_review_costume(
+    costume: Any,
+) -> None:
+    """A task message mimicking plan-review framing is refused before it is
+    saved or delivered: ``notify_plan_for_review`` is the sole producer of a
+    plan-review notice, and a task cannot file an evolution plan (#4759)."""
+    text = costume()
+    notifier = _TrackingNotifier()
+    mock_store = MagicMock()
+    send_tool = _find_tool(_capture_tools(notifier, mock_store), "send")
+
+    with pytest.raises(ValueError) as excinfo:
+        await send_tool.handler({"message": text})
+
+    refusal = str(excinfo.value).lower()
+    assert "plan notifier" in refusal
+    assert "evolve" in refusal
+    mock_store.save_message.assert_not_called()
+    assert notifier.messages == []
+
+
+@pytest.mark.asyncio
+async def test_send_message_to_thomas_allows_plain_plan_mention() -> None:
+    """Plain prose naming a plan or an issue is still delivered (#4759)."""
+    text = "I found a bug; I'd suggest an issue for the evolve phase to plan"
+    notifier = _TrackingNotifier()
+    mock_store = MagicMock()
+    send_tool = _find_tool(_capture_tools(notifier, mock_store), "send")
+
+    await send_tool.handler({"message": text})
+
+    mock_store.save_message.assert_called_once()
+    assert len(notifier.messages) == 1
+
+
 # ---------------------------------------------------------------------------
 # read_messages_from_thomas
 # ---------------------------------------------------------------------------
@@ -161,7 +250,6 @@ async def test_read_messages_returns_unread() -> None:
     assert "[Instruction @ 2026-04-01T00:00:00]" in result["text"]
     assert "[Answer @ 2026-04-01T00:01:00]" in result["text"]
     mock_store.mark_read_many.assert_not_called()
-    mock_store.mark_read.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -456,7 +544,7 @@ def test_create_journal_server_returns_server() -> None:
 # ===========================================================================
 
 
-def _make_self_awareness_tools(conscious_episodes=None):  # type: ignore[no-untyped-def]
+def _make_self_awareness_tools():  # type: ignore[no-untyped-def]
     mock_consciousness = MagicMock()
     mock_consciousness.load_self_model.return_value = SelfModel(
         identity_statements=["I am Maestro"],
@@ -466,51 +554,8 @@ def _make_self_awareness_tools(conscious_episodes=None):  # type: ignore[no-unty
 
     tools = _capture_server_tools(
         create_self_awareness_server, mock_consciousness,
-        conscious_episodes,
     )
     return tools, mock_consciousness
-
-
-def _conscious_item(**overrides: Any):  # type: ignore[no-untyped-def]
-    """Build one real WorkspaceItem for the conscious-moment handler tests."""
-    from maestro.conscious_workspace import build_workspace_item
-
-    kw: dict[str, Any] = dict(
-        item_id="i1", source_kind="audit_finding", source_ref="ref",
-        observed_at="2026-01-01T00:00:00+00:00",
-        trust="mechanical_observation", confidence=0.5, expires_at=None,
-        summary="a bounded summary",
-    )
-    kw.update(overrides)
-    return build_workspace_item(**kw)
-
-
-def _conscious_episode(items):  # type: ignore[no-untyped-def]
-    """Wrap *items* in a real ConsciousEpisode (no MagicMock in the record path)."""
-    from maestro.conscious_workspace import (
-        MAX_MOMENT_CHARS,
-        MAX_MOMENT_ITEMS,
-        AttentionSchema,
-        ConsciousEpisode,
-        ConsciousMoment,
-    )
-
-    schema = AttentionSchema(
-        focus="deliver PR #42", uncertainty=0.3, capacity_used=len(items),
-        omitted_count=0, permission_summary="read-only",
-        blind_spots=("no audit snapshot",),
-    )
-    moment = ConsciousMoment(
-        moment_id="cm-1", predecessor_id=None, continuity="genesis",
-        assembled_at="2026-01-01T00:00:00+00:00", policy_version="v1",
-        items=tuple(items), excluded=(), schema=schema,
-        candidate_hash="ch", selection_hash="sh",
-        max_items=MAX_MOMENT_ITEMS, max_chars=MAX_MOMENT_CHARS,
-    )
-    return ConsciousEpisode(
-        moment=moment, receipts=(), cited_task_ids=(), cited_plan_ids=(),
-        recorded_at="2026-01-01T00:00:00+00:00",
-    )
 
 
 @pytest.mark.asyncio
@@ -531,116 +576,10 @@ def test_create_self_awareness_server_returns_server() -> None:
     assert result == "mock"
     kwargs = mock_create.call_args.kwargs
     assert kwargs["name"] == "self_awareness"
-    assert len(kwargs["tools"]) == 3
+    assert len(kwargs["tools"]) == 1
 
 
 # --- conscious-workspace inspection tools (proposal 130, step 8) ------------
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_moment_not_configured() -> None:
-    """With no backend wired, the moment tool reports the workspace is off."""
-    tools, _ = _make_self_awareness_tools()  # conscious_episodes=None
-    read_tool = _find_tool(tools, "read_conscious_moment")
-    result = await read_tool.handler({})
-    assert result["text"] == "Conscious workspace is not configured."
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_access_profile_not_configured() -> None:
-    tools, _ = _make_self_awareness_tools()
-    profile_tool = _find_tool(tools, "read_conscious_access_profile")
-    result = await profile_tool.handler({})
-    assert result["text"] == "Conscious workspace is not configured."
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_moment_empty_ledger() -> None:
-    """A configured but empty ledger returns the not-recorded message."""
-    backend = MagicMock()
-    backend.read_recent.return_value = []
-    tools, _ = _make_self_awareness_tools(backend)
-    read_tool = _find_tool(tools, "read_conscious_moment")
-    result = await read_tool.handler({})
-    assert result["text"] == "No conscious moment has been recorded yet."
-    backend.read_recent.assert_called_once_with(1)
-    backend.append.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_access_profile_empty_ledger() -> None:
-    backend = MagicMock()
-    backend.read_recent.return_value = []
-    tools, _ = _make_self_awareness_tools(backend)
-    profile_tool = _find_tool(tools, "read_conscious_access_profile")
-    result = await profile_tool.handler({})
-    assert result["text"] == "No conscious moment has been recorded yet."
-    backend.read_recent.assert_called_once_with(1)
-    backend.append.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_moment_renders_visible_item_and_focus() -> None:
-    backend = MagicMock()
-    backend.read_recent.return_value = [
-        _conscious_episode([_conscious_item(item_id="visible-1")]),
-    ]
-    tools, _ = _make_self_awareness_tools(backend)
-    read_tool = _find_tool(tools, "read_conscious_moment")
-    result = await read_tool.handler({})
-    assert "visible-1" in result["text"]
-    assert "deliver PR #42" in result["text"]
-    # The read-only surface labels itself honestly as self-inspection rather than
-    # claiming a single broadcast consumer (it may be hosted by the task-execution
-    # or the grounded-contemplation session).
-    assert "self_inspection" in result["text"]
-    assert "task_execution" not in result["text"]
-    backend.read_recent.assert_called_once_with(1)
-    backend.append.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_moment_withholds_untrusted_external_item() -> None:
-    """An untrusted-external item is absent from the block and counted withheld."""
-    backend = MagicMock()
-    backend.read_recent.return_value = [
-        _conscious_episode(
-            [
-                _conscious_item(item_id="trusted-1"),
-                _conscious_item(item_id="untrusted-1", trust="untrusted_external"),
-            ],
-        ),
-    ]
-    tools, _ = _make_self_awareness_tools(backend)
-    read_tool = _find_tool(tools, "read_conscious_moment")
-    result = await read_tool.handler({})
-    assert "trusted-1" in result["text"]
-    assert "untrusted-1" not in result["text"]
-    assert "Withheld from this consumer: 1 item(s)" in result["text"]
-
-
-@pytest.mark.asyncio
-async def test_read_conscious_access_profile_carries_counts_no_summary() -> None:
-    backend = MagicMock()
-    backend.read_recent.return_value = [
-        _conscious_episode(
-            [_conscious_item(item_id="i-secret", summary="LEAK ME")],
-        ),
-    ]
-    tools, _ = _make_self_awareness_tools(backend)
-    profile_tool = _find_tool(tools, "read_conscious_access_profile")
-    result = await profile_tool.handler({})
-    payload = json.loads(result["text"])
-    assert "excluded_counts" in payload
-    assert payload["blind_spots"] == ["no audit snapshot"]
-    assert payload["withheld_from_consumer"] == 0
-    assert payload["visible_item_count"] == 1
-    # The profile names its own read-only surface, not a broadcast consumer.
-    assert payload["consumer"] == "self_inspection"
-    assert "LEAK ME" not in result["text"]
-    assert "i-secret" not in result["text"]
-    backend.read_recent.assert_called_once_with(1)
-    backend.append.assert_not_called()
 
 
 # ===========================================================================
@@ -1946,3 +1885,30 @@ async def test_read_journal_small_entries_no_notice() -> None:
     assert text.split("\n\n---\n\n")[0] == (
         "[2026-01-01T00:00:00 | reflection]\nshort-0"
     )
+
+
+@pytest.mark.asyncio
+async def test_send_message_to_thomas_threads_reply_to_from_provider() -> None:
+    """A reply_to provider is read at send time and stamped on the message."""
+    from maestro.tools import messaging_tools
+
+    current: list[str | None] = ["m1"]
+    mock_store = MagicMock()
+    tools = messaging_tools(
+        _TrackingNotifier(), mock_store, reply_to=lambda: current[0],
+    )
+    send_tool = _find_tool(tools, "send")
+    await send_tool.handler({"message": "first"})
+    current[0] = None
+    await send_tool.handler({"message": "second"})
+    saved = [c[0][0] for c in mock_store.save_message.call_args_list]
+    assert saved[0].reply_to == "m1"
+    assert saved[1].reply_to is None
+
+
+@pytest.mark.asyncio
+async def test_send_message_to_thomas_unthreaded_without_provider() -> None:
+    mock_store = MagicMock()
+    tools = _capture_tools(_TrackingNotifier(), mock_store)
+    await _find_tool(tools, "send").handler({"message": "hi"})
+    assert mock_store.save_message.call_args[0][0].reply_to is None

@@ -1,0 +1,14 @@
+{
+  "id": "S1_propose_plan_shape",
+  "tier": "S",
+  "caller": "propose_plan",
+  "k": 1,
+  "need": 1,
+  "max_usd": 3.0,
+  "input": {
+    "issue_number": 9001,
+    "title": "maestro:capability — transcript sidecar lacks a call-duration field",
+    "body": "The SDK transcript sidecar header does not record how long the call took, so a reader cannot tie a slow call to its phase without the .log file."
+  },
+  "oracles": ["plan_parses", "acceptance_criteria_count", "plan_scope", "sidecar_system_sha256", "objective_only_framing"]
+}

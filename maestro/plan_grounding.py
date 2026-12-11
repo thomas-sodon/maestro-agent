@@ -114,7 +114,7 @@ def _has_definition(text: str, symbol: str) -> bool:
 
     Matches only anchored definition shapes — ``def`` / ``async def`` / ``class``
     ``<symbol>``, a module-level ``<symbol> =`` / ``<symbol>:`` assignment, or a
-    ``GATE_CHAIN`` registration ``name="<symbol>"`` or the module-level gate-name
+    gate registration ``name="<symbol>"`` or the module-level gate-name
     constant it may register through (``_X_GATE = "<symbol>"``) — so a bare
     mention of the name in a comment or string never false-fires. *symbol* is regex-escaped, so a name
     containing regex metacharacters is matched literally. Pure, no I/O.
@@ -124,7 +124,7 @@ def _has_definition(text: str, symbol: str) -> bool:
         rf"^[ \t]*(?:async[ \t]+)?def[ \t]+{name}\b",  # def / async def <symbol>
         rf"^[ \t]*class[ \t]+{name}\b",  # class <symbol>
         rf"^{name}[ \t]*[:=]",  # module-level <symbol> = / <symbol>: ...
-        rf"""\bname[ \t]*=[ \t]*["']{name}["']""",  # GATE_CHAIN name="<symbol>"
+        rf"""\bname[ \t]*=[ \t]*["']{name}["']""",  # gate registration name="<symbol>"
         rf"""^\w+_GATE[ \t]*(?::[^=\n]*)?=[ \t]*["']{name}["']""",  # _X_GATE = "<symbol>"
     )
     return any(re.search(pattern, text, re.MULTILINE) for pattern in patterns)

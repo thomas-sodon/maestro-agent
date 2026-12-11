@@ -1,20 +1,20 @@
-"""Secret scanning and content scrubbing for the publication pipeline.
+"""Secret scanning and inline content scrubbing.
 
 The scanner has two distinct responsibilities applied in sequence:
 
 * **Hard-block detection**: matches against a frozen tuple of regex patterns
-  for credentials whose presence forbids publication entirely (API keys,
+  for credentials whose presence must block outward text entirely (API keys,
   PATs, AWS access keys, private keys, keyword-proximate base64 runs).
   Findings are reported but the scrubbed content is unchanged.
 * **Inline redaction**: matches against a separate frozen tuple of regex
-  patterns for content that is safe to publish in scrubbed form
+  patterns for content that is safe to surface in scrubbed form
   (developer-machine paths, owner email/host, internal product naming).
   Each match is replaced inline in the returned ``scrubbed_content``.
 
 The narrative redactions (``maestro``, ``self-evolving``,
-``autonomous AI agent``) are **publication-specific** — they exist to mask
-the project's internal naming when artifacts are surfaced as public
-GitHub repos. Do not reuse this module as a general-purpose log scrubber.
+``autonomous AI agent``) mask the project's internal naming in
+:func:`scan_contents` output only. Do not reuse them as a general-purpose
+log scrubber.
 
 That prohibition covers the *narrative* redactions only. The
 credential-material redactor :func:`redact_credentials` is deliberately
@@ -22,20 +22,12 @@ general — it applies the hard-block credential regexes plus
 :data:`CREDENTIAL_LOG_PATTERNS` and nothing else, so log-shaped text
 (CI run logs, subprocess stderr) can be scrubbed of tokens before it
 reaches an artifact, a prompt, or the journal.
-
-This module ships in proposal 030 as infrastructure only. Phase 030 has no
-call sites; proposals 031 and 032 will consume it.
 """
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
-
-logger = logging.getLogger("maestro")
-
 
 # ---------------------------------------------------------------------------
 # Hard-block patterns
@@ -143,7 +135,7 @@ def redact_credentials(text: str) -> str:
     :data:`CREDENTIAL_LOG_PATTERNS`, so a leaked token in log-shaped text
     (a CI run log, subprocess stderr) never reaches an artifact, a prompt,
     or the journal. Pure, and deliberately *not* a narrative redactor —
-    :data:`REDACT_PATTERNS` stays publication-only.
+    :data:`REDACT_PATTERNS` stays confined to :func:`scan_contents`.
     """
     for _kind, pattern in HARD_BLOCK_PATTERNS:
         text = pattern.sub("<redacted>", text)
@@ -229,31 +221,3 @@ def scan_contents(text: str) -> ScanResult:
         redact_findings=redact_findings,
         scrubbed_content=scrubbed,
     )
-
-
-def scrub_readme(readme: str) -> ScanResult:
-    """Alias for :func:`scan_contents` used by README-publication call sites.
-
-    Distinct symbol so future README-specific behaviour (e.g. extra
-    front-matter scrubbing) can land here without touching the generic
-    :func:`scan_contents` consumers.
-    """
-    return scan_contents(readme)
-
-
-def scrub_file(path: Path) -> ScanResult:
-    """Read *path* as UTF-8 and scan it.
-
-    Binary files (those that cannot be decoded as UTF-8) yield an empty
-    :class:`ScanResult` and a logged warning rather than raising — the
-    publication pipeline treats unscanable binaries as non-publishable
-    elsewhere. All other I/O errors — notably :class:`FileNotFoundError`
-    and :class:`PermissionError` — propagate so real bugs surface;
-    callers must guard the missing-path case themselves.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        logger.warning("Skipping non-UTF-8 file in scrub_file: %s", path)
-        return ScanResult()
-    return scan_contents(text)

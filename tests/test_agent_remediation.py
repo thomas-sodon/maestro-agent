@@ -18,13 +18,13 @@ import pytest
 from maestro.agent import (
     MaestroAgent,
 )
-from maestro.consciousness import PendingPRRequest
 from maestro.escalation_bridge import has_standdown
 from maestro.loop.pr_remediation import (
     STALLED_REMEDIATION_LAP_CAP,
     PrRemediationController,
     _pending_request_references_pr,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.memory import EvolutionPlan, TaskRecord
 from maestro.pr_facts import MergeTruth, PRReadiness, Salvage, select_live_plans
 from maestro.pr_remediation_state import PrRemediationState
@@ -47,6 +47,7 @@ from maestro.remediation_tracker import (
 from maestro.vcs import PrMergeState, VCSError
 from tests.conftest import MockQueryResult
 from tests.test_agent import _STALL_BASE, _remediation_lap, _stall_rev_parse
+from tests.test_loop_state_helpers import save_loop_state
 
 
 def _readiness(pr_number: int) -> PRReadiness:
@@ -1068,9 +1069,9 @@ async def test_mechanical_standdown_fires_skips_llm_session(
         directive="Remediate PR #2819: address comments",
         pr_branch="maestro/evolve/ep2819",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent.run = AsyncMock()  # type: ignore[method-assign]
     # Guard: the dequeue gates must never run — the mechanical actuator returns
     # before the normal remediation route is even considered.
@@ -1094,7 +1095,7 @@ async def test_mechanical_standdown_fires_skips_llm_session(
     assert "[stood-down]" in latest.result_summary
     assert latest.pr_head_sha == _STANDDOWN_SHA
     # The entry was consumed (popped) by the disposal.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -1133,16 +1134,16 @@ def test_mechanical_standdown_declines_settled_pr(
         directive=f"Remediate PR #{pr_num}: address comments",
         pr_branch=f"maestro/evolve/ep{pr_num}",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     tasks_before = len(agent.memory.get_recent_tasks(30))
 
     assert agent._dispose_mechanical_standdown(model) is False
 
     assert find_stand_down(pr_num, _STANDDOWN_SHA, agent.stand_down_verdicts) is None
     assert len(agent.memory.get_recent_tasks(30)) == tasks_before
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == [entry]
 
 
@@ -1180,9 +1181,9 @@ async def test_mechanical_standdown_none_runs_llm_session(
         directive="Remediate PR #2820: resolve conflict",
         pr_branch="maestro/evolve/ep2820",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._pr_remediation.dequeue_gates = AsyncMock(  # type: ignore[method-assign]
         return_value=False,
     )
@@ -1212,9 +1213,9 @@ async def test_mechanical_standdown_new_head_sha_auto_releases(
         directive="Remediate PR #2819: address comments",
         pr_branch="maestro/evolve/ep2819",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
     agent._pr_remediation.dequeue_gates = AsyncMock(  # type: ignore[method-assign]
         return_value=False,
     )
@@ -1230,7 +1231,7 @@ async def test_mechanical_standdown_new_head_sha_auto_releases(
     # No stand-down verdict authored at the advanced head.
     assert find_stand_down(2819, "c" * 40, agent.stand_down_verdicts) is None
     # Entry consumed on the normal route.
-    after = agent.consciousness.load_self_model()
+    after = agent.loop_state.load()
     assert after.pending_pr_requests == []
 
 
@@ -1273,15 +1274,15 @@ async def test_mechanical_standdown_fires_without_lap_marker(
         directive="Remediate PR #2819: address comments",
         pr_branch="maestro/evolve/ep2819",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     assert disposed is True
     # The entry was popped and exactly one verdict landed on the keyed ledger.
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     verdict = find_stand_down(2819, _STANDDOWN_SHA, agent.stand_down_verdicts)
     assert verdict is not None
     ledger = agent.config.memory_dir / "stand_down_verdicts.jsonl"
@@ -1329,15 +1330,15 @@ async def test_mechanical_standdown_write_survives_read_release(
         directive="Remediate PR #2822: address comments",
         pr_branch="maestro/evolve/ep2822",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     # Write side unchanged by the flag: the verdict landed and the entry popped.
     assert disposed is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     assert find_stand_down(2822, _STANDDOWN_SHA, agent.stand_down_verdicts) is not None
 
     # Read side released: the same verdict no longer evicts an AWAITING_PUSH pop.
@@ -1371,9 +1372,9 @@ def test_mechanical_standdown_no_marker_owned_observation_salvage_vetoes(
         directive="Remediate PR #2820: address comments",
         pr_branch="maestro/evolve/ep2820",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -1397,9 +1398,9 @@ def test_mechanical_standdown_no_marker_unknown_observation_refuses(
         directive="Remediate PR #2821: address comments",
         pr_branch="maestro/evolve/ep2821",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -1437,9 +1438,9 @@ def test_mechanical_standdown_verdict_none_on_live_unresolved_thread(
         directive="Remediate PR #2824: address comments",
         pr_branch="maestro/evolve/ep2824",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -1464,9 +1465,9 @@ def test_mechanical_standdown_no_marker_below_cap_skips_observation(
         directive="Remediate PR #2822: address comments",
         pr_branch="maestro/evolve/ep2822",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -1489,9 +1490,9 @@ def test_mechanical_standdown_no_marker_unserviced_thread_skips_observation(
         directive="Remediate PR #2823: unresolved AI bug review threads remain",
         pr_branch="maestro/evolve/ep2823",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
@@ -1522,9 +1523,9 @@ def test_mechanical_standdown_none_on_reply_completion_directive(
         ),
         pr_branch="maestro/evolve/ep2893",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     assert agent._mechanical_standdown_verdict(entry) is None
     assert agent._dispose_mechanical_standdown(model) is False
@@ -1788,9 +1789,9 @@ async def test_chosen_standdown_refused_while_user_request_names_pr(
     agent._assess_pr_salvage = MagicMock(  # type: ignore[method-assign]
         return_value=Salvage.DISENGAGE_PERMITTED,
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2910 is still broken — please fix"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     with caplog.at_level(logging.WARNING, logger="maestro"):
         await agent._record_remediation_outcome(
@@ -1821,9 +1822,9 @@ async def test_chosen_standdown_persists_when_user_request_names_other_pr(
     agent.config.salvage_before_disengage_enabled = False
     agent._vcs.rev_parse.return_value = _STANDDOWN_SHA
     agent._fetch_origin_for_merge_truth = MagicMock()  # type: ignore[method-assign]
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #9999 is unrelated"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     await agent._record_remediation_outcome(
         goal="Remediate PR #2911: address comments",
@@ -1849,9 +1850,9 @@ async def test_chosen_standdown_user_request_flag_off_writes(
     agent.config.user_request_blocks_standdown_enabled = False
     agent._vcs.rev_parse.return_value = _STANDDOWN_SHA
     agent._fetch_origin_for_merge_truth = MagicMock()  # type: ignore[method-assign]
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2912 is still broken"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     await agent._record_remediation_outcome(
         goal="Remediate PR #2912: address comments",
@@ -1888,9 +1889,9 @@ async def test_chosen_standdown_refused_with_both_salvage_and_user_request(
     agent._pr_disposability = MagicMock(  # type: ignore[method-assign]
         return_value=False,
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_user_requests = ["PR #2913 is still broken — please fix"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     with caplog.at_level(logging.WARNING, logger="maestro"):
         await agent._record_remediation_outcome(
@@ -1934,7 +1935,7 @@ def test_mechanical_standdown_vetoed_by_user_request(
         directive="Remediate PR #2819: address comments",
         pr_branch="maestro/evolve/ep2819",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
     model.pending_user_requests = ["PR #2819 is still broken"]
 
@@ -1969,15 +1970,15 @@ def test_mechanical_standdown_user_request_flag_off_fires(
         directive="Remediate PR #2819: address comments",
         pr_branch="maestro/evolve/ep2819",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
     model.pending_user_requests = ["PR #2819 is still broken"]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     assert disposed is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     verdict = find_stand_down(2819, _STANDDOWN_SHA, agent.stand_down_verdicts)
     assert verdict is not None
     assert verdict.pr == 2819
@@ -2181,9 +2182,9 @@ def test_mechanical_standdown_refused_while_salvageable(
         directive="Remediate PR #2943: address comments",
         pr_branch="maestro/evolve/ep2943",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     with caplog.at_level(logging.WARNING, logger="maestro"):
         disposed = agent._dispose_mechanical_standdown(model)
@@ -2216,14 +2217,14 @@ def test_mechanical_standdown_fires_when_disengage_permitted(
         directive="Remediate PR #2944: address comments",
         pr_branch="maestro/evolve/ep2944",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     assert disposed is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     verdict = find_stand_down(2944, _STANDDOWN_SHA, agent.stand_down_verdicts)
     assert verdict is not None
     assert verdict.pr == 2944
@@ -2246,14 +2247,14 @@ def test_mechanical_standdown_salvage_flag_off_skips_probe(
         directive="Remediate PR #2945: address comments",
         pr_branch="maestro/evolve/ep2945",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     assert disposed is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     agent._assess_pr_salvage.assert_not_called()
 
 
@@ -2275,9 +2276,9 @@ def test_mechanical_standdown_owned_conflicting_salvage_veto(
         directive="Remediate PR #2947: address comments",
         pr_branch="maestro/evolve/ep2947",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     with caplog.at_level(logging.WARNING, logger="maestro"):
         disposed = agent._dispose_mechanical_standdown(model)
@@ -2313,14 +2314,14 @@ def test_mechanical_standdown_owned_conflicting_disposable_stands_down(
         directive="Remediate PR #2948: address comments",
         pr_branch="maestro/evolve/ep2948",
     )
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     disposed = agent._dispose_mechanical_standdown(model)
 
     assert disposed is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == []
+    assert agent.loop_state.load().pending_pr_requests == []
     verdict = find_stand_down(2948, _STANDDOWN_SHA, agent.stand_down_verdicts)
     assert verdict is not None
     assert verdict.pr == 2948
@@ -2406,9 +2407,8 @@ async def test_audit_orphaned_cure_salvage_flag_off_retires(
         return_value=Salvage.SALVAGE_AND_LAND,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2436,9 +2436,8 @@ async def test_audit_orphaned_cure_salvage_and_land_skips_retire(
         return_value=Salvage.SALVAGE_AND_LAND,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2466,9 +2465,8 @@ async def test_audit_orphaned_cure_disengage_permitted_retires(
         return_value=Salvage.DISENGAGE_PERMITTED,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2493,9 +2491,8 @@ async def test_audit_orphaned_cure_pr_absent_from_snapshot_retires(
         return_value=Salvage.SALVAGE_AND_LAND,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2529,9 +2526,8 @@ async def test_audit_orphaned_cure_listing_failure_vetoes_retire(
     )
 
     agent._current_task_focus()
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2589,9 +2585,8 @@ async def test_audit_orphaned_cure_salvage_flag_on_no_pr_url_permits(
         return_value=Salvage.SALVAGE_AND_LAND,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2616,9 +2611,8 @@ async def test_audit_orphaned_cure_salvage_flag_on_unparseable_pr_url_permits(
         return_value=Salvage.SALVAGE_AND_LAND,
     )
 
-    with patch("maestro.audit_checks.run_all_checks", return_value=[]):
-        agent.config.audit_impact_review_enabled = False
-        await agent._audit_self_model(iteration=40)
+    agent.config.audit_impact_review_enabled = False
+    await agent._audit_self_model(iteration=40)
 
     reloaded = agent.memory.get_plan("ep_cure")
     assert reloaded is not None
@@ -2639,7 +2633,6 @@ async def test_audit_owned_act_drought_salvage_flag_off_passes_none(
     assert agent.config.salvage_before_disengage_enabled is False
 
     with (
-        patch("maestro.audit_checks.run_all_checks", return_value=[]),
         patch(
             "maestro.audit_checks.check_owned_act_drought", return_value=[],
         ) as mock_check,
@@ -2672,7 +2665,6 @@ async def test_audit_owned_act_drought_salvage_flag_on_supplies_closure(
     )
 
     with (
-        patch("maestro.audit_checks.run_all_checks", return_value=[]),
         patch(
             "maestro.audit_checks.check_owned_act_drought", return_value=[],
         ) as mock_check,
@@ -3398,20 +3390,20 @@ async def test_mechanical_standdown_dequeue_preserves_concurrent_append(
         pr_branch="maestro/evolve/ep2819",
     )
     late = PendingPRRequest(directive="late", pr_branch="maestro/evolve/late")
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
-    live = agent.consciousness.load_self_model()
+    save_loop_state(agent.loop_state, model)
+    live = agent.loop_state.load()
     live.pending_pr_requests.append(late)
-    agent.consciousness.save_self_model(live)
+    save_loop_state(agent.loop_state, live)
 
     assert agent._dispose_mechanical_standdown(model) is True
-    assert agent.consciousness.load_self_model().pending_pr_requests == [late]
+    assert agent.loop_state.load().pending_pr_requests == [late]
 
     # Head already gone from the live queue: no verdict, no disposal.
-    gone = agent.consciousness.load_self_model()
+    gone = agent.loop_state.load()
     gone.pending_pr_requests = []
-    agent.consciousness.save_self_model(gone)
+    save_loop_state(agent.loop_state, gone)
     model.pending_pr_requests = [entry]
     tasks_before = len(agent.memory.get_recent_tasks(50))
     assert agent._dispose_mechanical_standdown(model) is False

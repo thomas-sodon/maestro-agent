@@ -176,3 +176,34 @@ def test_pre_existing_pr_check_distinguishes_transient_gh_failure() -> None:
         "re-hitting the duplicate-PR error at `gh pr create`. Bullet:\n"
         + transient
     )
+
+
+def test_trailers_come_from_args_or_session() -> None:
+    doc = _CREATE_PR_DOC.read_text(encoding="utf-8")
+    assert "--trailers-file=<path>" in doc
+    assert "else the session's attribution" in doc
+    assert "Co-Authored-By: Claude" not in doc
+
+
+def test_evidence_flag_is_checked_before_push_and_rendered_verbatim() -> None:
+    """Proposal 159 a7: `--evidence` attaches existing gate output, never paraphrased."""
+    doc = _CREATE_PR_DOC.read_text(encoding="utf-8")
+    assert "- `--evidence=<path>` — repeatable." in doc
+    check = _line_containing(doc, "**Evidence files.**")
+    assert "before anything is pushed" in check
+    assert "error=evidence_missing" in check
+    assert "error=evidence_secret" in check
+    assert "   ## Evidence" in doc
+    assert "never paraphrased" in _line_containing(doc, "Without `--evidence`, omit")
+
+
+def test_evidence_reaches_an_already_open_pr() -> None:
+    doc = _CREATE_PR_DOC.read_text(encoding="utf-8")
+    open_pr = _line_containing(doc, "An open PR already exists")
+    assert "gh pr edit --body-file" in open_pr
+    assert "--evidence" in open_pr
+
+
+def test_evidence_never_runs_a_gate() -> None:
+    doc = _CREATE_PR_DOC.read_text(encoding="utf-8")
+    assert "never runs a gate, `plan-eval` or the live suite" in doc

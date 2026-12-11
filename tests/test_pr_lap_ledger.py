@@ -31,7 +31,6 @@ def _make_config(**overrides: object) -> Config:
         "memory_dir": FAKE_DIR,
         "workspace": FAKE_DIR,
         "enable_session_reuse": False,
-        "publication_enabled": False,
     }
     defaults.update(overrides)
     return Config(**defaults)  # type: ignore[arg-type]
@@ -359,7 +358,6 @@ def test_cli_performs_no_state_writes_and_no_close(
     with (
         patch("maestro.fileutil.atomic_write") as fu_write,
         patch("maestro.memory.atomic_write") as mem_write,
-        patch("maestro.stats.file_lock") as stats_lock,
         patch(
             "maestro.vcs.SubprocessCodeHost.is_pr_closed",
         ) as is_closed,
@@ -369,7 +367,6 @@ def test_cli_performs_no_state_writes_and_no_close(
 
     fu_write.assert_not_called()
     mem_write.assert_not_called()
-    stats_lock.assert_not_called()
     # No PR-disposal/close actuator and no `gh pr close` shell-out.
     is_closed.assert_not_called()
     subproc_run.assert_not_called()

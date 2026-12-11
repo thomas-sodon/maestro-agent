@@ -21,6 +21,7 @@ from claude_agent_sdk.types import (
 )
 
 from maestro.sdk import (
+    QueryOptions,
     QueryResult,
     SDKError,
     SessionLogger,
@@ -30,6 +31,7 @@ from maestro.sdk import (
     message_has_tool_use,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER
 
 
 @pytest.fixture(autouse=True)
@@ -471,7 +473,7 @@ class TestQuerySessionLogging:
             yield msg
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test prompt")
+            await query(prompt="test prompt", options=QueryOptions(caller=SEAM_CALLER))
 
         # A session log file should have been created
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -494,7 +496,7 @@ class TestQuerySessionLogging:
             yield _result_msg()
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         # No session log files
         sdk_files = [
@@ -536,7 +538,7 @@ class TestQuerySessionLogging:
         with patch.object(SessionLogger, "log", exploding_log), \
              patch.object(SessionLogger, "close", tracking_close), \
              pytest.raises(RuntimeError, match="log boom"):
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert close_called, "SessionLogger.close() was never called"
 
@@ -560,7 +562,7 @@ class TestQuerySessionLogging:
             yield _result_msg("ok", total_cost_usd=0.0)
 
         with patch("maestro.sdk._query", side_effect=gen):
-            await query(prompt="p")
+            await query(prompt="p", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -589,7 +591,7 @@ class TestQuerySessionLogging:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              pytest.raises(SDKError):
-            await query(prompt="p")
+            await query(prompt="p", options=QueryOptions(caller=SEAM_CALLER))
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -616,7 +618,7 @@ class TestQuerySessionLogging:
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="p")
+            await query(prompt="p", options=QueryOptions(caller=SEAM_CALLER))
 
         # .stderr on the SDKError must be a str (decoded with replace), not bytes.
         sdk_err = exc_info.value
@@ -643,7 +645,7 @@ class TestQuerySessionLogging:
 
         with patch("maestro.sdk._query", side_effect=gen), \
              pytest.raises(SDKError) as exc_info:
-            await query(prompt="test")
+            await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
         assert isinstance(exc_info.value.__cause__, ValueError)
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]

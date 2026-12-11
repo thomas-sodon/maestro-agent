@@ -66,7 +66,7 @@ _MAESTRO_TOML = Path(__file__).resolve().parent.parent / "maestro.toml"
 #: entry (a manifest hand-edit) that slips past the annotation is caught.
 _VALID_STAGES = {"cutover", "collapse_eligible", "collapsed", "retain"}
 
-#: Growth budget: equal to today's ten entries. Proposal 113 added
+#: Growth budget: equal to today's eleven entries. Proposal 113 added
 #: ``stage_progression_enabled`` as a genuine new cut-over flag retiring the
 #: priced stage-readiness verdict at collapse, the proposal-099 graduation
 #: (2026-08-23) added ``base_advance_re_entry_enabled`` /
@@ -83,24 +83,33 @@ _VALID_STAGES = {"cutover", "collapse_eligible", "collapsed", "retain"}
 #: (2026-09-09) added ``tend_main_merge_enabled`` — the merge-queue cutover
 #: kill-switch defaulted on, keeping the eager ``origin/main`` merge-and-push in
 #: ``_tend_single_pr`` as the live off-branch through the queue observation
-#: window — and the proposal-130 step 11 flip (2026-09-30) added
-#: ``conscious_workspace_observe_enabled``, the observe-only attend phase turned
-#: on everywhere for its blind burn-in, flag-off the rollback — and the
-#: proposal-116 graduation (2026-10-07) added ``generation_admission_enabled``
-#: and ``retire_unlanded_limitations_enabled``, the plan-mill closure levers
-#: promoted from prod-only canaries to the base default — while proposal 111 collapsed
-#: ``live_work_corpus_enabled`` and dropped its entry and proposal 117 collapsed
-#: the proposal-099 pair to unconditional behaviour and dropped this cap back by
-#: two, and proposal 149 deleted the purpose engine and dropped
-#: ``purpose_engine_enabled``, then deleted the stage machinery and dropped
-#: ``stage_progression_enabled`` — each change paired with the matching cap
-#: adjustment in the same reviewed diff. A literal integer (not ``len(CUTOVER_FLAGS)``) pinned at the current
-#: population so adding an eleventh cut-over flag without collapsing an aged one reds
-#: the build — the addition-beats-deletion signal the bound exists to catch,
+#: window — and the proposal-116 graduation (2026-10-07) added the plan-mill
+#: closure admission lever (since deleted by proposal 165 step 2) — while proposal 111 collapsed ``live_work_corpus_enabled`` and
+#: dropped its entry and proposal 117 collapsed the proposal-099 pair to
+#: unconditional behaviour and dropped this cap back by two, and proposal 149
+#: deleted the purpose engine and dropped ``purpose_engine_enabled``, then
+#: deleted the stage machinery and dropped ``stage_progression_enabled`` — each
+#: change paired with the matching cap adjustment in the same reviewed diff. A
+#: literal integer (not ``len(CUTOVER_FLAGS)``) pinned at the current population
+#: so adding a twelfth cut-over flag without collapsing an aged one reds the
+#: build — the addition-beats-deletion signal the bound exists to catch,
 #: mirroring ``_MAX_STRUCTURAL_GUARDS == len(CHOKEPOINT_GUARDS)`` in
-#: ``tests/test_structural_guards.py``. A cap one slot above the population would
-#: leave a free slot and defeat the zero-sum invariant it claims to enforce.
-_MAX_CUTOVER_FLAGS = 10
+#: ``tests/test_structural_guards.py``. A cap one slot above the population
+#: would leave a free slot and defeat the zero-sum invariant it claims to
+#: enforce. Raised 10 -> 11 for ``loop_implementation_enabled`` (proposal
+#: 159/160 freeze kill switch): a retained operational lever, not a cut-over
+#: with a collapsible off-path, so no aged entry is collapsed in exchange.
+#: Raised 11 -> 12 for ``self_review_own_session_enabled`` (proposal 161 step
+#: 4): call-policy resolution went unconditional, so its own-session arm became
+#: the base default and config refuses false; the field and its off-branch in
+#: ``evolution_quality`` / ``loop/implementation`` collapse in a follow-up, and
+#: the three SDK canaries retired in the same change left this manifest no entry
+#: to drop in exchange. Lowered 12 -> 11 when proposal 169 step 3 retired the
+#: conscious-access workspace and dropped its observe flag.
+# Lowered 11→10 when proposal 169 step 2 deleted
+# ``retire_unlanded_limitations_enabled`` with the limitation bridge.
+# Lowered 10→9 when proposal 165 step 2 deleted ``generation_admission_enabled``.
+_MAX_CUTOVER_FLAGS = 9
 
 #: The single ``Literal`` type reused by the synthetic-entry factory below.
 _CutoverStage = Literal["cutover", "collapse_eligible", "collapsed", "retain"]
@@ -311,29 +320,14 @@ def test_budget_cap_equals_current_manifest_size() -> None:
 #: default-on surface, the complement of :data:`CUTOVER_FLAGS`. Each maps to a
 #: one-line reason (mirroring ``_KNOWN_READERLESS_FIELDS``), keyed on the
 #: ``Config`` field name so it honours the section-model alias renames (e.g. TOML
-#: ``[artifacts] review_enabled`` -> ``artifact_review_enabled``) and stays
+#: ``[mcp] context7_enabled`` -> ``context7_mcp_enabled``) and stays
 #: directly comparable to ``CUTOVER_FLAGS`` and the default-on population.
 #: :func:`test_master_switch_allowlist_is_current` keeps it honest: a promoted,
 #: deleted, or reclassified flag turns its stale entry red.
 _MASTER_SWITCH_FLAGS: dict[str, str] = {
-    "artifact_review_enabled": (
-        "master switch for the ArtifactReviewer bundle-classification phase; "
-        "flag-off disables artifact review"
-    ),
     "audit_impact_review_enabled": (
         "master switch for audit rule 9 (plan impact review); flag-off disables "
         "the rule"
-    ),
-    "audit_stale_entry_enabled": (
-        "master switch for audit rule 6 (stale self-model entry); flag-off "
-        "disables the rule"
-    ),
-    "branch_promotion_pressure_enabled": (
-        "master switch for the branch-promotion-pressure subsystem (proposal 116); "
-        "flag-off silences audit rule 7, the two task-gate directive bridges, the "
-        "three task-generation promotion hints, the reflect() promotable-backlog "
-        "line, the kept_task_branches_v1 seed mirror, and the step-5e "
-        "merge-clean auto-direction"
     ),
     "branch_resolved_gate_enabled": (
         "master switch for the branch-resolved remediation dequeue gate; flag-off "
@@ -342,9 +336,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
     "ci_pending_hold_dequeue_enabled": (
         "gates the pre-pop CI-pending hold that leaves an owned CI-pending-only PR "
         "queued; flag-off disables the hold"
-    ),
-    "compound_scope_gate_enabled": (
-        "master switch for the compound-scope plan gate; flag-off disables the gate"
     ),
     "criteria_alignment_enabled": (
         "master switch for the acceptance-criteria alignment outcome check; "
@@ -361,26 +352,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
     "green_ready_handoff_enabled": (
         "master switch for audit rule 22 (green-ready handoff); flag-off disables "
         "the rule"
-    ),
-    "investigation_observable_gate_enabled": (
-        "master switch for the investigation-observable post-call task-selection "
-        "gate; flag-off disables the gate"
-    ),
-    "investigation_rate_enabled": (
-        "master switch for the investigation-rate task-generation cadence; "
-        "flag-off disables it"
-    ),
-    "investigation_streak_enabled": (
-        "master switch for the investigation-streak task-generation cadence; "
-        "flag-off disables it"
-    ),
-    "loop_pending_cluster_sweep_enabled": (
-        "master switch for the pending-plan theme-cluster prune sweep; flag-off "
-        "disables the sweep"
-    ),
-    "loop_restatement_sweep_enabled": (
-        "master switch for the pending-plan restatement-chain prune sweep; "
-        "flag-off disables the sweep"
     ),
     "merge_block_local_probe_enabled": (
         "master switch for the local merge-block probe; flag-off disables the probe"
@@ -401,10 +372,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
         "restricts peak-throttle to Mon-Fri; flag-off applies peak-throttle every "
         "day (a feature toggle, not live old logic)"
     ),
-    "phantom_escalation_enabled": (
-        "master switch for audit rule 12 (phantom escalation); flag-off disables "
-        "the rule"
-    ),
     "post_implement_review": (
         "runs the quality gates after implement() before PR creation; flag-off "
         "skips the post-implement review"
@@ -412,28 +379,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
     "pr_ready_for_review_notify_enabled": (
         "gates the Telegram ready-for-review ping; flag-off disables the "
         "notification"
-    ),
-    "prior_task_context_enabled": (
-        "master switch for prior-task context injection into task generation; "
-        "flag-off disables it"
-    ),
-    "promotable_backlog_directive_enabled": (
-        "master switch for the promotable-backlog directive; flag-off disables it"
-    ),
-    "promotable_branch_hint_enabled": (
-        "master switch for the promotable-branch hint in task generation; flag-off "
-        "disables it"
-    ),
-    "publication_enabled": (
-        "master switch for the publication approval surface and Publisher; "
-        "flag-off disables publication"
-    ),
-    "publication_secret_scan_enabled": (
-        "gates the pre-push hard-block secret rescan on full files; flag-off "
-        "disables that scan (currently reader-less, in _KNOWN_READERLESS_FIELDS)"
-    ),
-    "quiet_skip_enabled": (
-        "master switch for quiet-skip status-update dedup; flag-off disables it"
     ),
     "remediation_noop_gate_enabled": (
         "master switch for the remediation no-op dequeue gate; flag-off disables "
@@ -450,11 +395,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
     "security_headers_enabled": (
         "master switch for the dashboard SecurityHeadersMiddleware; flag-off "
         "disables the security response headers"
-    ),
-    "self_directed_tasks_enabled": (
-        "master switch for the self-directed task pipeline (proposal 116); "
-        "flag-off stops scheduling generate_task while external / "
-        "PR-remediation work keeps running"
     ),
     "settlement_reconciler_enabled": (
         "master switch for the settlement reconciler / settled_verdicts.jsonl "
@@ -484,10 +424,6 @@ _MASTER_SWITCH_FLAGS: dict[str, str] = {
     "uncalled_symbol_gate_enabled": (
         "master switch for the uncalled-symbol self-review gate; flag-off disables "
         "the gate"
-    ),
-    "unconfirmed_landing_enabled": (
-        "master switch for audit rule 14 (unconfirmed own landing); flag-off "
-        "disables the rule"
     ),
     "user_pr_message_remediation_enabled": (
         "gates routing a user message naming an open own PR as full remediation; "
@@ -759,17 +695,15 @@ def test_burn_in_report_excludes_non_cutover_stages() -> None:
 
 
 def test_burn_in_report_real_manifest_smoke() -> None:
-    """The real manifest yields exactly its seven ``cutover``-stage entries.
+    """The real manifest yields exactly its five ``cutover``-stage entries.
 
     ``cutover_burn_in_report(CUTOVER_FLAGS, {}, FREEZE_DATE)`` returns a row for
     each ``cutover``-stage entry — the proposal-089
     ``observed_ready_standdown_enabled``, the committed-but-unpushed push
     actuator ``owned_committed_push_actuator_enabled``, the proposal-122
     account-dashboard navigation shell ``account_ui_v2``, and the proposal-128
-    merge-queue cutover kill-switch ``tend_main_merge_enabled``, the proposal-130
-    observer ``conscious_workspace_observe_enabled``, and the proposal-116
-    levers ``generation_admission_enabled`` and
-    ``retire_unlanded_limitations_enabled`` (the other three
+    merge-queue cutover kill-switch ``tend_main_merge_enabled``, and the proposal-161
+    ``self_review_own_session_enabled`` (the other four
     entries are ``retain``; proposal 111 collapsed ``live_work_corpus_enabled``
     and dropped its entry, and proposal 117 collapsed the proposal-099
     ``base_advance_re_entry_enabled`` / ``unwinnable_race_escalation_enabled`` pair
@@ -785,9 +719,7 @@ def test_burn_in_report_real_manifest_smoke() -> None:
         "owned_committed_push_actuator_enabled",
         "account_ui_v2",
         "tend_main_merge_enabled",
-        "conscious_workspace_observe_enabled",
-        "generation_admission_enabled",
-        "retire_unlanded_limitations_enabled",
+        "self_review_own_session_enabled",
     }
     assert set(by_flag) == cutover_flags
     for flag in cutover_flags:

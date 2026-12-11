@@ -32,6 +32,8 @@ from maestro.providers.cli_paced_gate import (
     run_gate_bash_hook,
 )
 from maestro.tool_gating import (
+    _EVOLVE_BRANCH_DENY,
+    _FORCE_PUSH_DENY,
     _MAX_UNWRAP_DEPTH,
     _PARSE_DENY,
     TaskGateHook,
@@ -904,6 +906,47 @@ class TestForcePushDenied:
         reason = evaluate_bash_command(command, _BRANCH_SET)
         assert reason is not None
         assert "branch" in reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # git's parse-options accepts grouped short options: ``-fu`` is
+            # ``-f -u`` (#4758).
+            "git push -fu origin maestro/task/abc123",
+            "git push -uf origin maestro/task/abc123",
+            "git push -fv origin maestro/task/abc123",
+            "git push -vfu origin maestro/task/abc123",
+            "git -C /repo push -fu origin maestro/task/abc123",
+        ],
+    )
+    def test_grouped_short_force_flag_denied_as_force_push(
+        self, command: str,
+    ) -> None:
+        # A grouped short-option bundle that sets ``f`` forces exactly like a
+        # bare ``-f``, so it is refused with the force-push reason (#4758).
+        assert evaluate_bash_command(command, _BRANCH_SET) == _FORCE_PUSH_DENY
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push -uv origin maestro/task/abc123",
+            "git push -vu origin maestro/task/abc123",
+        ],
+    )
+    def test_grouped_short_flags_without_force_still_allowed(
+        self, command: str,
+    ) -> None:
+        # A grouped bundle with no ``f`` is a benign own-branch push.
+        assert evaluate_bash_command(command, _BRANCH_SET) is None
+
+    def test_push_option_value_containing_f_not_force(self) -> None:
+        # ``-o`` takes a value, so the ``f`` in ``-ofoo`` is that value, not a
+        # force flag; the gate's verdict on push options outside the force
+        # check is out of scope, so only the force reason is ruled out.
+        reason = evaluate_bash_command(
+            "git push -ofoo origin maestro/task/abc123", _BRANCH_SET,
+        )
+        assert reason != _FORCE_PUSH_DENY
 
     def test_non_force_push_to_owned_branch_still_allowed(self) -> None:
         # The force check must not over-reach: a plain own-branch push (with a
@@ -1987,3 +2030,107 @@ class TestEvalAndStdinShellGating:
         assert evaluate_bash_command(
             "command -v gh", _BRANCH_SET, current_branch=_BRANCH,
         ) is None
+
+
+# ---------------------------------------------------------------------------
+# maestro/evolve/* namespace — a task may not create an unowned evolve ref
+# (#4759): the push is refused later, but the priced implementation turns and
+# the namespace squat have already happened by then.
+# ---------------------------------------------------------------------------
+
+_TASK_OWNED = frozenset({"maestro/task/t1"})
+
+_EVOLVE_BRANCH_CREATES = [
+    "git checkout -b maestro/evolve/x",
+    "git checkout -B maestro/evolve/x",
+    "git checkout -bmaestro/evolve/x",
+    "git switch -c maestro/evolve/x",
+    "git switch --create maestro/evolve/x",
+    "git branch maestro/evolve/x",
+    "git branch -m old maestro/evolve/x",
+    "git worktree add -b maestro/evolve/x ../p",
+    "git -C /repo checkout -b maestro/evolve/x",
+    "bash -c 'git checkout -b maestro/evolve/x'",
+    "git switch --create=maestro/evolve/x",
+    "git switch --force-create=maestro/evolve/x",
+    "git switch --cr maestro/evolve/x",
+    "git checkout -qb maestro/evolve/x",
+    "git checkout -qbmaestro/evolve/x",
+    "git branch --mo old maestro/evolve/x",
+    "git branch -fm old maestro/evolve/x",
+    "git checkout --orphan maestro/evolve/x",
+    "git switch --orphan maestro/evolve/x",
+    "git worktree add -qb maestro/evolve/x ../p",
+    "git update-ref refs/heads/maestro/evolve/x HEAD",
+    "git update-ref maestro/evolve/x HEAD",
+    "git fetch origin main:maestro/evolve/x",
+    "git fetch origin +main:refs/heads/maestro/evolve/x",
+    "git stash branch maestro/evolve/x",
+    "git worktree add --orphan -b maestro/evolve/x ../p",
+    "git update-ref -m reason refs/heads/maestro/evolve/x HEAD",
+    "git pull origin main:maestro/evolve/x",
+    "git checkout --track origin/maestro/evolve/x",
+    "git checkout -t origin/maestro/evolve/x",
+    "git switch --track=direct -- origin/maestro/evolve/x",
+]
+
+_NON_CREATING_OR_UNNAMESPACED = [
+    "git checkout -b scratch",
+    "git checkout maestro/evolve/x",
+    "git branch -d maestro/evolve/x",
+    "git branch --list 'maestro/evolve/*'",
+    "git branch --del maestro/evolve/x",
+    "git branch -rd origin/maestro/evolve/x",
+    "git switch --track=direct scratch",
+    "git checkout --force maestro/evolve/x",
+    "git checkout -- maestro/evolve/x",
+    "git checkout -b",
+    "git update-ref -d refs/heads/maestro/evolve/x",
+    "git update-ref",
+    "git fetch origin maestro/evolve/x",
+    "git fetch origin main:scratch",
+    "git stash list",
+    "git stash branch",
+    "git worktree add --orphan maestro/evolve/x",
+    "git update-ref -m maestro/evolve/x refs/heads/scratch HEAD",
+    "git pull origin main",
+    "git checkout --track origin",
+    "git checkout -t",
+    "git checkout --track origin/scratch",
+]
+
+
+class TestEvolveNamespaceBranchCreate:
+    @pytest.mark.parametrize("command", _EVOLVE_BRANCH_CREATES)
+    def test_git_branch_create_in_evolve_namespace_denied(
+        self, command: str,
+    ) -> None:
+        reason = evaluate_bash_command(command, _TASK_OWNED)
+        assert reason is not None
+        assert "maestro/evolve/" in reason
+        assert reason == _EVOLVE_BRANCH_DENY
+
+    def test_owned_evolve_branch_create_allowed(self) -> None:
+        """The implementation session owns its evolve branch and may create it."""
+        reason = evaluate_bash_command(
+            "git checkout -b maestro/evolve/x",
+            frozenset({"maestro/evolve/x"}),
+        )
+        assert reason is None
+
+    @pytest.mark.parametrize("command", _NON_CREATING_OR_UNNAMESPACED)
+    def test_non_evolve_or_non_creating_branch_command_allowed(
+        self, command: str,
+    ) -> None:
+        assert evaluate_bash_command(command, _TASK_OWNED) is None
+
+    @pytest.mark.asyncio
+    async def test_task_gate_hook_denies_evolve_branch_create(self) -> None:
+        """The one ``TaskGateHook`` face the in-process and ``cli_paced`` paths
+        share refuses the namespace squat."""
+        hook = TaskGateHook(_TASK_OWNED)
+        out = await hook(_input("git switch -c maestro/evolve/x"), "t1", None)
+        assert out != {}
+        decision = out["hookSpecificOutput"]
+        assert decision["permissionDecision"] == "deny"
+        assert "maestro/evolve/" in decision["permissionDecisionReason"]

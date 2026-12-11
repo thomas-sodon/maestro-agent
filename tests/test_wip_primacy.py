@@ -291,3 +291,103 @@ def test_code_owed_red_outranks_review_work_in_the_name() -> None:
         owed_act_by_pr={11: OwedAct.CODE_OWED},
     )
     assert focus == TendOwnedPR(pr_number=11, owned_blocker="CI_FAILING")
+
+
+def test_stood_down_conflicting_pr_is_not_owned_wip() -> None:
+    """A stood-down conflicting PR with no unanswered thread releases the slot."""
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: _readiness(3911, branch_conflicting=True)},
+        stood_down=frozenset({3911}),
+    )
+    assert focus == Discretionary()
+
+
+def test_stood_down_pr_with_unanswered_thread_keeps_the_slot_as_threads() -> None:
+    """The #2798 carve-out: a stood-down PR keeps the slot as THREADS_UNRESOLVED."""
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: _readiness(3911, branch_conflicting=True, unresolved_threads=1)},
+        stood_down=frozenset({3911}),
+    )
+    assert focus == TendOwnedPR(pr_number=3911, owned_blocker="THREADS_UNRESOLVED")
+
+
+@pytest.mark.parametrize("overflow", [0, 1])
+def test_stood_down_code_owed_pr_is_not_owned_wip(overflow: int) -> None:
+    """A stood-down CODE_OWED PR (red, or overflow-only) does not own the slot."""
+    ci_state = "GREEN" if overflow else "FAILING"
+    readiness = dataclasses.replace(
+        _readiness(3911, unaddressed_overflow=overflow), ci_state=ci_state,
+    )
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: readiness},
+        owed_act_by_pr={3911: OwedAct.CODE_OWED},
+        stood_down=frozenset({3911}),
+    )
+    assert focus == Discretionary()
+
+
+def test_stood_down_changes_requested_pr_with_thread_is_not_owned_wip() -> None:
+    """Tend routes no carve-out ids under a live CHANGES_REQUESTED, so skip."""
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: _readiness(3911, branch_conflicting=True, unresolved_threads=1)},
+        stood_down=frozenset({3911}),
+        changes_requested=frozenset({3911}),
+    )
+    assert focus == Discretionary()
+
+
+def test_changes_requested_without_standdown_keeps_todays_verdict() -> None:
+    """The review-decision set only narrows the stood-down arm."""
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: _readiness(3911, branch_conflicting=True)},
+        changes_requested=frozenset({3911}),
+    )
+    assert focus == TendOwnedPR(pr_number=3911, owned_blocker="CONFLICTING")
+
+
+def test_stood_down_older_pr_does_not_shadow_owned_younger_pr() -> None:
+    """The walk continues past a stood-down PR to a younger owned one."""
+    focus = select_task_focus(
+        [_pr(1, "2026-01-01T00:00:00Z"), _pr(2, "2026-02-01T00:00:00Z")],
+        {
+            1: _readiness(1, branch_conflicting=True),
+            2: _readiness(2, branch_conflicting=True),
+        },
+        stood_down=frozenset({1}),
+    )
+    assert focus == TendOwnedPR(pr_number=2, owned_blocker="CONFLICTING")
+
+
+@pytest.mark.parametrize(
+    ("readiness", "owed"),
+    [
+        (_readiness(5, branch_conflicting=True), {}),
+        (_readiness(5, unresolved_threads=1), {}),
+        (_readiness(5), {5: OwedAct.CODE_OWED}),
+    ],
+)
+def test_empty_stood_down_set_reproduces_todays_verdict(
+    readiness: PRReadiness, owed: dict[int, OwedAct | None],
+) -> None:
+    """An empty stood-down set gives the same verdict as omitting it."""
+    baseline = select_task_focus([_pr(5)], {5: readiness}, owed_act_by_pr=owed)
+    focus = select_task_focus(
+        [_pr(5)], {5: readiness}, owed_act_by_pr=owed, stood_down=frozenset(),
+    )
+    assert focus == baseline
+
+
+def test_stood_down_pr_with_thread_is_skipped_when_carveout_dead() -> None:
+    """With tend_bug_comments off no carve-out ids are routed, so skip."""
+    focus = select_task_focus(
+        [_pr(3911)],
+        {3911: _readiness(3911, branch_conflicting=True, unresolved_threads=1)},
+        stood_down=frozenset({3911}),
+        thread_carveout_live=False,
+    )
+    assert focus == Discretionary()

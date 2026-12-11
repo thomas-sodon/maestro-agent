@@ -24,12 +24,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from maestro.config import Config
-from maestro.consciousness import PendingPRRequest
 from maestro.loop.pr_remediation import (
     _REPLY_COMPLETION_PROBLEM_MARKER,
     PrRemediationController,
     _DequeueContext,
 )
+from maestro.loop_state import PendingPRRequest
 from maestro.pr_facts import MergeTruth, PRReadiness
 from maestro.pr_remediation_state import PrRemediationState
 

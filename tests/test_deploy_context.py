@@ -134,6 +134,7 @@ def test_seeded_control_checker_below_first_git_fails_ordering() -> None:
 def test_allowlist_refusal_exits_4_on_first_run_and_2_on_reexec() -> None:
     block = _refusal_block(_SAFE_DEPLOY.read_text(encoding="utf-8"))
     assert '--expected-origin "$DEPLOY_EXPECTED_ORIGIN"' in block
+    assert block.count("--expected-origin") == 1
     assert "python3 -I" in block
     assert "exit 3" not in block
     assert "exit 4" in block
@@ -190,10 +191,44 @@ def test_no_git_bypass_of_wrapper() -> None:
 def test_runbook_creates_deploy_clone() -> None:
     doc = _DEPLOYMENT_DOC.read_text(encoding="utf-8")
     section = doc[doc.index("### Deploy clone (host trust root") :]
-    assert "/opt/maestro-deploy" in section
-    assert "git clone https://github.com/thomas-sodon/maestro-agent.git /opt/maestro-deploy" in section
+    assert "/home/maestro/maestro-deploy" in section
+    assert "git clone https://github.com/thomas-sodon/maestro.git /home/maestro/maestro-deploy" in section
     assert "sudo -u maestro test -w" in section
     assert "Never copy or clone the loop checkout" in section
+
+
+_NEW_ORIGIN_FLAG = '--expected-origin "$DEPLOY_EXPECTED_ORIGIN"'
+
+
+def _every_call_passes_only_expected_origin(text: str) -> bool:
+    calls = [line for line in text.splitlines() if _CHECKER_CALL in line and "python3 -I" in line]
+    return len(calls) == 4 and all(_NEW_ORIGIN_FLAG in c and c.count("--expected-origin") == 1 for c in calls)
+
+
+def test_every_checker_call_passes_only_expected_origin() -> None:
+    text = _SAFE_DEPLOY.read_text(encoding="utf-8")
+    assert _every_call_passes_only_expected_origin(text)
+    assert 'DEPLOY_EXPECTED_ORIGIN="https://github.com/thomas-sodon/maestro.git"' in text
+    assert "DEPLOY_TRANSITION_ORIGIN" not in text
+
+
+def test_seeded_control_second_origin_flag_is_caught() -> None:
+    text = _SAFE_DEPLOY.read_text(encoding="utf-8")
+    mutated = text.replace(_NEW_ORIGIN_FLAG, _NEW_ORIGIN_FLAG + ' --expected-origin "$OTHER_ORIGIN"', 1)
+    assert mutated != text
+    assert not _every_call_passes_only_expected_origin(mutated)
+
+
+def test_seeded_control_missing_expected_origin_is_caught() -> None:
+    text = _SAFE_DEPLOY.read_text(encoding="utf-8")
+    mutated = text.replace(" " + _NEW_ORIGIN_FLAG, "", 1)
+    assert mutated != text
+    assert not _every_call_passes_only_expected_origin(mutated)
+
+
+def test_runbook_records_remote_switch() -> None:
+    doc = _DEPLOYMENT_DOC.read_text(encoding="utf-8")
+    assert "remote set-url origin https://github.com/thomas-sodon/maestro.git" in doc
 
 
 def test_config_rechecked_before_fetch_and_before_reset() -> None:

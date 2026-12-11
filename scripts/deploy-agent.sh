@@ -5,7 +5,7 @@
 # `scripts/safe-deploy.sh` in place. Because it runs on the host itself it *owns*
 # the ≤30-minute graceful-stop window `safe-deploy.sh` opens — no dropped
 # controlling connection (as with a remote runner shelling in) can sever a
-# deploy mid-flight. It carries `safe-deploy.sh`'s four-outcome exit-code
+# deploy mid-flight. It carries `safe-deploy.sh`'s exit-code
 # contract to a human through the same GitHub deployment-status stamp and
 # Telegram alert path the deploy workflow uses today.
 #
@@ -20,6 +20,11 @@
 #   4 — git config refused before any change (allowlist / origin /
 #       info/attributes / commondir): loop left running, persistent — the
 #       attempt marker is kept, so it is not auto-retried
+#   5 — smoke inconclusive (account rate-limited): previous version restored as
+#       on exit 1; the agent posts a `queued` status and re-drives the *same*
+#       deployment after the reported reset, within a bounded number of
+#       deferrals (scripts/deploy_retry.py); a spent budget keeps the attempt
+#       marker (not retried). Exits 1, 2 and 4 are never retried.
 #
 # SHIPPED DORMANT. This file, its systemd service + timer, and the README note
 # land without touching the runner-driven deploy. The agent does nothing until
@@ -31,7 +36,9 @@ set -euo pipefail
 log()  { echo "$(date -Iseconds) [deploy-agent] $*"; }
 fail() { log "FAIL: $*" >&2; }
 
-# Deploy directory: `${DEPLOY_DIR:-$HOME/maestro}`, read from a host env var.
+# Deploy directory: the same resolution `.github/workflows/deploy.yml` uses
+# (`${DEPLOY_DIR:-$HOME/maestro}`), here reading a host env var rather than the
+# workflow's `vars.DEPLOY_DIR` Actions context.
 DEPLOY_DIR="${DEPLOY_DIR:-$HOME/maestro}"
 
 # Read KEY from the deploy dir's .env tolerating `KEY="val"` / `KEY='val'` and
@@ -71,8 +78,8 @@ send_telegram() {
     || log "WARN: deploy-agent Telegram alert failed to send"
 }
 
-# Any *unexpected* failure (a gh/git/cd error — not the deploy's own 1/2/3, which
-# is captured under `set +e` below) trips this trap, so an agent that breaks
+# Any *unexpected* failure (a gh/git/cd error — not the deploy's own 0–5 exits, which are
+# captured under `set +e` below) trips this trap, so an agent that breaks
 # before it can even drive the deploy is never silent. Disarm first so a failure
 # inside the handler cannot recurse.
 on_err() {
@@ -174,6 +181,35 @@ if [ "$TARGET_SHA" != "$ORIGIN_MAIN_SHA" ]; then
   exit 0
 fi
 
+# Deferral gate (exit 5). An inconclusive (rate-limited) smoke restores the
+# previous version and records a deferral for this deployment id; until its
+# retry time passes, this tick is a no-op. Runs before the attempt guard below
+# (the exit-5 arm clears the attempt marker so the id can be re-driven once the
+# deferral elapses). Both files live outside the repo, like the lock and the
+# attempt marker, so safe-deploy.sh's `git clean -fd` cannot remove them.
+DEFER_FILE="${TMPDIR:-/tmp}/maestro-deploy-agent.defer.json"
+SMOKE_RESETS_AT_FILE="${TMPDIR:-/tmp}/maestro-deploy-agent.smoke-resets-at"
+if [ -f "$DEFER_FILE" ]; then
+  gate_rc=0
+  gate_out="$(python3 -I scripts/deploy_retry.py gate --state "$DEFER_FILE" \
+    --deployment-id "$DEPLOYMENT_ID" --now "$(date +%s)")" || gate_rc=$?
+  if [ "$gate_rc" -eq 3 ]; then
+    log "deployment $DEPLOYMENT_ID deferred (smoke inconclusive: rate-limited) until ${gate_out} — not driving yet"
+    exit 0
+  elif [ "$gate_rc" -ne 0 ]; then
+    # Fail open onto the attempt guard below, never closed: an unreadable or
+    # malformed deferral record (or a missing helper) must not block every
+    # future deployment until a human notices. The bad record is moved aside
+    # so this alert fires once, not every tick; the attempt guard still
+    # refuses any id that really failed (exits 1, 2 and 4 keep the marker).
+    log "WARN: deferral gate failed (rc=${gate_rc}) reading $DEFER_FILE — moving it aside and falling through to the attempt guard"
+    mv -f "$DEFER_FILE" "${DEFER_FILE}.bad" \
+      || rm -f "$DEFER_FILE" \
+      || log "WARN: could not move $DEFER_FILE aside"
+    send_telegram "⚠️ Deploy agent: deferral record ${DEFER_FILE} unreadable (gate rc=${gate_rc}); moved to ${DEFER_FILE}.bad and continuing with deployment ${DEPLOYMENT_ID} under the attempt guard"
+  fi
+fi
+
 # Per-deployment attempt memory. A failed deploy rolls HEAD back (exit 1/2) or
 # aborts before touching it (exit 3), so HEAD never advances to TARGET_SHA and the
 # HEAD-vs-target no-op above would re-drive the same record every tick — a full
@@ -187,10 +223,12 @@ fi
 # case: the HEAD-vs-target no-op above short-circuits it before this block ever
 # runs, so the agent deliberately does not force-rebuild an already-deployed commit
 # — that new deployment record is left un-stamped, the accepted cost of the
-# idempotent, short-interval-safe no-op above. The exit-3 arm below is the one
+# idempotent, short-interval-safe no-op above. The exit-3 arm below is one
 # exception to the refuse-to-re-drive rule: that abort is
 # transient (nothing deployed, "Free disk and re-run"), so it clears this marker
-# to let the same record retry once the resource is freed. The marker lives
+# to let the same record retry once the resource is freed. The exit-5 arm is the
+# other: an inconclusive (rate-limited) smoke clears it once a deferral is
+# recorded, and the deferral gate above holds the re-drive until the reset. The marker lives
 # outside the repo so safe-deploy.sh's `git clean -fd` cannot remove it mid-deploy.
 ATTEMPT_FILE="${TMPDIR:-/tmp}/maestro-deploy-agent.last-attempt"
 LAST_ATTEMPT=""
@@ -204,15 +242,34 @@ fi
 printf '%s\n' "$DEPLOYMENT_ID" > "$ATTEMPT_FILE"
 
 # Best-effort GitHub deployment-status stamp. A status-post failure must never
-# block or fail the deploy itself, so it degrades to a warning.
+# block or fail the deploy itself, so it degrades to a warning. The description
+# is sent as printable ASCII of at most 140 characters: the one rejected post on
+# record (HTTP 422) led with a 4-byte emoji, so every arm passes a plain-ASCII
+# STATUS_DESC and this strip + truncate is the backstop. gh's response body is
+# kept and logged on failure, so a residual validation error names its field.
 post_status() {
   local state="$1"
-  local description="$2"
-  gh api "repos/{owner}/{repo}/deployments/${DEPLOYMENT_ID}/statuses" \
+  local description out
+  description="$(printf '%s' "$2" | LC_ALL=C tr -cd '\40-\176' | cut -c1-140)"
+  if ! out="$(gh api "repos/{owner}/{repo}/deployments/${DEPLOYMENT_ID}/statuses" \
     -f "state=${state}" \
-    -f "description=${description}" \
-    >/dev/null \
-    || log "WARN: failed to post deployment status '${state}'"
+    -f "description=${description}" 2>&1)"; then
+    log "WARN: failed to post deployment status '${state}': ${out}"
+  fi
+}
+
+# The reset epoch safe-deploy.sh recorded for an inconclusive smoke, or
+# `unknown` when it is missing or not an epoch.
+read_smoke_resets_at() {
+  local value=""
+  if [ -f "$SMOKE_RESETS_AT_FILE" ]; then
+    value="$(tr -d '[:space:]' < "$SMOKE_RESETS_AT_FILE")"
+  fi
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$value"
+  else
+    printf 'unknown\n'
+  fi
 }
 
 # Drive the deploy and report its outcome from inside a single function so the
@@ -228,11 +285,14 @@ post_status() {
 # memory, so wrapping the run and its reporting in one function keeps the tail
 # safe with no re-exec of the agent itself needed.
 run_deploy_and_report() {
-  local rc STATE HEADLINE
+  local rc STATE HEADLINE STATUS_DESC defer_out retry_epoch retry_iso
 
   post_status "in_progress" "Host deploy-agent running safe-deploy.sh"
+  # safe-deploy.sh writes an inconclusive smoke's reset epoch here (exit 5).
+  rm -f "$SMOKE_RESETS_AT_FILE"
+  export MAESTRO_DEPLOY_SMOKE_RESETS_AT_FILE="$SMOKE_RESETS_AT_FILE"
 
-  # Run the local deploy body. `set +e` so the 0/1/2/3 contract is captured rather
+  # Run the local deploy body. `set +e` so the 0–5 contract is captured rather
   # than tripping the ERR trap; safe-deploy.sh owns the rollback and the ≤30-min
   # graceful-stop window. From here down this function executes from bash's
   # in-memory parse, so safe-deploy.sh replacing this file on disk cannot garble it.
@@ -242,25 +302,31 @@ run_deploy_and_report() {
   set -e
 
   # Map the captured exit code to a GitHub deployment-status state
-  # (success/failure/error) and a human headline. The exit-2 and exit-3 headlines
-  # reuse the deploy workflow's exact wording so the host agent and the still-live
-  # runner path read identically to a human.
+  # (success/failure/error/queued), a human headline for Telegram, and a
+  # plain-ASCII STATUS_DESC for the deployment status. The exit-2 and exit-3
+  # headlines reuse the deploy workflow's exact wording so the host agent and the
+  # still-live runner path read identically to a human.
   case "$rc" in
     0)
       STATE="success"
       HEADLINE="✅ Deploy succeeded"
+      STATUS_DESC="Deploy succeeded"
+      rm -f "$DEFER_FILE"
       ;;
     1)
       STATE="failure"
       HEADLINE="🚨 Deploy failed (auto-rolled back)"
+      STATUS_DESC="Deploy failed (auto-rolled back)"
       ;;
     2)
       STATE="error"
       HEADLINE="🚨🚨 Deploy FAILED and ROLLBACK FAILED — manual intervention required"
+      STATUS_DESC="Deploy failed and rollback failed - manual intervention required"
       ;;
     3)
       STATE="error"
       HEADLINE="⚠️ Deploy aborted before any change (loop left running) — nothing deployed or rolled back"
+      STATUS_DESC="Deploy aborted before any change (loop left running) - nothing deployed or rolled back"
       # exit 3 is safe-deploy.sh's *transient* abort-before-any-change (e.g. low
       # disk): nothing was deployed and no rollback happened, and its guidance is
       # "Free disk and re-run". The attempt marker was written before the deploy
@@ -273,16 +339,40 @@ run_deploy_and_report() {
     4)
       STATE="error"
       HEADLINE="⛔ Deploy refused: git config outside the allowlist (loop left running) — fix .git/config, then re-run manually"
+      STATUS_DESC="Deploy refused: git config outside the allowlist (loop left running) - fix .git/config, then re-run manually"
       # exit 4 is persistent (it holds until a human edits .git/config), so the
       # attempt marker is kept: re-driving it every tick would only re-alert.
+      ;;
+    5)
+      # exit 5: the smoke was inconclusive (account rate-limited) and the
+      # previous version was restored. The new build is untested, not broken, so
+      # record a deferral and clear the attempt marker: the deferral gate above
+      # re-drives this same deployment after the reported reset. A spent budget
+      # or any helper failure keeps the marker and fails closed, as exit 1 does.
+      if defer_out="$(python3 -I scripts/deploy_retry.py defer --state "$DEFER_FILE" \
+          --deployment-id "$DEPLOYMENT_ID" --resets-at "$(read_smoke_resets_at)" \
+          --now "$(date +%s)")" \
+          && read -r retry_epoch retry_iso <<< "$defer_out" \
+          && [ -n "$retry_iso" ]; then
+        rm -f "$ATTEMPT_FILE"
+        STATE="queued"
+        HEADLINE="⏸️ Deploy deferred — smoke inconclusive (Anthropic account rate-limited); previous version kept running, retrying after ${retry_iso}"
+        STATUS_DESC="Deferred: smoke inconclusive (account rate-limited); retry after ${retry_iso}"
+        log "deferred deployment $DEPLOYMENT_ID until ${retry_iso} (epoch ${retry_epoch})"
+      else
+        STATE="error"
+        HEADLINE="⚠️ Deploy not retried — smoke inconclusive (Anthropic account rate-limited) and the deferral budget is spent or the retry helper is unavailable; previous version kept running — re-dispatch manually"
+        STATUS_DESC="Smoke inconclusive (account rate-limited); deferral budget spent or helper unavailable - manual re-dispatch needed"
+      fi
       ;;
     *)
       STATE="error"
       HEADLINE="🚨 Deploy exited with an unexpected code ${rc}"
+      STATUS_DESC="Deploy exited with an unexpected code ${rc}"
       ;;
   esac
 
-  post_status "$STATE" "$HEADLINE"
+  post_status "$STATE" "$STATUS_DESC"
   send_telegram "${HEADLINE}
 commit: ${TARGET_SHA}
 deployment: ${DEPLOYMENT_ID}

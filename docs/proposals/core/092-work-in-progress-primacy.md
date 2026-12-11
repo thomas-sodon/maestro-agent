@@ -112,7 +112,7 @@ golden test in the 087 house style.
 ## Production Evidence
 
 Live data read strictly read-only from the loop container bind-mount
-`/opt/maestro/data` on 2026-07-11 (window `2026-06-24`→`2026-07-11`,
+`/home/maestro/maestro/data` on 2026-07-11 (window `2026-06-24`→`2026-07-11`,
 the full retained `task_history.jsonl`, 85 records). Numbers reproduced with
 small Python readers over the JSONL tails; PR state via `gh pr view`.
 
@@ -154,14 +154,20 @@ duration spent on non-success outcomes" — a `block`-kind gate that emits a sof
 directive rather than redirecting to the open PR.
 
 **Budget cost** (`usage.jsonl` joined on `task_id`, same window; total loop
-spend `$—`): **`$—` on the 28 zero-landing remediation laps (25
-metered iterations)** and **`$—` pruning the three-plan backlog (23
+spend `$2,577.48`): **`$457.78` on the 28 zero-landing remediation laps (25
+metered iterations)** and **`$213.73` pruning the three-plan backlog (23
 iterations)**.
 
 **Sixteen days of ignored operator instruction** (`messages.jsonl`, 29 non-
-deploy operator messages, `2026-06-26`→`2026-07-11`, paraphrased): the operator
-asked again and again for the unmerged PRs to be tended and fixed, asked why the
-agent could not see the PRs that needed it, and asked what it was working on.
+deploy messages from Thomas, `2026-06-26`→`2026-07-11`):
+
+```
+2026-06-26  Tend your unmerged PRs
+2026-06-28  Why can't you see the PRs that need your handling!
+2026-07-01  They are your PRs, fix them
+2026-07-07  What are you even working on?
+2026-07-11  Fix the problems on your open PRs
+```
 
 ## Prior Point Fixes (whack-a-mole ledger)
 

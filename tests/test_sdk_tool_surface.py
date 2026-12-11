@@ -1,6 +1,6 @@
 """Proposal 142 — the SDK seam enforces each caller's declared tool surface.
 
-Under ``[sdk] enforced_tool_surface_enabled`` the public ``query`` /
+Unconditionally (proposal 161 step 4) the public ``query`` /
 ``create_session`` / ``query_on_session`` delegators derive every call's
 ``tools`` from its caller's :class:`~maestro.tool_surface.ToolSurface`, refuse a
 tool name or MCP server the surface does not admit, refuse a shell-capable
@@ -24,7 +24,6 @@ from maestro.call_policy import CALL_POLICIES, CallPolicy
 from maestro.config import Config
 from maestro.sdk import QueryOptions, QueryResult
 from maestro.tool_surface import (
-    REFLECTION_READ_ONLY,
     REPO_MUTATING,
     TOOL_FREE,
     resolve_call_options,
@@ -70,9 +69,9 @@ def provider() -> Iterator[MagicMock]:
 
 
 @pytest.fixture
-def enabled() -> None:
-    """Turn seam enforcement on (the conftest owner restores it)."""
-    sdk.configure_enforced_tool_surface(_config())
+def configured() -> None:
+    """Bind the seam's tool-surface config (the conftest owner restores it)."""
+    sdk.configure_tool_surface_config(_config())
 
 
 # ── Pure resolver ───────────────────────────────────────────────────────────
@@ -100,16 +99,6 @@ def test_execute_step_shape_resolves() -> None:
     )
     resolved = resolve_call_options(options, _config())
     assert resolved.tools == sorted(REPO_MUTATING.builtins)
-
-
-def test_grounded_contemplation_resolves() -> None:
-    options = QueryOptions(
-        caller="contemplation_session",
-        allowed_tools=["mcp__journal__read_journal"],
-        mcp_servers=_INTROSPECTION,
-    )
-    resolved = resolve_call_options(options, _config())
-    assert resolved.tools == []
 
 
 def test_reflection_names_on_ungrounded_evolution_raise() -> None:
@@ -197,20 +186,7 @@ def test_none_deny_list_filled_from_surface() -> None:
 
 
 @pytest.mark.asyncio
-async def test_flag_off_passes_options_through(provider: MagicMock) -> None:
-    for caller in CALL_POLICIES:
-        options = QueryOptions(caller=caller)
-        assert sdk._resolve_tool_surface_options(options) is options
-    options = QueryOptions(caller="execute_step")
-    session = await sdk.create_session(options=options)
-    assert provider.create_session.call_args.kwargs["options"] is options
-    assert sdk._SESSION_SURFACE_ATTR not in session.__dict__
-    await sdk.query_on_session(session, "p", caller=None)
-    provider.query_on_session.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 async def test_query_resolves_tools(provider: MagicMock) -> None:
     options = QueryOptions(caller="propose_plan")
     await sdk.query("p", options=options)
@@ -220,7 +196,7 @@ async def test_query_resolves_tools(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 async def test_query_refusal_precedes_dispatch(provider: MagicMock) -> None:
     with pytest.raises(ValueError, match="action-gate hooks"):
         await sdk.query("p", options=QueryOptions(caller="execute_step"))
@@ -228,7 +204,7 @@ async def test_query_refusal_precedes_dispatch(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 async def test_session_tag_round_trips(provider: MagicMock) -> None:
     session = await sdk.create_session(
         options=QueryOptions(caller="implementation_session", hooks=_HOOKS),
@@ -239,7 +215,7 @@ async def test_session_tag_round_trips(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 async def test_mismatched_turn_raises(provider: MagicMock) -> None:
     session = await sdk.create_session(
         options=QueryOptions(caller="evolution_session"),
@@ -250,33 +226,18 @@ async def test_mismatched_turn_raises(provider: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
-async def test_rejection_update_self_model_turn_passes(provider: MagicMock) -> None:
+@pytest.mark.usefixtures("configured")
+async def test_rejection_classifier_turn_passes(provider: MagicMock) -> None:
     session = await sdk.create_session(
-        options=QueryOptions(caller="rejection_self_model_session"),
+        options=QueryOptions(caller="rejection_session"),
     )
     assert session.__dict__[sdk._SESSION_SURFACE_ATTR] == TOOL_FREE
-    await sdk.query_on_session(session, "p", caller="update_self_model")
+    await sdk.query_on_session(session, "p", caller="rejection_classifier")
     provider.query_on_session.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
-async def test_grounded_contemplation_update_self_model_turn_passes(
-    provider: MagicMock,
-) -> None:
-    session = await sdk.create_session(
-        options=QueryOptions(
-            caller="contemplation_session", mcp_servers=_INTROSPECTION,
-        ),
-    )
-    assert session.__dict__[sdk._SESSION_SURFACE_ATTR] == REFLECTION_READ_ONLY
-    await sdk.query_on_session(session, "p", caller="update_self_model")
-    provider.query_on_session.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 @pytest.mark.parametrize(
     ("caller", "match"),
     [(None, "no caller tag"), ("not_a_caller", "not registered")],
@@ -290,7 +251,7 @@ async def test_unresolvable_turn_raises(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 @pytest.mark.parametrize("session", [_Session(), object(), MagicMock()])
 async def test_untagged_session_raises(provider: MagicMock, session: Any) -> None:
     with pytest.raises(ValueError, match="no surface tag"):
@@ -298,7 +259,7 @@ async def test_untagged_session_raises(provider: MagicMock, session: Any) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("enabled")
+@pytest.mark.usefixtures("configured")
 async def test_seeded_registry_fault_refuses_turn(provider: MagicMock) -> None:
     session = await sdk.create_session(
         options=QueryOptions(caller="implementation_session", hooks=_HOOKS),
@@ -314,12 +275,20 @@ async def test_seeded_registry_fault_refuses_turn(provider: MagicMock) -> None:
         await sdk.query_on_session(session, "p", caller="auto_fix")
 
 
-def test_configure_toggles_global() -> None:
+def test_configure_binds_global() -> None:
     cfg = _config()
-    sdk.configure_enforced_tool_surface(cfg)
-    assert sdk._enforced_tool_surface_config is cfg
-    sdk.configure_enforced_tool_surface(None)
-    assert sdk._enforced_tool_surface_config is None
+    sdk.configure_tool_surface_config(cfg)
+    assert sdk._tool_surface_config is cfg
+
+
+def test_unconfigured_external_mcp_surface_refuses() -> None:
+    with pytest.raises(ValueError, match="tool_surface: seam not configured"):
+        resolve_call_options(QueryOptions(caller="execute_step", hooks=_HOOKS), None)
+
+
+def test_unconfigured_tool_free_surface_resolves() -> None:
+    resolved = resolve_call_options(QueryOptions(caller="rejection_classifier"), None)
+    assert resolved.tools == []
 
 
 def _production_mcp_config() -> Config:

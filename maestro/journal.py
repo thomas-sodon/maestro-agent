@@ -2,7 +2,7 @@
 
 The journal (``journal.jsonl``) holds only text the model authored in its own
 voice, from the seams :data:`~maestro.types.INNER_THOUGHT_SOURCES` names; its
-tail is read into the contemplation and planning prompts.
+tail is read into the planning prompts.
 Every code-templated record — a deploy notice, a merge, a lifecycle milestone,
 plan bookkeeping, an audit finding, a task outcome — goes through
 :meth:`Journal.record_event` to ``events.jsonl``, which no prompt reads.
@@ -223,11 +223,18 @@ class Journal:
     def read_events_by_type(self, entry_type: str) -> list[JournalEntry]:
         return [e for e in self._load_events() if e.entry_type == entry_type]
 
-    def events_by_date_range(
-        self, start: datetime, end: datetime,
-    ) -> list[JournalEntry]:
-        """Operational records within [start, end] inclusive, oldest first."""
-        return _in_date_range(self._load_events(), start, end)
+    def read_split_events_by_type(self, entry_type: str) -> list[JournalEntry]:
+        """``entry_type`` rows from ``events.jsonl`` only, skipping the legacy file.
+
+        For event kinds first written after the journal/events split, whose
+        rows never sit in the frozen legacy ``journal.jsonl``: a polled reader
+        then avoids re-parsing that whole file on every call.
+        """
+        return [
+            e for e in self._read_rows(self._events_path)
+            if e.entry_type == entry_type
+        ]
+
 
     def read_recent(self, n: int = 20) -> list[JournalEntry]:
         if n <= 0:
@@ -284,34 +291,3 @@ class Journal:
             parts.append(f"{self.format_entry_header(e)}\n{e.content}")
         return "\n\n---\n\n".join(parts)
 
-    def get_recent_narrative(
-        self, max_entries: int = 50, max_chars: int = 3000,
-    ) -> str:
-        """Returns a bounded narrative from the most recent journal entries."""
-        entries = self._load_all()[-max_entries:] if max_entries > 0 else []
-        if not entries:
-            return ""
-        parts = []
-        for e in entries:
-            if not isinstance(e.content, str):
-                continue
-            parts.append(f"{self.format_entry_header(e)}\n{e.content}")
-        if max_chars <= 0:
-            return ""
-        # Find the latest suffix of parts that fits within max_chars.
-        # Use a backward pass with a start-index pointer to avoid O(n²)
-        # behaviour from repeated join() + pop(0) calls.
-        _SEP = "\n\n---\n\n"
-        _sep_len = len(_SEP)
-        total = 0
-        start = len(parts)  # sentinel: nothing selected yet
-        for i in range(len(parts) - 1, -1, -1):
-            needed = len(parts[i]) + (_sep_len if start < len(parts) else 0)
-            if total + needed > max_chars:
-                break
-            total += needed
-            start = i
-        if start >= len(parts):
-            # Fall back: truncate the most recent entry rather than returning nothing
-            return parts[-1][:max_chars] if parts else ""
-        return _SEP.join(parts[start:])

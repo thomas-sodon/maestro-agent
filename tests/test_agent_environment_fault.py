@@ -262,102 +262,6 @@ async def test_implement_plan_replan_sdk_error_demotes_non_transient(  # type: i
     assert stored.last_failure_reason.startswith("Scope replan SDK call failed")
 
 
-async def _run_slice_with_error(agent, error: SDKError) -> MagicMock:  # type: ignore[no-untyped-def]
-    agent.config.multi_pr_proposals_enabled = True
-    agent.memory.save_evolution_plan(_replan_plan())
-    implement_mock = AsyncMock()
-    replan_query = AsyncMock()
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", AsyncMock(side_effect=error)),
-        patch("maestro.loop.implementation.query", replan_query),
-        patch.object(agent.evolution, "implement", implement_mock),
-        patch.object(agent, "_notify_best_effort", AsyncMock()),
-        pytest.raises(SDKError) as raised,
-    ):
-        await agent.implement_plan("p-replan-sdk")
-    assert raised.value is error
-    replan_query.assert_not_awaited()
-    return implement_mock
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [
-        SDKError("rl", category=ErrorCategory.RATE_LIMIT),
-        SDKError("stall", category=ErrorCategory.STREAM_STALL),
-        SDKError("crash", category=ErrorCategory.CLI_CRASH),
-        SDKError("oom", category=ErrorCategory.UNKNOWN, exit_code=137),
-    ],
-    ids=["rate_limit", "stream_stall", "cli_crash", "env_fault"],
-)
-async def test_implement_plan_slice_sdk_error_keeps_approval(  # type: ignore[no-untyped-def]
-    make_agent, error: SDKError,
-) -> None:
-    """#4162: a transient or environment-fault SDK error during the scope
-    slice call re-raises with the plan still ``approved`` and unspent."""
-    agent = make_agent()
-    implement_mock = await _run_slice_with_error(agent, error)
-
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-replan-sdk")
-    assert stored is not None
-    assert stored.status == "approved"
-    assert stored.failure_count == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [
-        SDKError("denied", category=ErrorCategory.AUTH),
-        SDKError("bad request", category=ErrorCategory.UNKNOWN),
-    ],
-    ids=["auth", "unknown_no_exit_code"],
-)
-async def test_implement_plan_slice_sdk_error_demotes_non_transient(  # type: ignore[no-untyped-def]
-    make_agent, error: SDKError,
-) -> None:
-    """#4162: a non-transient, non-environment SDK error during the scope
-    slice call demotes with a slice-naming reason, then re-raises."""
-    agent = make_agent()
-    implement_mock = await _run_slice_with_error(agent, error)
-
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-replan-sdk")
-    assert stored is not None
-    assert stored.status == "failed"
-    assert stored.failure_count == 1
-    assert stored.last_failure_reason is not None
-    assert stored.last_failure_reason.startswith("Scope slice SDK call failed")
-
-
-@pytest.mark.asyncio
-async def test_implement_approved_plans_slice_sdk_error_not_resliced(  # type: ignore[no-untyped-def]
-    make_agent,
-) -> None:
-    """#4162: once a non-transient slice failure demotes the plan, the next
-    dispatcher pass does not pay for another ``propose_plan_chain`` call."""
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-    agent.memory.save_evolution_plan(_replan_plan())
-    chain_mock = AsyncMock(side_effect=SDKError("denied", category=ErrorCategory.AUTH))
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", chain_mock),
-        patch.object(agent.evolution, "implement", AsyncMock()),
-        patch.object(agent.evolution, "ensure_main_branch", MagicMock()),
-        patch.object(agent, "_notify_best_effort", AsyncMock()),
-        patch.object(agent.notifier, "notify", AsyncMock()),
-    ):
-        await agent._implement_approved_plans()
-        await agent._implement_approved_plans()
-
-    assert chain_mock.await_count == 1
-    stored = agent.memory.get_plan("p-replan-sdk")
-    assert stored is not None
-    assert stored.status == "failed"
-
-
 @pytest.mark.asyncio
 async def test_implement_plan_session_connect_oom_leaves_plan_undemoted(  # type: ignore[no-untyped-def]
     make_agent,
@@ -371,9 +275,13 @@ async def test_implement_plan_session_connect_oom_leaves_plan_undemoted(  # type
     from claude_agent_sdk import ProcessError
 
     from maestro.memory import EvolutionPlan
+    from maestro.sdk import configure_tool_surface_config
 
     agent = make_agent()
     agent.config.enable_session_reuse = True
+    # The seam resolves the implementation session's external-MCP surface
+    # against the config every SDK-running CLI command binds.
+    configure_tool_surface_config(agent.config)
     plan = EvolutionPlan(
         plan_id="p-connect-oom",
         title="Connect OOM Test",

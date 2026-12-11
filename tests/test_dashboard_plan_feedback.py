@@ -15,7 +15,11 @@ from maestro.evolution import EvolutionEngine
 from maestro.executor import Executor
 from maestro.journal import Journal
 from maestro.memory import EvolutionPlan, Memory, compute_plan_content_hash
-from maestro.messaging import DASHBOARD_FEEDBACK_MESSAGE_ID_PREFIX, MessageStore
+from maestro.messaging import (
+    DASHBOARD_FEEDBACK_MESSAGE_ID_PREFIX,
+    Message,
+    MessageStore,
+)
 from maestro.notifications.base import NullNotifier
 from maestro.plan_feedback import FEEDBACK_TEXT_MAX_CHARS, truncate_hash_prefix
 from maestro.planner import Planner
@@ -195,3 +199,75 @@ async def test_feedback_full_ledger_409(mem_fs: dict[str, str]) -> None:
     assert r.status_code == 409
     assert "unaddressed" in r.json()["error"]
     assert agent.message_store.get_recent(10) == []
+
+
+@pytest.mark.asyncio
+async def test_queued_feedback_counts_toward_cap(mem_fs: dict[str, str]) -> None:
+    from maestro.plan_feedback import MAX_UNADDRESSED_FEEDBACK
+
+    app, agent = _make_app()
+    plan = _seed(agent)
+    for _ in range(MAX_UNADDRESSED_FEEDBACK):
+        r = await _post(
+            app, {"content_hash": plan.plan_content_hash, "text": "queue me"},
+        )
+        assert r.status_code == 200
+    assert len(agent.message_store.get_recent(10)) == MAX_UNADDRESSED_FEEDBACK
+
+    r = await _post(app, {"content_hash": plan.plan_content_hash, "text": "overflow"})
+
+    assert r.status_code == 409
+    assert "unaddressed" in r.json()["error"]
+    assert len(agent.message_store.get_recent(10)) == MAX_UNADDRESSED_FEEDBACK
+
+
+@pytest.mark.asyncio
+async def test_queued_feedback_count_filters(mem_fs: dict[str, str]) -> None:
+    app, agent = _make_app()
+    plan = _seed(agent)
+    prefix = truncate_hash_prefix(plan.plan_content_hash)
+    store = agent.message_store
+
+    # Two real unaddressed queued rows for this plan.
+    for i in range(2):
+        store.save_message(Message(
+            message_id=f"real{i}", timestamp="2026-10-01T00:00:00Z",
+            sender="thomas", content="revise", message_type="plan_feedback",
+            reply_to=f"p1@{prefix}",
+        ))
+    # Unread plan_feedback for another plan — not counted.
+    store.save_message(Message(
+        message_id="other", timestamp="2026-10-01T00:00:00Z",
+        sender="thomas", content="x", message_type="plan_feedback",
+        reply_to=f"p2@{prefix}",
+    ))
+    # A read row for this plan — not counted.
+    store.save_message(Message(
+        message_id="readrow", timestamp="2026-10-01T00:00:00Z",
+        sender="thomas", content="x", message_type="plan_feedback",
+        reply_to=f"p1@{prefix}", read=True,
+    ))
+    # An unread non-plan_feedback row for this plan — not counted.
+    store.save_message(Message(
+        message_id="instr", timestamp="2026-10-01T00:00:00Z",
+        sender="thomas", content="x", message_type="instruction",
+        reply_to=f"p1@{prefix}",
+    ))
+    # An already-folded unread row — message_id in the ledger, not counted.
+    store.save_message(Message(
+        message_id="folded", timestamp="2026-10-01T00:00:00Z",
+        sender="thomas", content="x", message_type="plan_feedback",
+        reply_to=f"p1@{prefix}",
+    ))
+    assert agent.memory.add_plan_feedback(
+        "p1", "folded text", source="telegram", content_hash_seen=prefix,
+        feedback_id="folded",
+    )
+    # Addressed, so it no longer counts as unaddressed; its id stays in the
+    # ledger so the queued count must not double-count the unread row too.
+    assert agent.memory.mark_feedback_addressed("p1", {"folded"}, "done")
+
+    r = await _post(app, {"content_hash": plan.plan_content_hash, "text": "more"})
+
+    assert r.status_code == 200
+    assert r.json()["status"] == "queued"

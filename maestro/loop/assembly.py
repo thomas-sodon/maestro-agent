@@ -19,20 +19,18 @@ reads is imported from its defining module, so a test patches it as
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from maestro import conscious_workspace, deed_ledger
+from maestro import deed_ledger
 from maestro.audit_checks import (
     JsonImpactReviewSurfacedStore,
     JsonlGateActivationLedger,
 )
 from maestro.audit_checks_calibration import (
     JsonlPredictionLedger,
-    JsonlPremiseLedger,
 )
 from maestro.audit_checks_phantom import (
     JsonOrphanedCureStore,
-    JsonUnconfirmedOwnLandingStore,
 )
 from maestro.audit_checks_settlement import (
     JsonlSettledVerdictsLedger,
@@ -41,7 +39,6 @@ from maestro.config import Config
 from maestro.consciousness import Consciousness
 from maestro.contributions import ContributionTracker
 from maestro.cost_tracking import JsonlCostSampleStore
-from maestro.directive_ledger import JsonlDroppedDirectiveLedger
 from maestro.escalation_bridge import JsonEscalationLedger
 from maestro.executor import Executor
 from maestro.journal import Journal
@@ -50,7 +47,7 @@ from maestro.loop.iteration import _LOOP_PHASES
 from maestro.loop.lifecycle import LifecycleController
 from maestro.loop.phases import REGISTERED_PHASE_NAMES, validate_registered_phase_order
 from maestro.loop.pr_remediation import PrRemediationController
-from maestro.loop.task_generation import TaskGenerator
+from maestro.loop_state import LoopStateStore
 from maestro.memory import JsonlVersionArchiveLedger, Memory
 from maestro.outcome_grounding import JsonMergeRequestServicedStore
 from maestro.planner import Planner
@@ -74,10 +71,8 @@ from maestro.settlement_record_reconciler import (
     StandDownVerdictReconciler,
 )
 from maestro.state_store import (
-    SqliteConsciousEpisodeLedger,
     SqliteCostSampleStore,
     SqliteDeedLedger,
-    SqliteDroppedDirectiveLedger,
     SqliteEscalationLedger,
     SqliteFetchTruthLedger,
     SqliteGateActivationLedger,
@@ -86,10 +81,8 @@ from maestro.state_store import (
     SqliteMergeRequestServicedStore,
     SqliteObligationForkLedger,
     SqliteOrphanedCureStore,
-    SqliteOwnedBacklogLedger,
     SqlitePredictionLedger,
     SqlitePreflightPassStore,
-    SqlitePremiseLedger,
     SqlitePRLedger,
     SqlitePrProvenanceLedger,
     SqliteRemediationTrackerStore,
@@ -97,11 +90,9 @@ from maestro.state_store import (
     SqliteSettlementReconciliationLedger,
     SqliteStandDownVerdictLedger,
     SqliteTaskQueue,
-    SqliteUnconfirmedOwnLandingStore,
     SqliteVersionArchiveLedger,
     StateStore,
 )
-from maestro.stats import JsonlOwnedBacklogLedger
 from maestro.task_queue import TaskQueue
 
 if TYPE_CHECKING:
@@ -131,24 +122,16 @@ def assemble_agent(
     vcs: VCSClient | None = None,
     email_client: EmailClient | None = None,
     issues: IssueTracker | None = None,
-    agent_tools: dict[str, Any] | None = None,
 ) -> None:
     agent.config = config
     agent.consciousness = consciousness
+    agent.loop_state = LoopStateStore(config.memory_dir)
     agent.journal = journal
     agent.memory = memory
     agent.executor = executor
     agent.planner = planner
     agent.evolution = evolution
     agent.notifier = notifier
-    # The introspection tool registry (``{"registry": ToolRegistry}``, the
-    # same shape ``Executor`` receives). Present only when built via
-    # ``cli._build_agent``; ``None`` for the many test constructions that omit
-    # it. Read solely by ``_grounded_reflection_active`` /
-    # ``_build_contemplation_session_options`` to grant the priced reflection
-    # its bounded read-only retrieval surface behind
-    # ``[loop] grounded_reflection_enabled`` (proposal 132).
-    agent._agent_tools = agent_tools
     agent.message_store = message_store
     agent.email_client = email_client
     if issues is not None:
@@ -165,8 +148,9 @@ def assemble_agent(
         config.workspace, config.memory_dir,
         git_timeout=config.git_quick_timeout,
     )
-    # Candidate-task queue. ``generate_task`` enqueues pre-vetted ideas;
-    # ``_run_task_phase`` pops the head every iteration. Default: the
+    # Legacy candidate-task queue. It has no writer since self-directed
+    # generation was retired (proposal 169); ``_run_task_phase`` pops a
+    # surviving head. Default: the
     # JSON-backed queue stored alongside ``task_history.jsonl``. When
     # ``[paths] sqlite_state_enabled`` is set, the same FIFO round-trips
     # through ``state.db`` via :class:`SqliteTaskQueue`, seeded once from the
@@ -181,11 +165,6 @@ def assemble_agent(
     # the same flag and shares the *same* ``StateStore`` instance when on
     # (seeded once from the legacy ``deed_ledger.jsonl`` so the all-time count
     # survives the flip; the JSONL sidecar is retained as flag-off rollback).
-    # The owned-backlog ledger — one snapshot per contemplation of the
-    # ``pending_review`` backlog size, whose signed delta the OWNED-NET-DELTA
-    # sensor surfaces — rides the same flag and shared ``StateStore`` too
-    # (seeded once from ``owned_backlog_ledger.jsonl`` so the cycle-over-cycle
-    # history survives the flip; the JSONL sidecar is flag-off rollback).
     # The PR-admission provenance ledger — one row per tend-route
     # re-admission into ``pending_pr_requests``, whose trailing window the
     # PR-READMISSION sensor reads — rides the same flag and shared
@@ -215,13 +194,9 @@ def assemble_agent(
     # the JSON sidecar is flag-off rollback). Unlike the append-only marker
     # ledgers it is a per-PR *keyed replace*: only the latest passing head
     # matters, so its table upserts on the ``pr_number`` primary key.
-    # Conscious-episode ledger (proposal 130) — the append-only store the
-    # observe-only ``attend`` phase writes one immutable episode to per pass.
-    # Dual-store like ``deed_ledger``: both adapters satisfy
-    # ``ConsciousEpisodeBackend`` so every call site stays unbranched.
     # The gate-activation trace — the append-only record of every gate firing,
-    # read back by the fire-rate / directive-compliance / phantom-landing /
-    # narration-conversion sensors and the data-sufficiency instrument — rides
+    # read back by the ``measure-gate-triggers`` fire-rate read and the
+    # other ``cli.py`` gate-activation read surfaces — rides
     # the same flag and shared ``StateStore`` when on (seeded once from the
     # legacy ``gate_activations.jsonl`` so the all-time trace survives the
     # flip; the JSONL sidecar is retained flag-off rollback). A pure append
@@ -229,25 +204,15 @@ def assemble_agent(
     # writer sites and the loop-side readers never branch on which is live
     # (proposal 106).
     # The prediction sensor ledger — the append-only log of task-outcome
-    # predictions, priced-reflection self-predictions, and their deferred
-    # verdicts, read back by the prediction-accuracy sensor, the reflection
-    # confrontation, the data-sufficiency instrument, and the
-    # ``measure-fork-authorship`` CLI — rides the same flag and shared
+    # predictions and their deferred verdicts (legacy priced-reflection rows
+    # still round-trip), write-only since the prediction-accuracy sensor and
+    # the data-sufficiency instrument were retired (proposal 169 step 4) — rides the same flag and shared
     # ``StateStore`` when on (seeded once from the legacy ``predictions
     # .jsonl`` so the all-time trace survives the flip; the JSONL sidecar is
     # retained flag-off rollback). Both adapters satisfy
     # :class:`PredictionBackend`, so every writer and reader routes through
     # the injected backend and never branches on which store is live
     # (proposal 106).
-    # The premise-accuracy leading indicator (issue #2304) — the append-only
-    # log of, per accepted self-directed task, how many ``.py`` paths its
-    # goal referenced and how many of those are missing on disk, read back by
-    # the ``measure-premise-accuracy`` CLI. Rides the same flag and shared
-    # ``StateStore`` when on (seeded once from the legacy
-    # ``premise_observations.jsonl`` so the trace survives the flip; the JSONL
-    # sidecar is retained flag-off rollback). Both adapters satisfy
-    # :class:`PremiseBackend`, so the accept-site writer and the CLI reader
-    # never branch on which store is live (the proposal 106 dual-store fold).
     # The per-PR remediation ledger — one durable ``PRLedgerEntry`` per open
     # PR (its last-observed ``origin/<branch>`` head, per-head attempt budget,
     # and sticky ``stuck`` latch) — rides the same flag and shared
@@ -268,7 +233,7 @@ def assemble_agent(
     # live (proposal 106).
     # The escalation-standdown ledger — the durable ``number``-keyed "handed
     # up to Thomas — stop minting remediation laps" records (per-PR handoffs
-    # plus issue-keyed claimed-escalation rows), each with its serviced
+    # plus legacy issue-keyed claimed-escalation rows), each with its serviced
     # carve-out set and optional expiry — rides the same flag and shared
     # ``StateStore`` when on (seeded once from the legacy
     # ``escalation_handoffs.json`` so the in-flight standdowns survive the
@@ -284,14 +249,6 @@ def assemble_agent(
         )
         agent.cost_samples = SqliteCostSampleStore(state_store)
         agent.deed_ledger = SqliteDeedLedger(
-            state_store,
-            legacy_jsonl_dir=config.memory_dir,
-        )
-        agent.conscious_episodes = SqliteConsciousEpisodeLedger(
-            state_store,
-            legacy_jsonl_dir=config.memory_dir,
-        )
-        agent.owned_backlog = SqliteOwnedBacklogLedger(
             state_store,
             legacy_jsonl_dir=config.memory_dir,
         )
@@ -315,19 +272,11 @@ def assemble_agent(
             state_store,
             legacy_json_dir=config.memory_dir,
         )
-        agent.dropped_directives = SqliteDroppedDirectiveLedger(
-            state_store,
-            legacy_jsonl_dir=config.memory_dir,
-        )
         agent.settled_verdicts = SqliteSettledVerdictsLedger(
             state_store,
             legacy_jsonl_dir=config.memory_dir,
         )
         agent.stand_down_verdicts = SqliteStandDownVerdictLedger(
-            state_store,
-            legacy_jsonl_dir=config.memory_dir,
-        )
-        agent.unconfirmed_own_landing = SqliteUnconfirmedOwnLandingStore(
             state_store,
             legacy_jsonl_dir=config.memory_dir,
         )
@@ -352,10 +301,6 @@ def assemble_agent(
             legacy_jsonl_dir=config.memory_dir,
         )
         agent.predictions = SqlitePredictionLedger(
-            state_store,
-            legacy_jsonl_dir=config.memory_dir,
-        )
-        agent.premise_observations = SqlitePremiseLedger(
             state_store,
             legacy_jsonl_dir=config.memory_dir,
         )
@@ -399,10 +344,6 @@ def assemble_agent(
         )
         agent.cost_samples = JsonlCostSampleStore(config.cost_samples_path)
         agent.deed_ledger = deed_ledger.JsonlDeedLedger(config.memory_dir)
-        agent.conscious_episodes = conscious_workspace.JsonlConsciousEpisodeLedger(
-            config.memory_dir,
-        )
-        agent.owned_backlog = JsonlOwnedBacklogLedger(config.memory_dir)
         agent.pr_provenance = JsonlPrProvenanceLedger(config.memory_dir)
         agent.settlement_reconciliations = (
             JsonlSettlementReconciliationLedger(config.memory_dir)
@@ -410,16 +351,10 @@ def assemble_agent(
         agent.obligation_fork = JsonlObligationForkLedger(config.memory_dir)
         agent.fetch_truth = JsonlFetchTruthLedger(config.memory_dir)
         agent.preflight_passes = JsonPreflightPassLedger(config.memory_dir)
-        agent.dropped_directives = JsonlDroppedDirectiveLedger(
-            config.memory_dir,
-        )
         agent.settled_verdicts = JsonlSettledVerdictsLedger(
             config.memory_dir,
         )
         agent.stand_down_verdicts = JsonlStandDownVerdictLedger(
-            config.memory_dir,
-        )
-        agent.unconfirmed_own_landing = JsonUnconfirmedOwnLandingStore(
             config.memory_dir,
         )
         agent.orphaned_cure = JsonOrphanedCureStore(
@@ -434,7 +369,6 @@ def assemble_agent(
         agent.lever_attempts = JsonlLeverAttemptsLedger(config.memory_dir)
         agent.gate_activations = JsonlGateActivationLedger(config.memory_dir)
         agent.predictions = JsonlPredictionLedger(config.memory_dir)
-        agent.premise_observations = JsonlPremiseLedger(config.memory_dir)
         agent.version_archive = JsonlVersionArchiveLedger(config.memory_dir)
         agent.pr_ledger_backend = JsonPRLedger(config.memory_dir)
         agent.remediation_tracker_backend = JsonRemediationTrackerStore(
@@ -491,12 +425,8 @@ def assemble_agent(
     # tend-feedback router, dequeue-face gates, and preflight; the
     # same-named agent methods are thin delegating shims.
     agent._pr_remediation = PrRemediationController(agent)
-    # Task-generation collaborator (proposal 068 step 2). Holds the
-    # ``generate_task`` queue curator with its gate stack; the agent
-    # method is a one-line delegating shim.
-    agent._task_generator = TaskGenerator(agent)
     # Lifecycle/throttle collaborator (proposal 068 step 3). Holds the
-    # phase-cadence gate, lifecycle-cursor reader, status update, and
+    # phase-cadence gate, lifecycle-cursor reader, and
     # throttle/peak/maintenance transition notifiers behind shims.
     agent._lifecycle = LifecycleController(agent)
     # Phase-runner registry (proposal 106). Maps every ``_LOOP_PHASES``
@@ -504,8 +434,8 @@ def assemble_agent(
     # resolves each with one table lookup — phase order and phase bodies
     # are both data now, with no surviving inline ``elif phase == "..."``
     # ladder. The registry covers the persistent-session phases
-    # (``contemplate`` / ``evolve`` / ``curate_pending_plans`` share the
-    # promoted ``self._session_a`` / ``self._session_b``) alongside the mechanical
+    # (``evolve`` / ``curate_pending_plans`` share the promoted
+    # ``self._session_b``) alongside the mechanical
     # phases. Each runner is
     # referenced by attribute here (not by string) so the symbol use is
     # statically visible — guarding against the uncalled-symbol gate. The
@@ -518,17 +448,10 @@ def assemble_agent(
         "check_contributions": agent._phase_check_contributions,
         "process_messages": agent._phase_process_messages,
         "tend_evolution_prs": agent._phase_tend_evolution_prs,
-        "attend": agent._phase_attend,
-        "contemplate": agent._phase_contemplate,
         "respond_to_messages": agent._phase_respond_to_messages,
         "implement_approved_plans": agent._phase_implement_approved_plans,
         "check_merged_plans": agent._phase_check_merged_plans,
-        "review_artifacts": agent._phase_review_artifacts,
-        "execute_approved_publications": (
-            agent._phase_execute_approved_publications
-        ),
         "process_rejected_plans": agent._phase_process_rejected_plans,
-        "generate_task": agent._phase_generate_task,
         "run_task": agent._phase_run_task,
         "evolve": agent._phase_evolve,
         "audit_self_model": agent._phase_audit_self_model,
@@ -578,6 +501,9 @@ def assemble_agent(
     # merge-truth memo; a fact past ``[loop] merge_truth_ttl_seconds`` is
     # re-observed. Reuses the same TTL discipline as ``_merge_truth_memo``.
     agent._pr_readiness_memo = {}
+    # Per-iteration failed-thread-scan flag, written beside each readiness
+    # observation and cleared with it.
+    agent._thread_scan_failed_memo = {}
     # Per-iteration cache of the CI-failure oracle's surfaced-line fact
     # (proposal 102 follow-on): ``pr_number -> did the failing-check log yield
     # a concrete first-error line this lap``. Written in
@@ -599,8 +525,8 @@ def assemble_agent(
     # merge-truth / readiness memos.
     agent._ahead_of_origin_memo = {}
     # Per-iteration snapshot of the open own ``maestro/evolve/*`` PR
-    # enumeration for the WIP-focus gatherer (proposal 092). Both the
-    # head-of-chain ``wip_primacy`` gate and the audit→directive bridge can
+    # enumeration for the WIP-focus gatherer (proposal 092). Several readers
+    # (the evolve-implementation deferral and the remediation streak cap) can
     # call ``_current_task_focus`` in one iteration; the readiness memo above
     # already dedupes the per-PR observation, but the ``gh pr list`` call
     # behind ``get_open_evolution_pr_states`` was not memoized. Dedicated to
@@ -629,15 +555,15 @@ def assemble_agent(
     agent._signal_handlers_installed = False
     agent._iteration_usage = None
     # Per-iteration dedup for non-budget-gated cadence phases
-    # (``review_artifacts``, ``tend_evolution_prs``, ``audit_self_model``).
+    # (``tend_evolution_prs``, ``audit_self_model``, ``dream``).
     # During a budget throttle the iteration counter freezes (see
     # ``run_loop``), so a frozen ``iteration % N == 0`` value would
     # otherwise re-fire those phases on every wall-clock body. This
     # process-local map remembers the last iteration value at which each
     # phase fired and short-circuits a repeat fire on the same value.
     # Not persisted across restarts: on restart, ``first_iteration_after_restart``
-    # bypasses the dedup for the two phases that honor it; the third
-    # (``audit_self_model``) is gated only by cadence, so any harmless
+    # bypasses the dedup for ``tend_evolution_prs``, which honors it;
+    # ``audit_self_model`` is gated only by cadence, so any harmless
     # extra fire on restart is bounded to one cycle.
     agent._last_phase_iteration = {}
     # Consecutive-remediation streak counter (process-local). Counts how
@@ -651,15 +577,6 @@ def assemble_agent(
     # is harmless (at most ``cap`` extra remediation slots before the cap
     # re-engages).
     agent._consecutive_remediation = 0
-    # Iteration-start status update fires once per unique iteration
-    # value. Under budget throttle the iteration counter freezes (see
-    # ``run_loop``) and on mid-iteration resume it doesn't change
-    # either — without this guard each frozen / resumed body would
-    # re-send an identical ``<b>Iter N</b> — Starting`` Telegram
-    # message. Process-local; on restart the first body re-sends once
-    # and then dedups, matching the bounded-extra-fire semantics of
-    # ``_last_phase_iteration``.
-    agent._last_status_iteration = None
     # Loop progress cursor — updated after every phase so that
     # ``shutdown()`` can persist where we are without needing parameters.
     # ``_resume_phase is None`` means "the iteration named in
@@ -700,69 +617,25 @@ def assemble_agent(
     # mirror them to ``lifecycle.json``. On a mid-iteration rate-limit
     # retry or restart we restore these from disk so the resumed phase
     # sees the same context the failed pass had.
-    agent._iter_message_context = ""
-    # Reply-worthy subset of it (no pre-deploy notices).
+    # Reply-worthy message context (no pre-deploy notices).
     agent._iter_reply_context = ""
-    agent._iter_reflection = ""
-    # Snapshot built once per fresh iteration for the status update and
-    # reused by ``contemplate`` (#1211). Not persisted to lifecycle.json:
-    # a cold mid-iteration resume (fresh process) leaves it ``None`` so
-    # ``contemplate`` falls back to building its own. The status block
-    # overwrites it on every fresh iteration before ``contemplate`` runs,
-    # so no per-iteration reset is needed (a reset would run after the
-    # status block that populates it and clobber the fresh snapshot).
-    agent._iter_diag_snapshot = None
-    # Conscious-access workspace continuity (proposal 130). The id of the
-    # most recently recorded ``ConsciousMoment``, mirrored into both lifecycle
-    # writers and restored at ``run_loop`` startup so the next ``attend`` pass
-    # can prove a ``linked`` continuity (predecessor id == restored id) rather
-    # than mislabelling a normal restart as a ``disabled_interval``.
-    agent._active_conscious_moment_id = None
-    # The full active moment (proposal 130 broadcast) and the receipts proving
-    # which consumer received it this iteration. The moment is retained in
-    # memory by ``_phase_attend`` so ``_broadcast_moment_prefix`` can render it
-    # without a ledger re-read; the receipts are reset per moment and, at the
-    # iteration-completion seam, persisted into a superseding episode by
-    # ``_finalize_conscious_episode``.
-    agent._active_conscious_moment = None
-    agent._active_broadcast_receipts = []
-    # Plan ids that cited this iteration's moment (proposal 130); appended by
-    # ``evolve`` on the lone-``propose_plan`` path when broadcast is active,
-    # drained into the finalized episode's ``cited_plan_ids`` and cleared by
-    # ``_finalize_conscious_episode``, and reset each iteration by
-    # ``_phase_attend`` alongside the receipt list.
-    agent._active_cited_plan_ids = []
-    # Task ids that cited this iteration's moment (proposal 130); the
-    # task-generation analogue of ``_active_cited_plan_ids``. Appended by
-    # ``generate_task`` for each *surviving* enqueued task carrying a stamped
-    # ``workspace_moment_id`` (post queue-cap), drained into the finalized
-    # episode's ``cited_task_ids`` and cleared by
-    # ``_finalize_conscious_episode``, and reset each iteration by
-    # ``_phase_attend`` alongside the receipt list.
-    agent._active_cited_task_ids = []
-    # One-shot marker set in ``run_loop`` from the startup ``crashed`` flag
-    # and consumed by the first ``attend`` pass, so a moment recorded after a
-    # crash is classified ``crash_gap`` rather than ``linked``.
-    agent._pending_crash_gap = False
+    agent._iter_reply_to_id = None
     # Gaps the stuck-gap tripwire (proposal 155 step 5) labelled
     # ``needs-decision`` this tick, queued by ``select_fuel`` and drained by
     # ``deliver_gap_decision_asks`` right after evolve's fuel read.
     agent._pending_gap_asks = []
-    # SDK session IDs for phase-level session reuse. Populated when
+    # SDK session ID for phase-level session reuse. Populated when
     # ``enable_session_reuse`` is true AND a session has produced at least
     # one response in the current iteration. Persisted to lifecycle.json
     # so a retry/restart can resume the transcript via ``--resume``.
-    agent._iter_session_a_id = None
     agent._iter_session_b_id = None
     # Per-iteration persistent phase sessions (proposal 106). Promoted from
     # ``run_loop`` locals so the migrated ``_phase_*`` runners — which are
     # bound methods and cannot touch a caller's locals — can share the
-    # slot-A (contemplation) and slot-B (evolution/curation) sessions the loop
-    # threads across phases. Reset to None at the top of each iteration
+    # slot-B (evolution/curation) session the loop threads across phases. Reset to None at the top of each iteration
     # body, disconnected and nulled in the iteration-end ``finally``. The
     # ``_iter_session_*_id`` string mirrors above are a separate concern
     # (persisted SDK resume ids) and stay independent.
-    agent._session_a = None
     agent._session_b = None
     # True when the current iteration is being resumed mid-phase (either
     # from disk on startup, or from the in-process rate-limit handler

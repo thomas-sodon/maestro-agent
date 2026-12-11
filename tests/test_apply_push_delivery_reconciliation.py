@@ -4,8 +4,9 @@
 The stage is the verbatim lift of ``run``'s ``# 5-push.`` block (proposal 106):
 the idempotent backstop push *behind* the agent's own delivery, then the
 reconciliation that maps this lap's delivery truth (``push_delivered`` /
-``push_error``) onto the honest marker inside ``remediation_note`` and fires the
-fire-or-close directive on an owned-but-undelivered push. These tests call the
+``push_error``) onto the honest marker inside ``remediation_note``, stamping
+``OWNED_PUSH_AVAILABLE`` on an owned-but-undelivered push without any
+self-model I/O. These tests call the
 method directly with keyword args and pin each delivery-truth arm — every
 external (``_vcs.push`` / ``.fetch`` / ``.commits_not_on_remote``,
 ``_fetch_origin_for_merge_truth``, and the mem_fs-backed consciousness) is
@@ -16,12 +17,24 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from maestro.loop.pr_remediation import _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE
 from maestro.loop.task_delivery import apply_push_delivery_reconciliation
 from maestro.pr_remediation_state import Marker
 from maestro.vcs import VCSError
 
 _PR_BRANCH = "maestro/evolve/ep700"
+
+
+def _spy_self_model(agent) -> None:  # type: ignore[no-untyped-def]
+    """Replace the self-model I/O seams with spies the stage must never call."""
+    agent.consciousness.load_self_model = MagicMock()
+    agent.consciousness.save_self_model = MagicMock()
+    agent.consciousness.mutate_self_model = MagicMock()
+
+
+def _assert_no_self_model_io(agent) -> None:  # type: ignore[no-untyped-def]
+    agent.consciousness.load_self_model.assert_not_called()
+    agent.consciousness.save_self_model.assert_not_called()
+    agent.consciousness.mutate_self_model.assert_not_called()
 
 
 def test_branch_mismatch_guard_skips_push_note_unchanged(
@@ -57,7 +70,7 @@ def test_clean_deliver_swaps_to_delivered_marker(
 ) -> None:
     """Clean deliver arm: a first-try push success stamps ``push_delivered`` True
     and swaps the ``AWAITING_TEND_PUSH`` costume for ``DELIVERED_AWAITING_MERGE``
-    — no fetch/retry, no fire-or-close directive."""
+    — no fetch/retry, no self-model write."""
     agent = make_agent()
     note = f"Resolved — {Marker.AWAITING_TEND_PUSH} on PR #700."
 
@@ -78,7 +91,6 @@ def test_clean_deliver_swaps_to_delivered_marker(
     agent._vcs.fetch.assert_not_called()
     assert Marker.DELIVERED_AWAITING_MERGE in out_note
     assert Marker.AWAITING_TEND_PUSH not in out_note
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 def test_first_push_fails_then_retry_succeeds(
@@ -108,13 +120,15 @@ def test_first_push_fails_then_retry_succeeds(
     assert Marker.DELIVERED_AWAITING_MERGE in out_note
 
 
-def test_both_pushes_fail_owned_marker_suffix_and_directive(
+def test_both_pushes_fail_owned_marker_suffix_no_self_model(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """Both-fail arm: both attempts raise, so ``push_delivered`` is False and
     ``push_error`` is carried; the marker becomes ``OWNED_PUSH_AVAILABLE`` with a
-    PUSH FAILED suffix and the fire-or-close directive fills the empty slot."""
+    PUSH FAILED suffix, the WARNING names the owned push, and the self-model is
+    never touched."""
     agent = make_agent()
+    _spy_self_model(agent)
     agent._vcs.push.side_effect = VCSError("remote rejected")
     note = f"Resolved — {Marker.AWAITING_TEND_PUSH}."
 
@@ -136,10 +150,7 @@ def test_both_pushes_fail_owned_marker_suffix_and_directive(
     assert Marker.OWNED_PUSH_AVAILABLE in out_note
     assert f"PUSH FAILED: {push_error}" in out_note
     assert Marker.AWAITING_TEND_PUSH not in out_note
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert "#700" in model.next_task_directive
-    assert _PR_BRANCH in model.next_task_directive
+    _assert_no_self_model_io(agent)
 
 
 def test_fetch_failure_during_retry_still_retries_push(
@@ -170,15 +181,16 @@ def test_fetch_failure_during_retry_still_retries_push(
     assert Marker.DELIVERED_AWAITING_MERGE in out_note
 
 
-def test_never_attempted_owned_ahead_appends_marker_and_fires_directive(
+def test_never_attempted_owned_ahead_appends_marker(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """Never-attempted-OWNED_AHEAD arm: the push is never attempted (branch
     mismatch) but git proves the branch is ahead of origin, so the reachability
     probe resolves ``OWNED_PUSH_AVAILABLE``; since the note carries no
-    ``AWAITING_TEND_PUSH`` to swap, the owned marker is *appended* and the
-    directive fires into the empty slot — with no PUSH FAILED suffix."""
+    ``AWAITING_TEND_PUSH`` to swap, the owned marker is *appended* — with no
+    PUSH FAILED suffix and no self-model write."""
     agent = make_agent()
+    _spy_self_model(agent)
     agent._fetch_origin_for_merge_truth = MagicMock()  # type: ignore[method-assign]
     agent._vcs.commits_not_on_remote.return_value = 2  # OWNED_AHEAD
     note = "Resolved partially — completeness-gate note without a marker."
@@ -200,52 +212,46 @@ def test_never_attempted_owned_ahead_appends_marker_and_fires_directive(
     assert out_note.startswith(note)
     assert Marker.OWNED_PUSH_AVAILABLE in out_note
     assert "PUSH FAILED" not in out_note
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert "#700" in model.next_task_directive
+    _assert_no_self_model_io(agent)
 
 
-def test_owned_push_leaves_occupied_directive_slot_untouched(
-    make_agent,  # type: ignore[no-untyped-def]
+def test_owned_push_warning_names_the_next_lap(
+    make_agent, caplog,  # type: ignore[no-untyped-def]
 ) -> None:
-    """Occupied-slot arm: on a failed owned push, a pre-set
-    ``next_task_directive`` (a higher-precedence bridge that already spoke) is
-    preserved — the fire-or-close directive fills only an empty slot."""
+    """The owned-push WARNING still fires loudly and leaves the push to the next
+    lap or Tend rather than naming any directive route."""
     agent = make_agent()
-    model = agent.consciousness.load_self_model()
-    model.next_task_directive = "PRE-SET: higher-precedence bridge already spoke"
-    agent.consciousness.save_self_model(model)
     agent._vcs.push.side_effect = VCSError("remote rejected")
     note = f"Resolved — {Marker.AWAITING_TEND_PUSH}."
 
-    push_delivered, _push_error, out_note = (
-        apply_push_delivery_reconciliation(
-            agent,
-            branch_name=_PR_BRANCH,
-            pr_branch=_PR_BRANCH,
-            outcome="success",
-            remediation_note=note,
-            remediation_pr_num=700,
+    with caplog.at_level("WARNING", logger="maestro"):
+        push_delivered, _push_error, out_note = (
+            apply_push_delivery_reconciliation(
+                agent,
+                branch_name=_PR_BRANCH,
+                pr_branch=_PR_BRANCH,
+                outcome="success",
+                remediation_note=note,
+                remediation_pr_num=700,
+            )
         )
-    )
 
     assert push_delivered is False
     assert Marker.OWNED_PUSH_AVAILABLE in out_note
-    reloaded = agent.consciousness.load_self_model()
-    assert (
-        reloaded.next_task_directive
-        == "PRE-SET: higher-precedence bridge already spoke"
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any(
+        "leaving the owned push for the next lap or Tend" in m for m in warnings
     )
 
 
-def test_owned_push_without_pr_number_skips_directive(
+def test_owned_push_without_pr_number_records_marker(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """No-PR-number arm: a failed owned push with ``remediation_pr_num=None``
     still records ``OWNED_PUSH_AVAILABLE`` (marker + PUSH FAILED suffix) and logs
-    loudly, but the ``if remediation_pr_num is not None and pr_branch:`` guard's
-    false branch fires no fire-or-close directive — the empty slot stays empty."""
+    loudly, with no self-model write."""
     agent = make_agent()
+    _spy_self_model(agent)
     agent._vcs.push.side_effect = VCSError("remote rejected")
     note = f"Resolved — {Marker.AWAITING_TEND_PUSH}."
 
@@ -264,7 +270,7 @@ def test_owned_push_without_pr_number_skips_directive(
     assert push_error is not None
     assert Marker.OWNED_PUSH_AVAILABLE in out_note
     assert f"PUSH FAILED: {push_error}" in out_note
-    assert not agent.consciousness.load_self_model().next_task_directive
+    _assert_no_self_model_io(agent)
 
 
 def test_none_remediation_note_skips_reconciliation(
@@ -272,7 +278,7 @@ def test_none_remediation_note_skips_reconciliation(
 ) -> None:
     """No-note delivered arm: the backstop push runs on a deliverable outcome
     and lands, so a note-less lap has nothing to reconcile — the return note
-    stays None and no directive is fired."""
+    stays None."""
     agent = make_agent()
 
     push_delivered, push_error, out_note = (
@@ -290,7 +296,6 @@ def test_none_remediation_note_skips_reconciliation(
     assert push_error is None
     assert out_note is None
     agent._vcs.push.assert_called_once_with(_PR_BRANCH)
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 def _settled(agent, settled: bool) -> MagicMock:  # type: ignore[no-untyped-def]
@@ -299,13 +304,14 @@ def _settled(agent, settled: bool) -> MagicMock:  # type: ignore[no-untyped-def]
     return reader
 
 
-def test_none_note_failed_push_mints_owned_marker_and_directive(
+def test_none_note_failed_push_mints_owned_marker(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """#4161: a note-less remediation lap (no §4c/§4d note) whose push fails
     both attempts on an unsettled PR still records the owned marker, the PUSH
-    FAILED suffix, and the fire-or-close directive."""
+    FAILED suffix, with no self-model write."""
     agent = make_agent()
+    _spy_self_model(agent)
     agent._vcs.push.side_effect = VCSError("remote rejected")
     reader = _settled(agent, False)
 
@@ -327,10 +333,7 @@ def test_none_note_failed_push_mints_owned_marker_and_directive(
     assert Marker.OWNED_PUSH_AVAILABLE in out_note
     assert "PUSH FAILED: remote rejected" in out_note
     reader.assert_called_once_with(700)
-    expected = _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE.format(
-        pr=700, branch=_PR_BRANCH,
-    )
-    assert agent.consciousness.load_self_model().next_task_directive == expected
+    _assert_no_self_model_io(agent)
 
 
 def test_none_note_never_attempted_owned_ahead_mints_owned_marker(
@@ -383,14 +386,13 @@ def test_none_note_never_attempted_nothing_local_stays_none(
 
     assert out_note is None
     reader.assert_not_called()
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 def test_none_note_settled_pr_stays_none(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """A failed push on a PR that merge truth reads as settled must not receive
-    a false owned stamp: the note stays None and no directive fires."""
+    a false owned stamp: the note stays None."""
     agent = make_agent()
     agent._vcs.push.side_effect = VCSError("remote rejected")
     _settled(agent, True)
@@ -406,7 +408,6 @@ def test_none_note_settled_pr_stays_none(
 
     assert push_delivered is False
     assert out_note is None
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 def test_none_note_non_remediation_lap_stays_none(
@@ -430,15 +431,14 @@ def test_none_note_non_remediation_lap_stays_none(
     assert push_delivered is False
     assert out_note is None
     reader.assert_not_called()
-    assert not agent.consciousness.load_self_model().next_task_directive
 
 
 def test_none_note_failed_outcome_stays_none(
     make_agent,  # type: ignore[no-untyped-def]
 ) -> None:
     """A note-less ``failed`` lap deliberately skips the push, so even on an
-    ahead branch it must not mint a "Resolved partially" note or a
-    fire-or-close directive — nor pay the ahead probe or merge-truth read."""
+    ahead branch it must not mint a "Resolved partially" note or an
+    owned marker — nor pay the ahead probe or merge-truth read."""
     agent = make_agent()
     agent._branch_ahead_of_origin_count = MagicMock(return_value=2)  # type: ignore[method-assign]
     reader = _settled(agent, False)
@@ -457,4 +457,3 @@ def test_none_note_failed_outcome_stays_none(
     agent._vcs.push.assert_not_called()
     agent._branch_ahead_of_origin_count.assert_not_called()
     reader.assert_not_called()
-    assert not agent.consciousness.load_self_model().next_task_directive

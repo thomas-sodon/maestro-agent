@@ -11,6 +11,7 @@ Recognized tokens:
 - `--phase=NAME` — anchor analysis to a specific loop phase (e.g. `evolution`, `audit_self_model`)
 - `--since=ISO8601` — only consider events at or after this timestamp
 - `--dry-run` — produce the RCA report on stdout but do not create the GitHub issue
+- `--fuel` — **human-typed only**: also label the issue `gap:maestro` so it becomes Maestro evolution fuel (see step 14). A workflow agent or any automated caller never passes it; only a token the human typed on this invocation counts.
 - *(free text)* — a bug description / suspected location. Selects **bug mode**: the analysis must root-cause the described behavior, treating the description as the symptom to explain.
 - *(no free text)* — selects **incident mode**: auto-anchor to the most recent non-transient failure in the live data.
 
@@ -48,7 +49,7 @@ If `.env` does not exist or the token is empty, stop before posting and tell the
    - Else, fall back to `docker exec` against `--container` (default `maestro-loop`). Inside that container the repo is mounted at `/workspace` (see `docker-compose.yml`: `working_dir: /workspace`, and the loop healthcheck reads `/workspace/data/loop.heartbeat`), so the live data dir is `$DATA_DIR=/workspace/data`. All later reads in this branch must use `docker exec <container> cat $DATA_DIR/<file>` / `docker exec <container> ls $DATA_DIR/<dir>` (e.g. `docker exec <container> cat /workspace/data/lifecycle.json`). Mention the fallback in the report so the reader knows the evidence came through `docker exec`.
    - If none of the above work: in **incident mode**, stop and tell the user there is no live Maestro data to analyze; in **bug mode**, note in the report that no live data was available and proceed to the code-history and code-investigation steps (8 and 8b).
 
-   Record the resolved data dir as `$DATA_DIR` and use it for every later read. Never read from `/opt/maestro-dev/data` — that path is a stale dev-tree directory that the live loop does not write to.
+   Record the resolved data dir as `$DATA_DIR` and use it for every later read. Never read from `/home/maestro/maestro.dev/data` — that path is a stale dev-tree directory that the live loop does not write to.
 
 **Steps 3–7 gather live runtime evidence.** They always run in incident mode. In bug mode they run only if a data dir was found in step 2, and only to corroborate the described bug — treat their output as supporting evidence, not as the anchor. If no data dir was found in bug mode, skip to step 8 (its repo-root `git log` needs no data dir) and then step 8b.
 
@@ -67,7 +68,7 @@ If `.env` does not exist or the token is empty, stop before posting and tell the
 
 6. **Pull SDK session logs around the anchor.** From `$DATA_DIR/logs/sdk/<date>/` covering the date(s) spanning ±5 minutes of the anchor timestamp, list session files and read the 1–3 sessions whose mtime brackets the anchor. SDK session logs contain the prompt, tool calls, and tool results — they are the only place where the *content* of a Claude turn is visible. Quote only the directly relevant span; never paste an entire session into the issue. Redact obvious tokens / `Bearer ` headers / API keys before quoting.
 
-7. **Cross-check journal and audit signals.** Read the tail of `$DATA_DIR/journal.jsonl` (last 30 entries) and `$DATA_DIR/audit_history.jsonl` (last 20). Look for:
+7. **Cross-check event and audit signals.** Read the tail of `$DATA_DIR/events.jsonl` (last 30 records — every code-written record lands there: crash milestones, lifecycle, plan bookkeeping, `audit_observation` findings) and `$DATA_DIR/audit_history.jsonl` (last 20). The journal holds only the model's own inner thought; read its tail only for context on what the loop was thinking at the anchor, never for milestones. Look for:
    - A `crash` milestone (`triggered_by == "crash"`) at or near the anchor — `maestro.crash.handle_crash` writes one when the previous run died without clean shutdown.
    - An `audit_observation` entry naming the same file/phase/symptom — Maestro's own audit may already have flagged the issue.
    - A self-directed task that was running at the anchor iteration — its `linked_question` and `Targeting:` line often contain the proximate trigger.
@@ -114,6 +115,8 @@ If `.env` does not exist or the token is empty, stop before posting and tell the
       --body-file "<tmp>/rca-issue-body.md"
     ```
 
+    **`--fuel` (human opt-in).** Only when the human typed `--fuel` on this invocation, add `--label "gap:maestro"` to the create call so the issue becomes evolution fuel (`maestro/evolution_fuel.py` admits a `gap:maestro` label only from an operator login). Refuse it — post without the label and say why in the report — when the root cause is unidentified (`Root cause` is inconclusive) or the incident is a designed refusal (a gate, guard, or budget doing its job), since neither is a gap for the loop to close. Never add it otherwise.
+
     The `rca` label may not exist in the repo. If `gh` returns `could not add label`, retry once without `--label "rca"`; do not create the label automatically.
 
 15. **Report the issue URL.** Print the URL `gh` returned so the user can open it.
@@ -131,7 +134,7 @@ A "Suggested fix" section MUST NOT contain any of these. If your candidate match
 Allowed and encouraged:
 - Fix the upstream defect at `file:line`.
 - Add an `assert` / type narrowing / explicit `raise` that converts a silent bad state into a louder, earlier failure.
-- Add a regression test (per CLAUDE.md rule 11) that captures the bad state — name the test file and a one-line description; do not write it from this command.
+- Add a regression test (per CLAUDE.md's Evolution Protocol: failing test first) that captures the bad state — name the test file and a one-line description; do not write it from this command.
 - Tighten an existing invariant (e.g. shrink an unbounded list cap) when the evidence shows it was the source of unbounded growth.
 
 ## Issue body template
@@ -149,7 +152,7 @@ Allowed and encouraged:
 - **What failed:** <external failure: container exited, healthcheck failed, ERROR logged, etc.; in bug mode, the described behavior>
 - **When:** <ISO timestamp of anchor, or "n/a — described, not observed in logs" in bug mode>
 - **Iteration / phase:** <iteration N, phase X, or "n/a">
-- **Detected via:** <log line / lifecycle.json field / journal milestone / docker ps, or "user report" in bug mode>
+- **Detected via:** <log line / lifecycle.json field / `events.jsonl` record / docker ps, or "user report" in bug mode>
 
 ## Lifecycle snapshot
 
@@ -205,7 +208,7 @@ Allowed and encouraged:
 - `$DATA_DIR/lifecycle.json`
 - `$DATA_DIR/logs/maestro.log` (lines ~<start>–<end>)
 - `$DATA_DIR/logs/sdk/<date>/<session>.log`
-- `$DATA_DIR/journal.jsonl` (last <N> entries inspected)
+- `$DATA_DIR/events.jsonl` (last <N> records inspected)
 - `$DATA_DIR/audit_history.jsonl` (last <N> entries inspected)
 - <bug mode: each source file inspected, with the decisive `file:line` ranges, and the relevant `tests/test_<module>.py`>
 - Generated by `/rca` on <ISO timestamp>

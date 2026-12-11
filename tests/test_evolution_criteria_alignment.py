@@ -4,16 +4,16 @@
 from __future__ import annotations
 
 import subprocess
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from maestro import evolution_quality
 from maestro.config import Config
 from maestro.memory import (
     EvolutionPlan,
 )
 from tests.conftest import MockQueryResult, arm_entry_clean_tree
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import (
     _FAIL_REVIEW,
     _make,
@@ -56,7 +56,7 @@ async def test_implement_injects_criteria_under_flag(
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
 
@@ -125,7 +125,7 @@ async def test_implement_resume_path_continues_from_preserved_branch(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -167,7 +167,7 @@ async def test_implement_resume_inert_with_flag_off(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -201,7 +201,7 @@ async def test_implement_blocked_answer_prepended_with_flag_on(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -234,7 +234,7 @@ async def test_implement_blocked_answer_inert_with_flag_off(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -264,7 +264,7 @@ async def test_implement_no_blocked_answer_no_preamble_with_flag_on(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -295,7 +295,7 @@ async def test_implement_blocked_answer_cleared_after_consumption(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -333,7 +333,7 @@ async def test_implement_resume_merge_conflict_falls_back_to_fresh(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -370,7 +370,7 @@ async def test_implement_resume_vcs_error_falls_back_to_fresh(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
@@ -407,7 +407,7 @@ async def test_implement_resume_no_new_changes_keeps_branch(
 
     with (
         patch.object(e, "_observe_baseline", MagicMock(return_value=None)),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         base = await e.implement(plan)  # must not raise
@@ -450,7 +450,7 @@ async def test_implement_resume_bases_attribution_on_origin_main_not_tip(
     observe_mock = MagicMock(return_value=None)
     with (
         patch.object(e, "_observe_baseline", observe_mock),
-        patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls() as mock_q,
     ):
         mock_q.return_value = MockQueryResult(response="done")
         base = await e.implement(plan)
@@ -478,7 +478,7 @@ async def test_auto_fix_injects_criteria_under_flag(
     e._vcs = vcs
 
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff", stderr="",
         )
@@ -511,7 +511,7 @@ async def test_criteria_alignment_spans_writing_and_review_phases(
     vcs.get_head_hash.return_value = "abc123"
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
     implement_prompt = mock_q.call_args.kwargs["prompt"]
@@ -521,7 +521,7 @@ async def test_criteria_alignment_spans_writing_and_review_phases(
     arm_entry_clean_tree(vcs_af)
     e._vcs = vcs_af
     with patch("maestro.evolution.subprocess.run") as mock_sub, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q_af:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q_af:
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff", stderr="",
         )
@@ -534,7 +534,7 @@ async def test_criteria_alignment_spans_writing_and_review_phases(
     vcs_sr.get_head_hash.return_value = "deadbeef"
     e._vcs = vcs_sr
     with patch("maestro.evolution.subprocess.run") as mock_sub_sr, \
-         patch.object(evolution_quality, "query", new_callable=AsyncMock) as mock_q_sr:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q_sr:
         mock_sub_sr.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff text", stderr="",
         )
@@ -567,7 +567,7 @@ async def test_criteria_alignment_guard_catches_dropped_criterion(
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
 
@@ -598,7 +598,7 @@ async def test_implement_appends_reconciliation_note_on_source_task(
     vcs.merge_from.return_value = MagicMock(success=True)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
 
@@ -622,7 +622,7 @@ async def test_implement_omits_reconciliation_note_on_fresh_main(
     arm_entry_clean_tree(vcs)
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="done")
         await e.implement(plan)
 

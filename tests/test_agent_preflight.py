@@ -12,6 +12,7 @@ subprocess — no real processes, per Testing Principles.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from unittest.mock import MagicMock, patch
 
@@ -189,4 +190,186 @@ def test_preflight_no_pr_reference_skips_chokepoint(make_agent):  # type: ignore
     result = agent._preflight_merge_truth_standdown("no pr here")
 
     assert result is None
+    agent.is_pr_settled.assert_not_called()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# #4761: only real PR references reach the merge-truth chokepoint
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _truth_for(pr_number: int, *, settled: bool) -> MergeTruth:
+    """A settled/unsettled :class:`MergeTruth` for an arbitrary PR number."""
+    return MergeTruth(
+        pr_number=pr_number,
+        settled=settled,
+        state="MERGED" if settled else "OPEN",
+        branch_landed=settled,
+        source="host_api",
+        observed_at=1.0,
+    )
+
+
+def test_preflight_issue_reference_makes_no_pr_read(  # type: ignore[no-untyped-def]
+    make_agent, caplog,
+):
+    """A bare ``#N`` the host classifies as an issue is not a PR: no merge-truth
+    read, no freshening, no WARNING (#4761)."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=False)
+    agent.is_pr_settled = MagicMock()  # type: ignore[method-assign]
+    agent._fetch_origin_and_fast_forward = MagicMock()  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING):
+        result = agent._preflight_merge_truth_standdown("Fix #4756 on your task branch")
+
+    agent.is_pr_settled.assert_not_called()
+    assert result is None
+    host.is_pull_request.assert_called_once_with(4756)
+    agent._fetch_origin_and_fast_forward.assert_not_called()
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+
+
+def test_preflight_explicit_pr_form_skips_classification(  # type: ignore[no-untyped-def]
+    make_agent,
+):
+    """An explicit ``PR #N`` is a PR without a host classification call."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=False)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2696, settled=True),
+    )
+
+    result = agent._preflight_merge_truth_standdown("Remediate PR #2696: fix")
+
+    assert result == 2696
+    agent.is_pr_settled.assert_called_once_with(2696)
+    host.is_pull_request.assert_not_called()
+
+
+def test_preflight_issue_then_settled_pr_is_not_stood_down(  # type: ignore[no-untyped-def]
+    make_agent,
+):
+    """A goal whose subject is an issue that merely cites a landed PR is
+    serviced: the later PR is context, so no merge-truth read (#4761)."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=False)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2696, settled=True),
+    )
+
+    result = agent._preflight_merge_truth_standdown("Fix #4756, see PR #2696")
+
+    assert result is None
+    agent.is_pr_settled.assert_not_called()
+    host.is_pull_request.assert_called_once_with(4756)
+
+
+def test_preflight_earlier_bare_pr_wins_over_later_explicit(  # type: ignore[no-untyped-def]
+    make_agent,
+):
+    """An earlier bare ``#N`` the host confirms is a PR is checked before a
+    later explicit ``PR #M`` — first-appearance order holds across forms."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=True)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2579, settled=False),
+    )
+    agent._fetch_origin_and_fast_forward = MagicMock()  # type: ignore[method-assign]
+
+    result = agent._preflight_merge_truth_standdown("Fix #2579 from PR #2400")
+
+    agent.is_pr_settled.assert_called_once_with(2579)
+    host.is_pull_request.assert_called_once_with(2579)
+    assert result is None
+
+
+def test_preflight_bare_ref_confirmed_pr_stands_down(  # type: ignore[no-untyped-def]
+    make_agent,
+):
+    """A bare ``#N`` the host confirms is a PR still stands down when settled."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=True)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2579, settled=True),
+    )
+
+    result = agent._preflight_merge_truth_standdown("Look at #2579")
+
+    assert result == 2579
+    agent.is_pr_settled.assert_called_once_with(2579)
+
+
+def test_preflight_bare_ref_unknown_kind_still_checked(  # type: ignore[no-untyped-def]
+    make_agent,
+):
+    """When the host cannot classify a bare ``#N`` (``None``), the preflight
+    keeps the conservative pre-fix behaviour and still reads merge-truth."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=None)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2579, settled=True),
+    )
+
+    result = agent._preflight_merge_truth_standdown("Look at #2579")
+
+    assert result == 2579
+    agent.is_pr_settled.assert_called_once_with(2579)
+
+
+def test_preflight_pull_url_form(make_agent):  # type: ignore[no-untyped-def]
+    """A ``/pull/N`` URL of this repo is explicit: checked with no classification."""
+    agent = make_agent()
+    agent.config.github_repo = "owner/repo"
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=False)
+    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
+        return_value=_truth_for(2696, settled=True),
+    )
+
+    result = agent._preflight_merge_truth_standdown(
+        "Look at https://github.com/owner/repo/pull/2696 please",
+    )
+
+    assert result == 2696
+    agent.is_pr_settled.assert_called_once_with(2696)
+    host.is_pull_request.assert_not_called()
+
+
+def test_preflight_foreign_pull_url_makes_no_pr_read(make_agent):  # type: ignore[no-untyped-def]
+    """Another repository's ``/pull/N`` URL is never read as this repo's PR."""
+    agent = make_agent()
+    agent.config.github_repo = "owner/repo"
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=True)
+    agent.is_pr_settled = MagicMock()  # type: ignore[method-assign]
+    agent._fetch_origin_and_fast_forward = MagicMock()  # type: ignore[method-assign]
+
+    result = agent._preflight_merge_truth_standdown(
+        "Port the fix from https://github.com/other/repo/pull/12",
+    )
+
+    assert result is None
+    agent.is_pr_settled.assert_not_called()
+    host.is_pull_request.assert_not_called()
+
+
+def test_preflight_classifies_only_the_first_bare_reference(make_agent):  # type: ignore[no-untyped-def]
+    """Only the subject (first) bare reference is classified on the host."""
+    agent = make_agent()
+    host = agent.evolution.code_host
+    host.is_pull_request = MagicMock(return_value=False)
+    agent.is_pr_settled = MagicMock()  # type: ignore[method-assign]
+
+    result = agent._preflight_merge_truth_standdown("Fix #1, #2, #3, #4 and #5")
+
+    assert result is None
+    assert host.is_pull_request.call_count == 1
     agent.is_pr_settled.assert_not_called()

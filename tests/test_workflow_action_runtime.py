@@ -24,7 +24,8 @@ single-source property: exactly one ``setup-python`` pin, under
 now a red build instead of a surprise outage, and the next Node 24 → 26 wave
 becomes a one-line ``MIN_NODE_RUNTIME`` bump that names every stale pin.
 
-Like the sibling repo-tree guard in ``tests/test_workload_placement``, the table and resolver are self-contained
+Like the sibling repo-tree guards in ``tests/test_workload_placement`` and
+``tests/test_dependabot_config``, the table and resolver are self-contained
 here (not in ``maestro/``), the real-tree callers read committed artifacts
 through a real ``Path``, and every guard branch is exercised against in-memory
 dict-literal fixtures that are never written to disk.

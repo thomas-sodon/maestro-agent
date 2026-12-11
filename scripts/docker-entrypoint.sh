@@ -129,15 +129,15 @@ if [ "$(id -u)" = "0" ]; then
             # even when running as root, because the directory was created by a
             # previous container run with different ownership/mount semantics.
             # Removing it forces setuptools to create a fresh one we can write to.
-            rm -rf /workspace/maestro.egg-info /workspace/maestro_review.egg-info /workspace/maestro_sdk.egg-info
-            # The sibling packages maestro_sdk/ and maestro_review/ are excluded
-            # from maestro's own distribution and installed separately (see the
-            # base-stage Dockerfile + CI). Reinstall them editable from the
-            # bind-mount first so a code update picks up sibling changes and a real
+            rm -rf /workspace/maestro.egg-info /workspace/maestro_sdk.egg-info
+            # The sibling package maestro_sdk/ is excluded from maestro's own
+            # distribution and installed separately (see the base-stage
+            # Dockerfile + CI). Reinstall it editable from the bind-mount first
+            # so a code update picks up sibling changes and a real
             # distribution wins over the PYTHONPATH=/workspace PEP 420 namespace
             # shadow, rather than the container running the baked-in copy.
-            if ! pip install --quiet --no-cache-dir -e "/workspace/maestro_sdk" -e "/workspace/maestro_review"; then
-                echo "FATAL: editable install of maestro_sdk/maestro_review failed — refusing to start with stale code" >&2
+            if ! pip install --quiet --no-cache-dir -e "/workspace/maestro_sdk"; then
+                echo "FATAL: editable install of maestro_sdk failed — refusing to start with stale code" >&2
                 exit 1
             fi
             if ! pip install --quiet --no-cache-dir -e "/workspace[dev,email]" -c /workspace/constraints.txt; then

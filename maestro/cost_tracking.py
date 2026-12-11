@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -72,6 +72,13 @@ class CostSample:
     # or covered by the subscription (``subscription``). A legacy row written
     # before the stamp landed reads as ``subscription``.
     billing: CostBilling = "subscription"
+    # The workflow run the call belongs to (``sdk.run_label_scope``), the
+    # 1-hour-TTL share of ``cache_creation_tokens``, and whether the early-exit
+    # output floor lifted ``output_tokens`` (proposal 161). Legacy rows read
+    # as the defaults.
+    run_label: str | None = None
+    cache_creation_1h_tokens: int = 0
+    output_floor_applied: bool = False
 
 
 def resolve_billing(provider: str | None, auth_method: str | None) -> CostBilling:
@@ -170,19 +177,24 @@ class CostRateSnapshot:
 # must cover every ``call_policy.CALL_POLICIES`` tag, and any key outside
 # that registry must be listed in ``RETIRED_CALLERS`` (both pinned by
 # ``tests/test_cost_tracking.py``), so ``"Other"`` is reachable only for a
-# tag that bypasses the call-policy registry.
+# tag that bypasses the call-policy registry, or for a caller proposal 169
+# deleted outright rather than retired here (``workspace_counterfactual``,
+# whose historical rows now bucket to ``"Other"``).
 CALLER_GROUPS: dict[str, str] = {
     # Contemplation
     "introspect": "Contemplation",
     "evolution_introspect": "Contemplation",
     "update_self_model": "Contemplation",
-    "respond_to_messages": "Contemplation",
     "contemplation_session": "Contemplation",
     # Evolution
     "reflect": "Evolution",
     "propose_plan": "Evolution",
     "evolution_session": "Evolution",
     "propose_plan_chain": "Evolution",
+    "plan_author": "Evolution",
+    "plan_critic_needed": "Evolution",
+    "plan_critic_premise": "Evolution",
+    "plan_critic_mechanism": "Evolution",
     "curate_pending_plans": "Evolution",
     "curate_session": "Evolution",
     "rejection_classifier": "Evolution",
@@ -207,11 +219,17 @@ CALLER_GROUPS: dict[str, str] = {
     # Task Generation
     "generate_task": "Task Generation",
     "task_generation_session": "Task Generation",
+    # Operational Review (proposal 170): on-demand workflow nodes
+    "ops_review_lens": "Operational Review",
+    "ops_review_synth": "Operational Review",
     # Probes
     "startup_probe": "Probes",
     "rate_limit_idle_probe": "Probes",
     "warning_hold_probe": "Probes",
-    "workspace_counterfactual": "Probes",
+    "smoke_probe": "Probes",
+    # Messaging
+    "respond_to_messages": "Messaging",
+    "respond_session": "Messaging",
     # Artifacts & Docs
     "artifact_review": "Artifacts & Docs",
     "artifact_review_session": "Artifacts & Docs",
@@ -240,6 +258,22 @@ RETIRED_CALLERS: frozenset[str] = frozenset({
     # The revenue lineage (scouting and service quotes) was retired.
     "scout_opportunities",
     "quote_intake",
+    # Proposal 169 Step 8 made findings a pure step digest and rejection
+    # learning a single classifier call.
+    "distill_findings",
+    "rejection_self_model_session",
+    # Proposal 169 Step 2 deleted priced reflection.
+    "introspect",
+    "update_self_model",
+    "contemplation_session",
+    # Proposal 169 Step 4 retired self-directed generation and the criteria
+    # override.
+    "generate_task",
+    "task_generation_session",
+    "assess_criteria_outcome",
+    # Proposal 169 Step 6 retired task-bundle review and public-repo publishing.
+    "artifact_review",
+    "artifact_review_session",
 })
 
 _OTHER_GROUP = "Other"
@@ -510,8 +544,7 @@ def _as_utc(timestamp: str) -> datetime:
     genuinely unknown. Neither may be folded onto this rule.
 
     Reading a naive stamp as UTC is a codebase-wide convention rather than this
-    helper's invention — ``audit_checks._parse_iso_utc``,
-    ``task_cost_gate._parse_task_timestamp``, ``publication._parse_iso`` and
+    helper's invention — ``audit_checks._parse_iso_utc`` and
     ``remediation_tracker._parse_iso_timestamp`` each keep a local tolerant
     parser applying it to their own records — so what is owned here is the
     *cost-sample domain* named above, not the rule itself. Two neighbours sit
@@ -559,6 +592,9 @@ def _cost_sample_from_dict(
     raw_effort = data.get("effort")
     raw_model = data.get("model")
     raw_billing = data.get("billing")
+    raw_run_label = data.get("run_label")
+    raw_1h = data.get("cache_creation_1h_tokens")
+    raw_floor = data.get("output_floor_applied")
     billing: CostBilling = (
         cast(CostBilling, raw_billing) if raw_billing in COST_BILLINGS
         else "subscription"
@@ -579,6 +615,12 @@ def _cost_sample_from_dict(
             effort=raw_effort if isinstance(raw_effort, str) else None,
             model=raw_model if isinstance(raw_model, str) else None,
             billing=billing,
+            run_label=raw_run_label if isinstance(raw_run_label, str) else None,
+            cache_creation_1h_tokens=(
+                raw_1h if isinstance(raw_1h, int) and not isinstance(raw_1h, bool)
+                else 0
+            ),
+            output_floor_applied=raw_floor is True,
         )
     except (KeyError, TypeError, ValueError):
         logger.warning("Skipping malformed cost sample line in %s", path)
@@ -696,7 +738,16 @@ def _build_cost_rates_uncached(
     # ``cost_per_hour`` by the budget limit) must never read their placeholder
     # zeros as genuine spend.  A window of only unmetered calls therefore
     # yields a zeroed snapshot, the same as an empty window.
-    samples = [s for s in backend.samples_in_window(window_hours) if not s.unmetered]
+    return cost_rates_from_samples(backend.samples_in_window(window_hours), window_hours)
+
+
+def cost_rates_from_samples(
+    all_samples: Sequence[CostSample], window_hours: float,
+) -> CostRateSnapshot:
+    """Compute a rate snapshot over an already-read sample list (unmetered
+    rows dropped), so a caller that windowed the samples itself aggregates
+    exactly the rows it measured."""
+    samples = [s for s in all_samples if not s.unmetered]
     if not samples:
         return _zeroed_snapshot()
 
@@ -1486,6 +1537,31 @@ def count_metered_iterations_since(usage_path: Path, since: datetime) -> int:
     return sum(1 for row in rows if not row.get("unmetered"))
 
 
+@dataclass(frozen=True)
+class UsageStamp:
+    """One ``usage.jsonl`` iteration's start stamp, as the activity window reads it."""
+
+    iteration: int | None
+    started_at: datetime
+    metered: bool
+
+
+def read_usage_stamps(usage_path: Path, since: datetime) -> list[UsageStamp]:
+    """Every datable ``usage.jsonl`` row started at or after *since*, in file order.
+
+    Windowed by :func:`_filter_records_since` exactly as
+    :func:`count_metered_iterations_since` is (an undatable or naive row is
+    dropped); a non-integer ``iteration`` reads ``None``. A missing log is ``[]``.
+    """
+    stamps: list[UsageStamp] = []
+    for row in _filter_records_since(_read_jsonl_dicts(usage_path), since):
+        started = datetime.fromisoformat(str(row["started_at"]))
+        raw = row.get("iteration")
+        iteration = raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+        stamps.append(UsageStamp(iteration, started, not row.get("unmetered")))
+    return stamps
+
+
 def _split_records_at(
     records: collections.abc.Sequence[dict[str, object]], cutoff: datetime,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -1882,3 +1958,58 @@ LEAK_FENCE = LeakFence(
 )
 
 LEAK_COLD_FILENAME = "cost_samples.cold.leak.jsonl"
+
+
+#: The bucket :func:`aggregate_by_run_label` files a call with no run label in.
+UNLABELLED_RUN = "(none)"
+
+
+@dataclass(frozen=True)
+class RunLabelSpend:
+    """Spend and cache-write shape of every call stamped with one run label."""
+
+    run_label: str
+    calls: int
+    cost_usd: float
+    estimated_calls: int
+    floor_applied_calls: int
+    cold_writes: int
+    cache_creation_5m_tokens: int
+    cache_creation_1h_tokens: int
+
+
+def is_cold_write(sample: CostSample) -> bool:
+    """Whether *sample* wrote the prompt cache without reading any of it."""
+    return sample.cache_creation_tokens > 0 and sample.cache_read_tokens == 0
+
+
+def aggregate_by_run_label(samples: list[CostSample]) -> list[RunLabelSpend]:
+    """Group *samples* by run label, costliest first.
+
+    An unmetered sample counts as a call but contributes no cost or tokens.
+    A sample without a label lands in :data:`UNLABELLED_RUN`.
+    """
+    buckets: dict[str, list[CostSample]] = {}
+    for sample in samples:
+        buckets.setdefault(sample.run_label or UNLABELLED_RUN, []).append(sample)
+    rows: list[RunLabelSpend] = []
+    for label, group in buckets.items():
+        metered = [s for s in group if not s.unmetered]
+        rows.append(RunLabelSpend(
+            run_label=label,
+            calls=len(group),
+            cost_usd=sum(s.cost_usd for s in metered),
+            estimated_calls=sum(1 for s in metered if s.estimated),
+            floor_applied_calls=sum(1 for s in metered if s.output_floor_applied),
+            cold_writes=sum(1 for s in metered if is_cold_write(s)),
+            cache_creation_5m_tokens=sum(
+                max(0, s.cache_creation_tokens - s.cache_creation_1h_tokens)
+                for s in metered
+            ),
+            cache_creation_1h_tokens=sum(
+                min(s.cache_creation_1h_tokens, s.cache_creation_tokens)
+                for s in metered
+            ),
+        ))
+    rows.sort(key=lambda r: (-r.cost_usd, r.run_label))
+    return rows

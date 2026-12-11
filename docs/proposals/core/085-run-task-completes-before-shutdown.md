@@ -5,7 +5,7 @@
 | **Impact** | MEDIUM |
 | **Status** | shipped |
 | **Supersedes** | [057](057-requeue-interrupted-task.md) — retires the mid-task interrupt + re-queue |
-| **Derived from** | private issue #2249 option **(A)** — a pre-SIGTERM *drain* that lets the current task finish before shutting down |
+| **Derived from** | [Issue #2249](https://github.com/thomas-sodon/maestro/issues/2249) option **(A)** — a pre-SIGTERM *drain* that lets the current task finish before shutting down |
 | **Affects** | `maestro/agent.py`, `maestro/task_queue.py`, `maestro/config.py`, `maestro/toml_config.py`, `maestro/types.py`, `maestro/remediation_tracker.py`, `maestro.toml`, `docs/loop-lifecycle.md`, `CLAUDE.md`, tests |
 | **Depends on** | _(none)_ |
 

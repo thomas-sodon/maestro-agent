@@ -18,10 +18,12 @@ from maestro.sdk import (
     _MAX_RETRIES,
     _RETRY_BACKOFF_FACTOR,
     _RETRY_BASE_DELAY,
+    QueryOptions,
     SDKError,
     query,
     query_on_session,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 
 _MAX_GENERIC_DELAY = _RETRY_BASE_DELAY * _RETRY_BACKOFF_FACTOR ** (_MAX_RETRIES - 1)
 
@@ -69,7 +71,7 @@ async def test_query_generic_transient_after_stderr_rate_limits_exhausts() -> No
     with patch("maestro.sdk._query", side_effect=gen), \
          patch("asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query(prompt="test")
+        await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
     assert exc_info.value.retries_exhausted is True
     assert calls[0] == 5
@@ -88,7 +90,7 @@ async def test_query_rate_limit_after_generic_transients_exhausts() -> None:
     with patch("maestro.sdk._query", side_effect=gen), \
          patch("asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query(prompt="test")
+        await query(prompt="test", options=QueryOptions(caller=SEAM_CALLER))
 
     assert exc_info.value.retries_exhausted is True
     assert exc_info.value.retries_attempted == _MAX_RETRIES + 1
@@ -113,7 +115,7 @@ async def test_session_generic_transient_after_stderr_rate_limits_exhausts() -> 
     sleep = AsyncMock()
     with patch("maestro.sdk.asyncio.sleep", sleep), \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "prompt", caller="test")
+        await query_on_session(tag_session(client), "prompt", caller=SEAM_CALLER)
 
     assert exc_info.value.retries_exhausted is True
     assert client.query.await_count == 5
@@ -138,7 +140,7 @@ async def test_session_rate_limit_after_generic_transients_exhausts() -> None:
     with patch("maestro.sdk.asyncio.sleep", sleep), \
          patch("maestro.sdk.logger") as log, \
          pytest.raises(SDKError) as exc_info:
-        await query_on_session(client, "prompt", caller="test")
+        await query_on_session(tag_session(client), "prompt", caller=SEAM_CALLER)
 
     assert exc_info.value.retries_exhausted is True
     assert exc_info.value.retries_attempted == _MAX_RETRIES + 1

@@ -37,6 +37,7 @@ from tests._live_state_fence import (
     session_failed,
     violations_for,
 )
+from tests._stack_dump import register_stack_dump
 
 # Re-export QueryResult as MockQueryResult for backward compatibility with tests.
 MockQueryResult = QueryResult
@@ -44,8 +45,38 @@ MockQueryResult = QueryResult
 _LIVE_STATE_FENCE = pytest.StashKey[LiveStateFence]()
 
 
+def disable_worker_restart(config: pytest.Config) -> None:
+    """Never replace a crashed xdist worker (issue #4725).
+
+    The guard fails fast: a crashed worker is usually pytest-timeout's thread
+    method calling ``os._exit(1)``, and its ``Timeout`` dump is lost because
+    the worker's stdout is ``/dev/null``. xdist re-queues the crashed test's
+    file, so a replacement would run the crashing test again and crash in
+    turn (or, short of memory, start into the same OOM), wasting time until
+    the restart ceiling. Instead the first crash ends the run and earns the
+    classified serial re-run, which shows the dump. (xdist 3.8's
+    ``loadfile`` scheduler also deadlocked after a replacement; 3.9 fixed
+    that.) Set here rather than in ``addopts`` because the option exists only
+    while xdist is loaded: a ``-p no:xdist`` run has no such option and keeps
+    working. An explicit ``--max-worker-restart`` on the command line wins.
+    This runs before xdist's ``trylast`` ``pytest_configure`` builds the
+    ``DSession`` that reads the value.
+    """
+    if not config.pluginmanager.hasplugin("xdist"):
+        return
+    if config.option.maxworkerrestart is None:
+        config.option.maxworkerrestart = "0"
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    """Install the enforcing live-state fence (proposal 138)."""
+    """Install the enforcing live-state fence (proposal 138).
+
+    First, disable xdist worker restarts, then, when CI asks for it, register
+    this process's on-signal stack dump (issue #4725). The dump registers
+    before the fence so opening the dump file never passes through it.
+    """
+    disable_worker_restart(config)
+    register_stack_dump()
     fence = LiveStateFence(roots=resolve_live_state_roots(config.rootpath))
     config.stash[_LIVE_STATE_FENCE] = fence
     install_fence(fence)
@@ -356,6 +387,39 @@ def _neutralize_runtime_contract() -> Iterator[None]:
     from maestro import runtime_contract
 
     with patch.object(runtime_contract, "contract_violations", return_value=()):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_gap_store() -> Iterator[None]:
+    """Keep ``build_gap_store`` off the real FS in unit tests.
+
+    ``_gap_context_inputs`` (``maestro.evolution``) and
+    ``apply_gap_decision_reply`` (``maestro.loop.self_health``) now open
+    ``gaps.db`` under ``config.memory_dir``; with a default/live ``Config`` that
+    is a real-FS path the ``_live_state_fence`` refuses (or ``sqlite3`` cannot
+    open). Default both call sites to a fresh in-memory store. Tests asserting
+    ``build_gap_store`` behaviour at either site override this with their own
+    ``patch`` (a nested ``patch`` wins inside its ``with``); the self-health
+    detector tests already patch it, so this only backstops the sites that do
+    not.
+    """
+    import sqlite3
+
+    from maestro import evolution
+    from maestro.gap_store import build_gap_store
+    from maestro.loop import self_health
+
+    def _in_memory(config: object) -> object:
+        return build_gap_store(
+            config,  # type: ignore[arg-type]
+            connection=sqlite3.connect(":memory:"),
+        )
+
+    with (
+        patch.object(evolution, "build_gap_store", side_effect=_in_memory),
+        patch.object(self_health, "build_gap_store", side_effect=_in_memory),
+    ):
         yield
 
 

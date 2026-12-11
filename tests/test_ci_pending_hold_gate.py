@@ -34,14 +34,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 from maestro import escalation_bridge
 from maestro.audit_checks import JsonlGateActivationLedger, measure_gate_triggers
-from maestro.consciousness import PendingPRRequest
 from maestro.deed_ledger import DeedType, JsonlDeedLedger
 from maestro.escalation_bridge import JsonEscalationLedger
 from maestro.loop.pr_remediation import PrRemediationController
+from maestro.loop_state import PendingPRRequest
 from maestro.messaging import MessageStore
 from maestro.pr_facts import PRReadiness
 from maestro.remediation_tracker import JsonlStandDownVerdictLedger
 from maestro.vcs import VCSError
+from tests.test_loop_state_helpers import save_loop_state
 
 FAKE_DIR = Path("/fake/ci-hold")
 _ACTIVATIONS = str(FAKE_DIR / "gate_activations.jsonl")
@@ -317,12 +318,12 @@ def test_run_task_phase_ci_pending_leaves_pr_queued_no_session(
     )
     agent.run = AsyncMock()  # type: ignore[method-assign]
 
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     entry = PendingPRRequest(
         directive="Remediate PR #7: fix CI", pr_branch="b7",
     )
     model.pending_pr_requests = [entry]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
     import asyncio
 
@@ -331,7 +332,7 @@ def test_run_task_phase_ci_pending_leaves_pr_queued_no_session(
     # No SDK session opened — the slot was yielded before the pop.
     agent.run.assert_not_awaited()
     # The PR is still queued (not evicted); a later pop re-evaluates it.
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert len(reloaded.pending_pr_requests) == 1
     assert reloaded.pending_pr_requests[0].directive == entry.directive
     # Exactly one activation record, no stand-down verdict file written.
@@ -364,12 +365,12 @@ def _phase_agent(
 
 
 def _queue_prs(agent: Any, *numbers: int) -> None:
-    model = agent.consciousness.load_self_model()
+    model = agent.loop_state.load()
     model.pending_pr_requests = [
         PendingPRRequest(directive=f"Remediate PR #{n}: fix", pr_branch=f"b{n}")
         for n in numbers
     ]
-    agent.consciousness.save_self_model(model)
+    save_loop_state(agent.loop_state, model)
 
 
 def test_run_task_phase_ci_held_head_yields_slot_to_next_entry(
@@ -385,7 +386,7 @@ def test_run_task_phase_ci_held_head_yields_slot_to_next_entry(
 
     agent.run.assert_awaited_once()
     assert agent.run.await_args.kwargs["pr_branch"] == "b8"
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert [e.pr_branch for e in reloaded.pending_pr_requests] == ["b7"]
     assert measure_gate_triggers(agent.gate_activations, n=100) == {
         "ci_pending_hold": 1,
@@ -410,7 +411,7 @@ def test_run_task_phase_all_ci_held_falls_through_to_queue_head(
     agent.run.assert_awaited_once()
     assert agent.run.await_args.args[0] == "Do a queued thing"
     assert agent.run.await_args.kwargs["source"] == "self_directed"
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert [e.pr_branch for e in reloaded.pending_pr_requests] == ["b7", "b8"]
     assert agent._consecutive_remediation == 0
 
@@ -431,7 +432,7 @@ def test_run_task_phase_ci_held_skips_stalled_entry_behind_it(
 
     agent.run.assert_awaited_once()
     assert agent.run.await_args.kwargs["pr_branch"] == "b9"
-    reloaded = agent.consciousness.load_self_model()
+    reloaded = agent.loop_state.load()
     assert [e.pr_branch for e in reloaded.pending_pr_requests] == ["b7", "b8"]
 
 
@@ -486,7 +487,7 @@ def test_next_unheld_pr_index_reads_history_lazily_without_tail(
     agent = _phase_agent(make_agent, {7: "", 8: "failure"})
     _queue_prs(agent, 7, 8)
     agent.memory.get_recent_tasks = MagicMock(return_value=[])
-    entries = agent.consciousness.load_self_model().pending_pr_requests
+    entries = agent.loop_state.load().pending_pr_requests
 
     index = agent._pr_remediation.next_unheld_pr_index(entries, 0)
 
@@ -1141,5 +1142,5 @@ def test_run_task_phase_green_handoff_measures_pr_head_from_main(
     assert seen == ["b7", "b7"]
     assert vcs.current == "main"
     agent.run.assert_not_awaited()
-    assert len(agent.consciousness.load_self_model().pending_pr_requests) == 1
+    assert len(agent.loop_state.load().pending_pr_requests) == 1
     assert escalation_bridge.has_standdown(agent.escalation_standdowns, 7)

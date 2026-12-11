@@ -11,6 +11,12 @@ function escapeHtml(s) {
   return d.innerHTML;
 }
 
+// escapeHtml leaves quotes alone (textContent -> innerHTML escapes only & < >),
+// so a value interpolated into a quoted attribute needs them escaped too.
+function escapeAttr(s) {
+  return escapeHtml(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 // Double-submit CSRF (proposal 022): echo the JS-readable maestro_csrf
 // cookie set by /login as an X-CSRF-Token header on every mutating fetch.
 // Returns {} when the cookie is absent (auth disabled — no CSRF middleware).
@@ -87,21 +93,6 @@ function sortableHeaderCells(tableKey, columns, spec) {
 }
 
 const PENDING_STATUS = 'pending_review';
-const PENDING_PUBLICATION_STATUS = 'pending_approval';
-
-// Known proposal statuses — anything else falls back to 'unknown' so the
-// card still renders (with a generic badge and no coloured border) even if
-// new statuses land server-side before this code knows about them.
-const PROPOSAL_STATUSES = new Set([
-  'pending_approval', 'approved', 'rejected',
-  'executing', 'published', 'failed',
-]);
-
-function publicationStatusClass(status) {
-  if (!PROPOSAL_STATUSES.has(status)) return 'unknown';
-  if (status === 'pending_approval') return 'pending';
-  return status;
-}
 
 function buildIdentitySubList(title, items, firstSection) {
   if (!items.length) return '';
@@ -124,7 +115,6 @@ const filterState = {
   journalSource: 'thoughts', journalType: '', journalSearch: '',
   taskOutcome: '', taskSearch: '',
   planStatus: '', planSearch: '',
-  publicationStatus: '',
   sdkPhase: '',
 };
 
@@ -242,8 +232,8 @@ let pendingPageSizeKnown = false;
 const lastData = {
   journal: [], tasks: [], plansAll: [],
   pending: { plans: [], total: 0 },
-  publications: [], artifactReviews: [],
   budget: null,
+  gapDecisions: null,
 };
 
 function renderStatus(st) {
@@ -331,7 +321,7 @@ function renderPlanFeedback(entries) {
 }
 
 function renderAllPlans() {
-  let nonPending = lastData.plansAll.filter(p => p.status !== PENDING_STATUS);
+  let nonPending = lastData.plansAll.filter(p => p.status !== PENDING_STATUS && p.status !== 'drafted');
   if (filterState.planStatus) {
     nonPending = nonPending.filter(p => p.status === filterState.planStatus);
   }
@@ -536,210 +526,99 @@ async function refreshPlans() {
   }
 }
 
-function getPendingPublications() {
-  return lastData.publications.filter(
-    p => p.status === PENDING_PUBLICATION_STATUS,
-  );
+// Decisions tab: the open ``[gap-decision #N]`` asks from GET /api/gap-decisions.
+// An answer is a build/park reply threaded to the gap's latest question through
+// the same POST /api/messages a Telegram reply lands on, so the loop's applier
+// is the only thing that acts on it; drop stays a link (closing the issue).
+const GAP_DECISIONS_PAGE_SIZE = 25;
+// Question ids answered from this page, shown queued until the server agrees.
+const gapDecisionQueued = new Set();
+// Question ids whose reply POST is in flight; their buttons render disabled so
+// a poll re-render mid-POST cannot re-enable them and invite a duplicate reply.
+const gapDecisionInFlight = new Set();
+
+async function refreshGapDecisions() {
+  const page = await fetchJSON(withPageSize('/api/gap-decisions', GAP_DECISIONS_PAGE_SIZE, 'max_page_size'));
+  lastData.gapDecisions = page;
+  // Once the server reports a locally queued reply as pending it is
+  // authoritative: drop the local mark so a reply the loop later reads but
+  // fails to apply (a failed build) shows its buttons again.
+  page.decisions.forEach(d => { if (d.pending) gapDecisionQueued.delete(d.question_id); });
+  setBadge('nav-badge-decisions', page.awaiting);
+  renderGapDecisions();
 }
 
-function reviewByTaskId(taskId) {
-  for (let i = lastData.artifactReviews.length - 1; i >= 0; i--) {
-    if (lastData.artifactReviews[i].task_id === taskId) {
-      return lastData.artifactReviews[i];
-    }
-  }
-  return null;
-}
-
-function renderScrubChips(findings) {
-  if (!findings || !findings.length) return '';
-  const chips = findings.map(f => {
-    const kind = (f || '').split(':')[0] || f;
-    const isNarrative = kind.startsWith('narrative_redactions');
-    const cls = isNarrative ? 'chip chip-warn' : 'chip';
-    return `<span class="${cls}">${escapeHtml(f)}</span>`;
-  }).join(' ');
-  return `<div style="margin-top:6px;">${chips}</div>`;
-}
-
-function renderPendingPublications() {
-  const pending = getPendingPublications();
-  if (!pending.length) {
-    setHtmlIfChanged(
-      'pending-publications',
-      '<div class="empty">No pending publication proposals.</div>',
-    );
+function renderGapDecisions() {
+  const page = lastData.gapDecisions;
+  if (!page) return;
+  if (!page.decisions.length) {
+    setHtmlIfChanged('gap-decisions', '<div class="empty">No open gap decisions.</div>');
     return;
   }
-  const html = pending.map(p => {
-    const review = reviewByTaskId(p.task_id);
-    const reasoning = review ? (review.reasoning || '') : '';
-    const readme = p.proposed_readme || '';
-    const readmeBlock = readme
-      ? `<details class="collapsible-list" style="margin-top:8px;">
-           <summary>README preview (${readme.length} chars)</summary>
-           <pre class="readme-preview">${escapeHtml(readme)}</pre>
-         </details>`
-      : '<div style="margin-top:6px;font-size:0.8em;color:var(--text-dim)">No drafted README.</div>';
+  // Typed notes live only in the textareas' value; carry them across a
+  // re-render so the 10 s poll never wipes a half-written note.
+  const notes = new Map();
+  document.querySelectorAll('#gap-decisions textarea[data-gap-note]').forEach(ta => {
+    if (ta.value) notes.set(ta.dataset.gapNote, ta.value);
+  });
+  const summary = page.count < page.total
+    ? `<div class="plan-summary">Showing ${page.count} of ${page.total} open decisions</div>`
+    : '';
+  const maxNote = Number(page.note_max_chars) > 0 ? ` maxlength="${Number(page.note_max_chars)}"` : '';
+  const cards = page.decisions.map(d => {
+    const qid = escapeAttr(d.question_id);
+    const n = escapeHtml(String(d.issue_number));
+    const issue = d.issue_url
+      ? `<a href="${safeUrl(d.issue_url)}" target="_blank" rel="noopener noreferrer">issue #${n}</a>`
+      : `issue #${n}`;
+    const asked = escapeHtml((d.asked_at || '').replace('T', ' ').split('.')[0]);
+    const queued = d.pending || gapDecisionQueued.has(d.question_id);
+    const busy = gapDecisionInFlight.has(d.question_id) ? ' disabled' : '';
+    const actions = queued
+      ? '<div class="gap-decision-queued">Queued — applies on next loop iteration</div>'
+      : `<textarea class="gap-decision-note" data-gap-note="${qid}"${maxNote} placeholder="Optional note (e.g. how to plan it differently)"></textarea>
+      <button class="btn btn-approve" data-gap-action="build" data-question-id="${qid}"${busy}>Build</button>
+      <button class="btn" data-gap-action="park" data-question-id="${qid}"${busy}>Park</button>
+      <div class="gap-decision-drop">To drop it, close the issue yourself: ${issue}</div>`;
     return `
-      <div class="plan-card pending">
-        <div class="plan-title">${escapeHtml(p.proposed_name)}</div>
-        <div class="plan-meta">publication | task <a href="#section-tasks" style="color:var(--accent)">${escapeHtml(p.task_id)}</a> | ${(p.created_at || '').split('T')[0]}</div>
-        ${p.description ? `<div style="margin-top:6px;font-size:0.9em;">${escapeHtml(p.description)}</div>` : ''}
-        ${reasoning ? `<div style="margin-top:6px;font-size:0.85em;color:var(--text-dim);">${escapeHtml(reasoning)}</div>` : ''}
-        <div style="margin-top:6px;font-size:0.8em;color:var(--text-dim);">${p.publishable_files.length} file(s)</div>
-        ${renderScrubChips(p.scrub_findings)}
-        ${readmeBlock}
-        <button class="btn btn-approve" data-action="pub-approve" data-proposal-id="${escapeHtml(p.proposal_id)}">Approve</button>
-        <button class="btn btn-reject" data-action="pub-reject" data-proposal-id="${escapeHtml(p.proposal_id)}">Reject</button>
-      </div>
-    `;
+    <div class="plan-card pending gap-decision" data-gap-question="${qid}">
+      <div class="plan-title">Gap ${issue}</div>
+      <div class="plan-meta">Asked ${asked}</div>
+      <div class="gap-decision-question">${escapeHtml(d.question)}</div>
+      ${actions}
+    </div>`;
   }).join('');
-  setHtmlIfChanged('pending-publications', html);
+  setHtmlIfChanged('gap-decisions', summary + cards);
+  document.querySelectorAll('#gap-decisions textarea[data-gap-note]').forEach(ta => {
+    const kept = notes.get(ta.dataset.gapNote);
+    if (kept && !ta.value) ta.value = kept;
+  });
 }
 
-function renderAllPublications() {
-  let nonPending = lastData.publications.filter(
-    p => p.status !== PENDING_PUBLICATION_STATUS,
-  );
-  if (filterState.publicationStatus) {
-    nonPending = nonPending.filter(
-      p => p.status === filterState.publicationStatus,
-    );
-  }
-  if (!nonPending.length) {
-    setHtmlIfChanged(
-      'all-publications',
-      '<div class="empty">No resolved publication proposals yet.</div>',
-    );
-    return;
-  }
-  const html = nonPending.map(p => {
-    const cls = publicationStatusClass(p.status);
-    const urlChip = p.published_url
-      ? ` | <a href="${safeUrl(p.published_url)}" style="color:var(--accent)" target="_blank" rel="noopener">repo</a>`
-      : '';
-    const errorBlock = p.error
-      ? `<div style="margin-top:4px;font-size:0.85em;color:var(--danger);">Error: ${escapeHtml(p.error)}</div>`
-      : '';
-    const reasonBlock = p.rejection_reason
-      ? `<div style="margin-top:4px;font-size:0.85em;color:var(--text-dim);">Reason: ${escapeHtml(p.rejection_reason)}</div>`
-      : '';
-    const readme = p.proposed_readme || '';
-    const readmeBlock = readme
-      ? `<details class="collapsible-list" style="margin-top:8px;">
-           <summary>README</summary>
-           <pre class="readme-preview">${escapeHtml(readme)}</pre>
-         </details>`
-      : '';
-    return `
-      <div class="plan-card ${escapeHtml(cls)}">
-        <div class="plan-title">${escapeHtml(p.proposed_name)}</div>
-        <div class="plan-meta">${escapeHtml(p.status)} | task ${escapeHtml(p.task_id)} | ${(p.created_at || '').split('T')[0]}${urlChip}</div>
-        ${errorBlock}
-        ${reasonBlock}
-        ${readmeBlock}
-      </div>
-    `;
-  }).join('');
-  setHtmlIfChanged('all-publications', html);
-}
-
-async function refreshPublications() {
+async function answerGapDecision(btn) {
+  const qid = btn.dataset.questionId;
+  const decision = btn.dataset.gapAction;
+  const card = btn.closest('.gap-decision');
+  const buttons = card ? Array.from(card.querySelectorAll('[data-gap-action]')) : [btn];
+  if (gapDecisionInFlight.has(qid)) return;
+  gapDecisionInFlight.add(qid);
+  buttons.forEach(b => { b.disabled = true; });
+  const ta = card ? card.querySelector('textarea[data-gap-note]') : null;
+  const note = ta ? ta.value.trim() : '';
+  const content = note ? `${decision}: ${note}` : decision;
   try {
-    lastData.publications = await fetchJSON('/api/publications');
-    renderPendingPublications();
-    renderAllPublications();
-    setBadge('nav-badge-publications', getPendingPublications().length);
+    await sendMessage(content, qid);
   } catch (err) {
-    console.error('Publications refresh error:', err);
-  }
-}
-
-async function refreshArtifactReviews() {
-  try {
-    lastData.artifactReviews = await fetchJSON(withPageSize('/api/artifact-reviews', 50, 'max_page_size'));
-    // Re-render pending publications to pick up newly loaded reasoning.
-    renderPendingPublications();
-  } catch (err) {
-    console.error('Artifact reviews refresh error:', err);
-  }
-}
-
-function setPublicationButtonsDisabled(proposalId, disabled) {
-  document.querySelectorAll(
-    `[data-proposal-id="${proposalId}"]`,
-  ).forEach(btn => {
-    btn.disabled = disabled;
-    if (disabled) {
-      btn.dataset.origText = btn.textContent;
-      btn.textContent = 'Processing...';
-      btn.style.opacity = '0.5';
-    } else {
-      btn.textContent = btn.dataset.origText || btn.textContent;
-      btn.style.opacity = '1';
-    }
-  });
-}
-
-async function approvePublication(proposalId) {
-  const { confirmed } = await openConfirmDialog({
-    title: 'Approve publication proposal',
-    message: 'Approve this publication proposal? It will be queued for publishing.',
-    confirmLabel: 'Approve',
-    tone: 'approve',
-  });
-  if (!confirmed) return;
-  setPublicationButtonsDisabled(proposalId, true);
-  try {
-    const r = await fetch(
-      `/api/publications/${proposalId}/approve`,
-      { method: 'POST', headers: csrfHeaders() },
-    );
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      showToast(`Approval failed: ${err.error || r.statusText}`, 'error');
-      setPublicationButtonsDisabled(proposalId, false);
-      return;
-    }
-    showToast('Publication proposal approved.', 'success');
-  } catch (e) {
-    showToast(`Network error: ${e.message}`, 'error');
-    setPublicationButtonsDisabled(proposalId, false);
+    showToast(`Reply failed: ${err.message}`, 'error');
+    gapDecisionInFlight.delete(qid);
+    buttons.forEach(b => { b.disabled = false; });
     return;
   }
-  refresh();
-}
-
-async function rejectPublication(proposalId) {
-  const { confirmed, reason: rawReason } = await openConfirmDialog({
-    title: 'Reject publication proposal',
-    message: 'Reject this publication proposal?',
-    confirmLabel: 'Reject',
-    tone: 'reject',
-    withReason: true,
-  });
-  if (!confirmed) return;
-  const reason = rawReason || 'No reason provided';
-  setPublicationButtonsDisabled(proposalId, true);
-  try {
-    const r = await fetch(`/api/publications/${proposalId}/reject`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
-      body: JSON.stringify({ reason }),
-    });
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      showToast(`Rejection failed: ${err.error || r.statusText}`, 'error');
-      setPublicationButtonsDisabled(proposalId, false);
-      return;
-    }
-    showToast('Publication proposal rejected.', 'info');
-  } catch (e) {
-    showToast(`Network error: ${e.message}`, 'error');
-    setPublicationButtonsDisabled(proposalId, false);
-    return;
-  }
+  gapDecisionInFlight.delete(qid);
+  gapDecisionQueued.add(qid);
+  if (ta) ta.value = '';
+  renderGapDecisions();
+  showToast('Reply queued — applies on next loop iteration', 'success');
   refresh();
 }
 
@@ -982,10 +861,9 @@ async function refresh() {
       refreshJournal(),
       refreshTasks(),
       refreshMessages().catch(() => {}),
+      refreshGapDecisions().catch(() => {}),
       refreshBudget(),
       refreshVersions(),
-      refreshPublications(),
-      refreshArtifactReviews(),
     ]);
   } catch (err) {
     console.error('Refresh error:', err);
@@ -1251,7 +1129,6 @@ const FILTER_GROUPS = [
   { attr: 'data-log-source',          apply: v => { activeLogSource = v; refreshLogs(); } },
   { attr: 'data-log-level',           apply: v => { activeLogLevel = v;  refreshLogs(); } },
   { attr: 'data-plan-status',         apply: v => { filterState.planStatus  = v; renderAllPlans(); } },
-  { attr: 'data-publication-status',  apply: v => { filterState.publicationStatus = v; renderAllPublications(); } },
   { attr: 'data-journal-source',      apply: v => { filterState.journalSource = v; refreshJournal(); } },
   { attr: 'data-journal-type',        apply: v => { filterState.journalType = v; renderJournal();  } },
   { attr: 'data-task-outcome',        apply: v => { filterState.taskOutcome = v; renderTasks();    } },
@@ -1356,15 +1233,17 @@ document.addEventListener('click', (e) => {
     loadSdkSessionDetail(sdkSelected.date, sdkSelected.filename, sdkStamp(sdkSummaryFor(sdkSelected)));
     return;
   }
+  const gapBtn = e.target.closest('[data-gap-action]');
+  if (gapBtn) {
+    answerGapDecision(gapBtn);
+    return;
+  }
   const btn = e.target.closest('[data-action]');
   if (!btn) return;
   const planId = btn.dataset.planId;
-  const proposalId = btn.dataset.proposalId;
   if (btn.dataset.action === 'approve') approvePlan(planId, btn.dataset.contentHash);
   else if (btn.dataset.action === 'reject') rejectPlan(planId, btn.dataset.contentHash);
   else if (btn.dataset.action === 'feedback') requestPlanChanges(planId, btn.dataset.contentHash);
-  else if (btn.dataset.action === 'pub-approve') approvePublication(proposalId);
-  else if (btn.dataset.action === 'pub-reject') rejectPublication(proposalId);
 });
 
 document.addEventListener('input', (e) => {
@@ -1399,14 +1278,14 @@ document.addEventListener('submit', async (e) => {
 });
 
 const DEFAULT_TAB = 'identity';
-const VALID_TABS = new Set(['diagnostics','identity','plans','publications','journal','tasks','messages','budget','versions','sessions','logs']);
+const VALID_TABS = new Set(['diagnostics','identity','plans','decisions','journal','tasks','messages','budget','versions','sessions','logs']);
 
 // Proposal 122 v2 navigation shell. Each entry groups a subset of the twelve
 // panels under a labelled cluster; the union is every VALID_TABS name, in the
 // visual order the grouped sidebar rail renders.
 const NAV_GROUPS = [
   { label: 'Monitor', items: ['diagnostics', 'budget', 'sessions', 'logs'] },
-  { label: 'Govern', items: ['plans', 'publications', 'messages'] },
+  { label: 'Govern', items: ['plans', 'decisions', 'messages'] },
   { label: 'Introspect', items: ['identity', 'journal', 'tasks'] },
   { label: 'System', items: ['versions'] },
 ];
@@ -1425,7 +1304,7 @@ const NAV_ICONS = {
   diagnostics: navIcon('<polyline points="1 8 4.5 8 6.5 3.5 9.5 12.5 11.5 8 15 8"/>'),
   identity: navIcon('<circle cx="8" cy="5.5" r="2.75"/><path d="M2.75 14.5a5.25 5.25 0 0 1 10.5 0"/>'),
   plans: navIcon('<rect x="3.25" y="2.5" width="9.5" height="11.5" rx="1.25"/><line x1="5.75" y1="6" x2="10.25" y2="6"/><line x1="5.75" y1="8.5" x2="10.25" y2="8.5"/><line x1="5.75" y1="11" x2="8.5" y2="11"/>'),
-  publications: navIcon('<circle cx="8" cy="8" r="6"/><line x1="2" y1="8" x2="14" y2="8"/><ellipse cx="8" cy="8" rx="3" ry="6"/>'),
+  decisions: navIcon('<line x1="8" y1="1.5" x2="8" y2="14.5"/><path d="M3 3.5h7.5l2 2-2 2H3z"/><path d="M13 9.5H5.5l-2 2 2 2H13z"/>'),
   journal: navIcon('<rect x="3.5" y="2.5" width="9" height="11" rx="1"/><line x1="6" y1="2.5" x2="6" y2="13.5"/>'),
   tasks: navIcon('<polyline points="2.5 5 4 6.5 6.5 3.5"/><line x1="8.5" y1="5" x2="13.5" y2="5"/><polyline points="2.5 10.5 4 12 6.5 9"/><line x1="8.5" y1="11" x2="13.5" y2="11"/>'),
   messages: navIcon('<path d="M2.5 4.5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6l-3.5 3v-8z"/>'),

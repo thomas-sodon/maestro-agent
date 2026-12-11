@@ -12,19 +12,14 @@ import pytest
 
 from maestro.cli import (
     cmd_audit_flags,
-    cmd_list_gates,
     cmd_measure_confirmed_landings,
-    cmd_measure_dead_on_arrival_mints,
     cmd_measure_false_success,
     cmd_measure_gate_contention,
     cmd_measure_gate_triggers,
     cmd_measure_handoff_relapse,
     cmd_measure_noops,
     cmd_measure_outcome_trends,
-    cmd_measure_phantom_landings,
     cmd_measure_plan_mill,
-    cmd_measure_premise_accuracy,
-    cmd_measure_rejection_classes,
     cmd_measure_relap,
     cmd_pr_laps,
 )
@@ -38,9 +33,7 @@ from maestro.messaging import Message, MessageStore
 from maestro.types import TaskOutcome, TaskSource
 from tests.conftest import capture_stdout
 from tests.test_cli import (
-    _doa_cli_plan,
     _make_config,
-    _rejection,
 )
 
 # ── cmd_measure_noops ──────────────────────────────────────────────
@@ -306,94 +299,6 @@ def test_cmd_measure_gate_triggers_with_last(mem_fs: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# cmd_measure_premise_accuracy (issue #2304)
-# ---------------------------------------------------------------------------
-
-
-def test_measure_premise_accuracy_subcommand_registered(
-    mem_fs: dict[str, str],
-) -> None:
-    """main() routes 'measure-premise-accuracy' to its handler.
-
-    Reaching the handler at all proves argparse registered the subcommand —
-    an unregistered name exits with argparse's code-2 'invalid choice'.
-    """
-    from maestro.cli import main
-
-    with patch("sys.argv", ["maestro", "measure-premise-accuracy"]), \
-         patch("maestro.cli.cmd_measure_premise_accuracy") as mock_cmd:
-        main()
-
-    mock_cmd.assert_called_once()
-
-
-def test_cmd_measure_premise_accuracy_empty(mem_fs: dict[str, str]) -> None:
-    """No premise_observations.jsonl prints the 'nothing to measure' message."""
-    config = _make_config()
-    config.ensure_dirs()
-    args = argparse.Namespace(last=None)
-    output = capture_stdout(cmd_measure_premise_accuracy, args, config)
-    assert "No premise observations to measure" in output
-
-
-def test_cmd_measure_premise_accuracy_with_data(mem_fs: dict[str, str]) -> None:
-    """Populated trace prints the accuracy summary and recent miss IDs."""
-    config = _make_config()
-    config.ensure_dirs()
-    path = str(config.memory_dir / "premise_observations.jsonl")
-    mem_fs[path] = (
-        '{"task_id": "miss1", "referenced": 1, "missing": 1, "timestamp": "t"}\n'
-        '{"task_id": "hit1", "referenced": 2, "missing": 0, "timestamp": "t"}\n'
-        '{"task_id": "none1", "referenced": 0, "missing": 0, "timestamp": "t"}\n'
-    )
-    args = argparse.Namespace(last=None)
-    output = capture_stdout(cmd_measure_premise_accuracy, args, config)
-    assert "Premise Accuracy Report" in output
-    assert "Measured tasks:   2" in output
-    assert "Premise hits:     1" in output
-    assert "Premise accuracy: 50.0%" in output
-    assert "Recent premise-miss task IDs:" in output
-    assert "- miss1" in output
-    # A hit / no-premise row never appears in the miss list.
-    assert "hit1" not in output
-    assert "none1" not in output
-
-
-def test_cmd_measure_premise_accuracy_no_miss_section_when_all_hits(
-    mem_fs: dict[str, str],
-) -> None:
-    """With no misses the recent-miss section is omitted."""
-    config = _make_config()
-    config.ensure_dirs()
-    path = str(config.memory_dir / "premise_observations.jsonl")
-    mem_fs[path] = (
-        '{"task_id": "h1", "referenced": 1, "missing": 0, "timestamp": "t"}\n'
-    )
-    args = argparse.Namespace(last=None)
-    output = capture_stdout(cmd_measure_premise_accuracy, args, config)
-    assert "Premise accuracy: 100.0%" in output
-    assert "Recent premise-miss task IDs:" not in output
-
-
-def test_cmd_measure_premise_accuracy_with_last(mem_fs: dict[str, str]) -> None:
-    """The --last flag limits the window size."""
-    config = _make_config()
-    config.ensure_dirs()
-    path = str(config.memory_dir / "premise_observations.jsonl")
-    mem_fs[path] = (
-        '{"task_id": "old", "referenced": 1, "missing": 0, "timestamp": "t"}\n'
-        '{"task_id": "new", "referenced": 1, "missing": 1, "timestamp": "t"}\n'
-    )
-    args = argparse.Namespace(last=1)
-    output = capture_stdout(cmd_measure_premise_accuracy, args, config)
-    # Only the newest row is in the window: one measured, zero hits.
-    assert "Measured tasks:   1" in output
-    assert "Premise accuracy: 0.0%" in output
-    assert "- new" in output
-    assert "old" not in output
-
-
-# ---------------------------------------------------------------------------
 # cmd_audit_flags (proposal 073)
 # ---------------------------------------------------------------------------
 
@@ -417,14 +322,14 @@ def test_cmd_audit_flags_surfaces_gate_fire_rate(mem_fs: dict[str, str]) -> None
     config.ensure_dirs()
     path = str(config.memory_dir / "gate_activations.jsonl")
     mem_fs[path] = (
-        '{"gate": "phantom_escalation_delivery", "action": "a", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "phantom_escalation_delivery", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "standdown_refuted", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "standdown_refuted", "action": "a", "timestamp": "t", "detail": "d"}\n'
     )
     args = argparse.Namespace(last=None, json=False)
     output = capture_stdout(cmd_audit_flags, args, config)
     line = next(
         ln for ln in output.splitlines()
-        if "phantom_escalation_delivery_enabled" in ln
+        if "refutable_standdown_enabled" in ln
     )
     assert "activations 2" in line
 
@@ -441,7 +346,7 @@ def test_cmd_audit_flags_json_output(mem_fs: dict[str, str]) -> None:
     config.ensure_dirs()
     path = str(config.memory_dir / "gate_activations.jsonl")
     mem_fs[path] = (
-        '{"gate": "phantom_escalation_delivery", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "standdown_refuted", "action": "a", "timestamp": "t", "detail": "d"}\n'
     )
     args = argparse.Namespace(last=None, json=True)
     output = capture_stdout(cmd_audit_flags, args, config)
@@ -453,10 +358,10 @@ def test_cmd_audit_flags_json_output(mem_fs: dict[str, str]) -> None:
     assert isinstance(exp, list)
     assert len(exp) == len(EXPERIMENTAL_FLAGS)
     by_flag = {row["flag"]: row for row in exp}
-    assert by_flag["phantom_escalation_delivery_enabled"]["activations"] == 1
+    assert by_flag["refutable_standdown_enabled"]["activations"] == 1
     # A gate-linked flag that never fired carries 0, not null (r1) — a zero
     # fire-rate stays a live promote-or-delete signal.
-    assert by_flag["unconfirmed_landing_forced_enabled"]["activations"] == 0
+    assert by_flag["ci_pending_green_handoff_enabled"]["activations"] == 0
     # A no-trace (gate=None) flag carries a null activation count.
     assert by_flag["owned_act_preempt_enabled"]["activations"] is None
     # The manifest note is reachable via the --json read surface (r3).
@@ -477,9 +382,8 @@ def test_cmd_audit_flags_json_output(mem_fs: dict[str, str]) -> None:
         "owned_committed_push_actuator_enabled",
         "account_ui_v2",
         "tend_main_merge_enabled",
-        "conscious_workspace_observe_enabled",
-        "generation_admission_enabled",
-        "retire_unlanded_limitations_enabled",
+        # Proposal 161 step 4: base default-on, config refuses false.
+        "self_review_own_session_enabled",
     }
     assert set(cutover_by_flag) == expected_cutover
     for flag in expected_cutover:
@@ -502,14 +406,14 @@ def test_cmd_audit_flags_zero_fire_gate_flag_renders_zero(
     # Only one gate-linked flag's gate fires; the others fire 0x.
     path = str(config.memory_dir / "gate_activations.jsonl")
     mem_fs[path] = (
-        '{"gate": "phantom_escalation_delivery", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "standdown_refuted", "action": "a", "timestamp": "t", "detail": "d"}\n'
     )
     args = argparse.Namespace(last=None, json=False)
     output = capture_stdout(cmd_audit_flags, args, config)
     # A different gate-linked flag with zero fires renders '0'.
     zero_line = next(
         ln for ln in output.splitlines()
-        if "unconfirmed_landing_forced_enabled" in ln
+        if "ci_pending_green_handoff_enabled" in ln
     )
     assert "activations 0" in zero_line
     # The no-trace (gate=None) flag still renders '-'.
@@ -531,23 +435,23 @@ def test_cmd_audit_flags_with_last(mem_fs: dict[str, str]) -> None:
     config.ensure_dirs()
     path = str(config.memory_dir / "gate_activations.jsonl")
     mem_fs[path] = (
-        '{"gate": "phantom_escalation_delivery", "action": "a", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "unconfirmed_landing_forced", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "standdown_refuted", "action": "a", "timestamp": "t", "detail": "d"}\n'
+        '{"gate": "ci_pending_green_handoff", "action": "a", "timestamp": "t", "detail": "d"}\n'
     )
     args = argparse.Namespace(last=1, json=False)
     output = capture_stdout(cmd_audit_flags, args, config)
-    # Only the newest record (unconfirmed_landing_forced) is in the window.
+    # Only the newest record (ci_pending_green_handoff) is in the window.
     forced_line = next(
         ln for ln in output.splitlines()
-        if "unconfirmed_landing_forced_enabled" in ln
+        if "ci_pending_green_handoff_enabled" in ln
     )
     assert "activations 1" in forced_line
-    # The older phantom_escalation_delivery record falls outside --last 1.
-    phantom_line = next(
+    # The older standdown_refuted record falls outside --last 1.
+    refuted_line = next(
         ln for ln in output.splitlines()
-        if "phantom_escalation_delivery_enabled" in ln
+        if "refutable_standdown_enabled" in ln
     )
-    assert "activations 0" in phantom_line
+    assert "activations 0" in refuted_line
 
 
 def test_cmd_audit_flags_no_trace_flag_renders_dash(
@@ -742,86 +646,6 @@ def test_cmd_audit_flags_renders_cutover_recommendation(
 
 
 # ---------------------------------------------------------------------------
-# cmd_measure_phantom_landings (proposal 105)
-# ---------------------------------------------------------------------------
-
-
-def test_measure_phantom_landings_subcommand_registered(
-    mem_fs: dict[str, str],
-) -> None:
-    """main() routes 'measure-phantom-landings' to its handler.
-
-    Reaching the handler at all proves argparse registered the subcommand —
-    an unregistered name exits with argparse's code-2 'invalid choice'.
-    """
-    from maestro.cli import main
-
-    with patch("sys.argv", ["maestro", "measure-phantom-landings"]), \
-         patch("maestro.cli.cmd_measure_phantom_landings") as mock_cmd:
-        main()
-
-    mock_cmd.assert_called_once()
-
-
-def test_cmd_measure_phantom_landings_empty(mem_fs: dict[str, str]) -> None:
-    """No shadow rows prints the all-zero report (0.0%)."""
-    config = _make_config()
-    config.ensure_dirs()
-    args = argparse.Namespace(last=None)
-    output = capture_stdout(cmd_measure_phantom_landings, args, config)
-    assert "Phantom-Landing Divergence Report" in output
-    assert "Shadow records:     0" in output
-    assert "Divergence rate:    0.0%" in output
-    # Negative control: the empty report never claims a nonzero divergence.
-    assert "100.0%" not in output
-
-
-def test_cmd_measure_phantom_landings_with_data(
-    mem_fs: dict[str, str],
-) -> None:
-    """Populated ledger prints exact counts and the divergence percentage."""
-    config = _make_config()
-    config.ensure_dirs()
-    path = str(config.memory_dir / "gate_activations.jsonl")
-    mem_fs[path] = (
-        '{"gate": "mechanical_outcome_authority", "action": "diverged", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "mechanical_outcome_authority", "action": "agree", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "mechanical_outcome_authority", "action": "agree", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "mechanical_outcome_authority", "action": "agree", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "audit_stall", "action": "blocked", "timestamp": "t", "detail": "d"}\n'
-    )
-    args = argparse.Namespace(last=None)
-    output = capture_stdout(cmd_measure_phantom_landings, args, config)
-    assert "Shadow records:     4" in output
-    assert "Diverged:           1" in output
-    assert "Agreed:             3" in output
-    assert "Divergence rate:    25.0%" in output
-    # Negative control: the unrelated audit_stall row is not counted.
-    assert "Shadow records:     5" not in output
-
-
-def test_cmd_measure_phantom_landings_with_last(
-    mem_fs: dict[str, str],
-) -> None:
-    """The --last flag bounds the denominator to the last N shadow rows."""
-    config = _make_config()
-    config.ensure_dirs()
-    path = str(config.memory_dir / "gate_activations.jsonl")
-    mem_fs[path] = (
-        '{"gate": "mechanical_outcome_authority", "action": "agree", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "mechanical_outcome_authority", "action": "agree", "timestamp": "t", "detail": "d"}\n'
-        '{"gate": "mechanical_outcome_authority", "action": "diverged", "timestamp": "t", "detail": "d"}\n'
-    )
-    args = argparse.Namespace(last=1)
-    output = capture_stdout(cmd_measure_phantom_landings, args, config)
-    # Only the last shadow row (diverged) is in the window → 100.0%.
-    assert "Shadow records:     1" in output
-    assert "Divergence rate:    100.0%" in output
-    # Negative control: without --last the rate would be 1/3 ≈ 33.3%.
-    assert "33.3%" not in output
-
-
-# ---------------------------------------------------------------------------
 # cmd_measure_plan_mill (proposal 116, increment 1)
 # ---------------------------------------------------------------------------
 
@@ -959,279 +783,6 @@ def test_cmd_measure_plan_mill_last_window(mem_fs: dict[str, str]) -> None:
     assert "Merged / created:   1/2 (50.0%)" in output
     assert "Task-coupled:       1 (50.0%)" in output
     assert "Stranded promos:    1" in output
-
-
-# ---------------------------------------------------------------------------
-# cmd_measure_dead_on_arrival_mints (proposal 120)
-# ---------------------------------------------------------------------------
-
-# A persisted submission-door ``obsolete_reason`` signature, marking a plan
-# obsoleted at the generation-admission gate (dead on arrival).
-_DOA_CLI_REASON = (
-    "Admission gate refused net-new mint: backlog saturated (5 >= 5) — land or "
-    "dispose an existing plan before proposing more"
-)
-
-
-def _seed_doa_plans(config: Config) -> None:
-    """Seed 3 plans: 1 door-obsoleted (evolve), 1 non-door obsolete, 1 merged."""
-    memory = Memory(config.memory_dir)
-    memory.save_evolution_plan(
-        _doa_cli_plan("p1", obsolete_reason=_DOA_CLI_REASON))
-    memory.save_evolution_plan(
-        _doa_cli_plan("p2", obsolete_reason="superseded by a newer plan"))
-    memory.save_evolution_plan(_doa_cli_plan("p3", status="merged"))
-
-
-def test_measure_dead_on_arrival_mints_subcommand_registered(
-    mem_fs: dict[str, str],
-) -> None:
-    """main() routes 'measure-dead-on-arrival-mints' to its handler.
-
-    Reaching the handler at all proves argparse registered the subcommand —
-    an unregistered name exits with argparse's code-2 'invalid choice'.
-    """
-    from maestro.cli import main
-
-    with patch("sys.argv", ["maestro", "measure-dead-on-arrival-mints"]), \
-         patch("maestro.cli.cmd_measure_dead_on_arrival_mints") as mock_cmd:
-        main()
-
-    mock_cmd.assert_called_once()
-
-
-def test_cmd_measure_dead_on_arrival_mints_empty(mem_fs: dict[str, str]) -> None:
-    """No door-obsoleted plans prints the 'none' message with the window total."""
-    config = _make_config()
-    config.ensure_dirs()
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert "No dead-on-arrival plan mints (window total: 0)." in output
-
-
-def test_cmd_measure_dead_on_arrival_mints_human_output(
-    mem_fs: dict[str, str],
-) -> None:
-    """A seeded mix prints the breakdown: 1 of 3 died at the door (evolve)."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_doa_plans(config)
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert "Dead-on-Arrival Plan Mints" in output
-    assert "Window plans:     3" in output
-    assert "Dead on arrival:  1" in output
-    assert "DOA fraction:     33.3%" in output
-    assert "  evolve: 1" in output
-
-
-def test_cmd_measure_dead_on_arrival_mints_json(mem_fs: dict[str, str]) -> None:
-    """--json round-trips through json.loads with the expected keys/values."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_doa_plans(config)
-    args = argparse.Namespace(last=None, json=True)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    data = json.loads(output)
-    assert set(data) == {
-        "total", "dead_on_arrival", "doa_fraction", "by_channel",
-        "by_reason", "content_dead", "content_fraction",
-    }
-    assert data["total"] == 3
-    assert data["dead_on_arrival"] == 1
-    assert data["by_channel"] == {"evolve": 1}
-    assert data["by_reason"] == {"saturation": 1}
-    assert data["content_dead"] == 0
-
-
-def test_cmd_measure_dead_on_arrival_mints_grounding_only_window(
-    mem_fs: dict[str, str],
-) -> None:
-    """A window with only grounding deaths still prints its reason split."""
-    config = _make_config()
-    config.ensure_dirs()
-    memory = Memory(config.memory_dir)
-    memory.save_evolution_plan(_doa_cli_plan(
-        "g1", obsolete_reason="[ungrounded:duplicate] grounding probe refuted"))
-    memory.save_evolution_plan(_doa_cli_plan("ok", status="merged"))
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert "No dead-on-arrival" not in output
-    assert "Dead on arrival:  0" in output
-    assert "By mint channel:" not in output
-    assert "By refusal reason (every door refusal):" in output
-    assert "  grounding: 1" in output
-    assert "Content deaths (grounding + restatement): 1 (50.0%)" in output
-
-
-def _seed_value_and_flag_graduation_plans(config: Config) -> None:
-    memory = Memory(config.memory_dir)
-    memory.save_evolution_plan(_doa_cli_plan(
-        "v1", obsolete_reason="[value-refused:no-claim] no admissible net-burn value"))
-    memory.save_evolution_plan(_doa_cli_plan(
-        "f1", obsolete_reason=(
-            "[flag-graduation-premature:foo] graduates experimental flag foo "
-            "before its review_by window closes")))
-    memory.save_evolution_plan(_doa_cli_plan("ok", status="merged"))
-
-
-def test_cmd_measure_dead_on_arrival_mints_value_and_flag_graduation_only_window(
-    mem_fs: dict[str, str],
-) -> None:
-    """Value / flag-graduation-only refusals still print the reason table (#4592)."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_value_and_flag_graduation_plans(config)
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert "No dead-on-arrival" not in output
-    assert "By refusal reason (every door refusal):" in output
-    assert "  value: 1" in output
-    assert "  flag-graduation: 1" in output
-    assert "Dead on arrival:  0" in output
-    assert "By mint channel:" not in output
-
-
-def test_cmd_measure_dead_on_arrival_mints_value_and_flag_graduation_json(
-    mem_fs: dict[str, str],
-) -> None:
-    """JSON mode keeps the counters saturation/content-only for these families."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_value_and_flag_graduation_plans(config)
-    args = argparse.Namespace(last=None, json=True)
-    data = json.loads(capture_stdout(cmd_measure_dead_on_arrival_mints, args, config))
-    assert data["by_reason"] == {"value": 1, "flag-graduation": 1}
-    assert data["dead_on_arrival"] == 0
-    assert data["content_dead"] == 0
-
-
-def test_cmd_measure_dead_on_arrival_mints_read_only(
-    mem_fs: dict[str, str],
-) -> None:
-    """The command writes nothing: the in-memory FS is unchanged after the read."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_doa_plans(config)
-    before = dict(mem_fs)
-    args = argparse.Namespace(last=None, json=True)
-    capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert mem_fs == before
-
-
-def test_cmd_measure_dead_on_arrival_mints_with_last(
-    mem_fs: dict[str, str],
-) -> None:
-    """The --last flag bounds the window to the N most-recently-created plans.
-
-    Mirrors :func:`test_cmd_measure_premise_accuracy_with_last`: an older
-    door-obsoleted plan and a newer merged plan, windowed to last=1, keep only
-    the newer non-door plan — so nothing reads as dead on arrival, proving the
-    oldest was dropped rather than the door-obsoleted record kept.
-    """
-    config = _make_config()
-    config.ensure_dirs()
-    memory = Memory(config.memory_dir)
-    memory.save_evolution_plan(
-        _doa_cli_plan("old_doa", obsolete_reason=_DOA_CLI_REASON,
-                      created_at="2026-01-01T00:00:00Z"))
-    memory.save_evolution_plan(
-        _doa_cli_plan("new_ok", status="merged",
-                      created_at="2026-06-01T00:00:00Z"))
-    args = argparse.Namespace(last=1, json=False)
-    output = capture_stdout(cmd_measure_dead_on_arrival_mints, args, config)
-    assert "No dead-on-arrival plan mints (window total: 1)." in output
-
-
-def _seed_rejections(config: Config) -> None:
-    """Seed 3 rejections oldest-first: already-shipped, not-needed, unrelated."""
-    memory = Memory(config.memory_dir)
-    memory.record_rejection(_rejection("r1", "This already ships in main"))
-    memory.record_rejection(_rejection("r2", "meh", category="not_needed"))
-    memory.record_rejection(_rejection("r3", "wrong approach"))
-
-
-def test_measure_rejection_classes_subcommand_registered(
-    mem_fs: dict[str, str],
-) -> None:
-    """main() routes 'measure-rejection-classes' to its handler."""
-    from maestro.cli import main
-
-    with patch("sys.argv", ["maestro", "measure-rejection-classes"]), \
-         patch("maestro.cli.cmd_measure_rejection_classes") as mock_cmd:
-        main()
-
-    mock_cmd.assert_called_once()
-
-
-def test_cmd_measure_rejection_classes_empty(mem_fs: dict[str, str]) -> None:
-    """No rejections recorded prints the 'none' message."""
-    config = _make_config()
-    config.ensure_dirs()
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_rejection_classes, args, config)
-    assert "No rejections recorded." in output
-
-
-def test_cmd_measure_rejection_classes_human_output(
-    mem_fs: dict[str, str],
-) -> None:
-    """A seeded mix prints per-class counts and the any-class fraction."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_rejections(config)
-    args = argparse.Namespace(last=None, json=False)
-    output = capture_stdout(cmd_measure_rejection_classes, args, config)
-    assert "Rejection Classes" in output
-    assert "Window rejections: 3" in output
-    assert "  already_shipped: 1" in output
-    assert "  false_premise: 0" in output
-    assert "  not_needed: 1" in output
-    assert "Any grounding class: 2 (66.7%)" in output
-    assert "Tree-checkable: " in output
-
-
-def test_cmd_measure_rejection_classes_json(mem_fs: dict[str, str]) -> None:
-    """--json round-trips with the expected keys/values."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_rejections(config)
-    args = argparse.Namespace(last=None, json=True)
-    output = capture_stdout(cmd_measure_rejection_classes, args, config)
-    data = json.loads(output)
-    assert set(data) == {
-        "total", "by_class", "any_grounding_class", "any_grounding_fraction",
-        "tree_checkable",
-    }
-    assert data["total"] == 3
-    assert data["any_grounding_class"] == 2
-
-
-def test_cmd_measure_rejection_classes_with_last(
-    mem_fs: dict[str, str],
-) -> None:
-    """--last 1 keeps only the newest (unrelated) rejection."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_rejections(config)
-    args = argparse.Namespace(last=1, json=True)
-    output = capture_stdout(cmd_measure_rejection_classes, args, config)
-    data = json.loads(output)
-    assert data["total"] == 1
-    assert data["any_grounding_class"] == 0
-
-
-def test_cmd_measure_rejection_classes_read_only(
-    mem_fs: dict[str, str],
-) -> None:
-    """The command writes nothing: the in-memory FS is unchanged after the read."""
-    config = _make_config()
-    config.ensure_dirs()
-    _seed_rejections(config)
-    before = dict(mem_fs)
-    args = argparse.Namespace(last=None, json=True)
-    capture_stdout(cmd_measure_rejection_classes, args, config)
-    assert mem_fs == before
 
 
 # ---------------------------------------------------------------------------
@@ -1539,60 +1090,6 @@ def test_cmd_measure_gate_contention_skips_unhashable_in_flight(
     data = json.loads(capture_stdout(cmd_measure_gate_contention, args, config))
     assert data["total"] == 4
     assert [b["in_flight"] for b in data["buckets"]] == [0, 2]
-
-
-# ---------------------------------------------------------------------------
-# cmd_list_gates
-# ---------------------------------------------------------------------------
-
-
-def test_cmd_list_gates_prints_chain_in_precedence_order() -> None:
-    """list-gates prints every registry entry, blockers before bridges."""
-    config = _make_config()
-    args = argparse.Namespace()
-    output = capture_stdout(cmd_list_gates, args, config)
-
-    assert "Task-generation gate chain (precedence order)" in output
-    pos_quiet = output.index("quiet_skip")
-    pos_audit = output.index("audit_stall")
-    pos_cost = output.index("cost_risk")
-    pos_instrument = output.index("instrument_consumption")
-    pos_forced = output.index("forced_read")
-    assert pos_quiet < pos_audit
-    assert pos_audit < pos_cost
-    assert pos_cost < pos_instrument
-    assert pos_instrument < pos_forced
-
-
-def test_cmd_list_gates_labels_kinds_and_postcall_note() -> None:
-    """Each entry carries its kind; the post-call content gates are footnoted."""
-    from maestro.task_gates import content_gate_order
-
-    config = _make_config()
-    args = argparse.Namespace()
-    output = capture_stdout(cmd_list_gates, args, config)
-
-    lines = output.splitlines()
-    block_lines = [ln for ln in lines if ln.rstrip().endswith(" block")]
-    directive_lines = [ln for ln in lines if ln.rstrip().endswith(" directive")]
-    assert len(block_lines) == 7
-    assert len(directive_lines) == 15
-    assert "Post-call content gates" in output
-    # Read the membership off the single declaration rather than re-hardcoding
-    # four names, so this assertion cannot become a seventh drifting copy.
-    assert ", ".join(content_gate_order()) in output
-    assert "_vet_goal_content" in output
-
-
-def test_main_dispatches_list_gates(mem_fs: dict[str, str]) -> None:
-    """main() dispatches to cmd_list_gates for 'list-gates'."""
-    from maestro.cli import main
-
-    with patch("sys.argv", ["maestro", "list-gates"]), \
-         patch("maestro.cli.cmd_list_gates") as mock_cmd:
-        main()
-
-    mock_cmd.assert_called_once()
 
 
 # ── cmd_measure_false_success ──────────────────────────────────────

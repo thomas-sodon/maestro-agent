@@ -36,7 +36,7 @@ The end state: whichever way the agent reaches a conflicting PR, it fetches, mer
 
 ## Production Evidence
 
-Live data via the host bind-mount of `maestro-loop` at `/opt/maestro/data` (strictly read-only). Windows stated per figure; no secrets appear in the quoted spans.
+Live data via the host bind-mount of `maestro-loop` at `/home/maestro/maestro/data` (strictly read-only). Windows stated per figure; no secrets appear in the quoted spans.
 
 **Remediation almost never lands in one task (`task_history.jsonl`, 2026-06-25 → 2026-07-18).** 59 `Remediate PR #N` laps across 29 PR lineages; **58 closed `partial`, 1 `success`.** Several lineages lapped repeatedly before Tend or a human merged them: #2811 ×4, #2808 / #2809 / #3001 / #3091 / #3112 ×3.
 

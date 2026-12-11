@@ -10,23 +10,14 @@ from unittest.mock import patch
 
 import pytest
 
-from maestro import remediation_tracker
-from maestro.audit_checks import (
-    GateActivation,
-    format_known_state_summary,
-)
 from maestro.audit_checks_phantom import (
     _persist_handoff_stand_down_row,
 )
 from maestro.deed_ledger import DeedType, JsonlDeedLedger, record_deed
 from maestro.remediation_tracker import (
-    _OWED_ACT_DIVERGENCE_DATA_FLOOR,
-    _OWED_ACT_DIVERGENCE_WINDOW,
-    COOLDOWN_SKIP_GATE,
     JsonlStandDownVerdictLedger,
     JsonPreflightPassLedger,
     JsonRemediationTrackerStore,
-    OwedActDivergence,
     OwnedAct,
     PreflightPassBackend,
     PreflightPassRecord,
@@ -35,28 +26,18 @@ from maestro.remediation_tracker import (
     TrackerState,
     _parse_tracker_payload,
     classify_remediation_outcome_state,
-    find_stand_down,
     format_cooldown_skip_detail,
-    format_owed_act_divergence,
     format_owned_acts_report,
-    has_live_stand_down,
-    latest_pr_readiness_snapshots,
     load_all_preflight_passes,
     load_tracker_state,
-    measure_forced_vs_chosen_quiet,
-    measure_owed_act_divergence,
-    measure_standdown_production,
     read_chosen_stand_down_acts,
     read_handoff_deed_acts,
     read_obsolete_plan_acts,
     record_preflight_pass,
-    record_stand_down,
-    release_stand_downs,
 )
 from maestro.state_store import (
     SqlitePreflightPassStore,
     SqliteRemediationTrackerStore,
-    SqliteStandDownVerdictLedger,
     StateStore,
 )
 from tests.test_remediation_tracker import (
@@ -787,42 +768,6 @@ def test_json_and_sqlite_preflight_agree_via_legacy_seed(
         assert json_ledger.should_skip(pr, head) == sqlite.should_skip(pr, head)
 
 
-def test_stand_down_backends_parity_across_verdict_release_reverdict(
-    mem_fs: dict[str, str],
-) -> None:
-    """JSONL and SQLite stand-down backends agree on every read shape.
-
-    Drives the same verdict → release → re-verdict sequence through the free
-    functions over both a :class:`JsonlStandDownVerdictLedger` and a
-    :class:`~maestro.state_store.SqliteStandDownVerdictLedger`, then asserts the
-    dequeue find, the head-agnostic liveness, the OwnedAct projection, the
-    written count, the banked-PR set, and the drought-timestamp list all match —
-    the proposal-106 flag-parity guarantee at the remediation-tracker layer.
-    """
-    jsonl = JsonlStandDownVerdictLedger(Path("/fake/rt-parity"))
-    sqlite = SqliteStandDownVerdictLedger(StateStore(":memory:"))
-
-    for backend in (jsonl, sqlite):
-        record_stand_down(7, "a", backend, now="t1", branch_ahead_of_origin=True)
-        record_stand_down(7, "b", backend, now="t2")
-        release_stand_downs(7, backend, now="t3")
-        record_stand_down(7, "c", backend, now="t4", branch_ahead_of_origin=False)
-        record_stand_down(8, "z", backend, now="t5", branch_ahead_of_origin=True)
-
-    # The release voided the a/b verdicts head-agnostically; only c survives.
-    assert find_stand_down(7, "a", jsonl) == find_stand_down(7, "a", sqlite) is None
-    assert find_stand_down(7, "c", jsonl) == find_stand_down(7, "c", sqlite)
-    assert find_stand_down(7, "c", jsonl) is not None
-    assert has_live_stand_down(7, jsonl) == has_live_stand_down(7, sqlite) is True
-    assert read_chosen_stand_down_acts(jsonl) == read_chosen_stand_down_acts(sqlite)
-    tasks: list[dict[str, object]] = []
-    assert measure_standdown_production(tasks, jsonl) == (
-        measure_standdown_production(tasks, sqlite)
-    )
-    assert jsonl.banked_pr_ids() == sqlite.banked_pr_ids() == {7, 8}
-    assert jsonl.recorded_timestamps() == sqlite.recorded_timestamps()
-
-
 # ──────────────────────────────────────────────────────────────────────
 # Remediation tracker — parse core, seed source, JSON adapter (proposal 106)
 # ──────────────────────────────────────────────────────────────────────
@@ -1143,100 +1088,13 @@ def test_merge_block_migration_is_parity_across_substrates(
     assert reloaded_sqlite.should_reroute(2736) is False
 
 
-class TestLatestPrReadinessSnapshots:
-    """The shared latest-snapshot-per-PR reader lifted out of the churn line (135)."""
-
-    def test_keys_snapshots_by_the_remediation_goal(self) -> None:
-        history: list[dict[str, object]] = [
-            {"goal": "Remediate PR #12: fix it", "pr_readiness_snapshot": {"a": 1}},
-        ]
-        assert latest_pr_readiness_snapshots(history) == {12: {"a": 1}}
-
-    def test_falls_back_to_the_title(self) -> None:
-        """An older record carries its subject in the title, not the goal."""
-        history: list[dict[str, object]] = [
-            {
-                "goal": "",
-                "title": "Remediate PR #13: fix it",
-                "pr_readiness_snapshot": {"b": 2},
-            },
-            {"title": "Remediate PR #14: fix it", "pr_readiness_snapshot": {"c": 3}},
-        ]
-        assert latest_pr_readiness_snapshots(history) == {13: {"b": 2}, 14: {"c": 3}}
-
-    def test_last_write_wins_per_pr(self) -> None:
-        history: list[dict[str, object]] = [
-            {"goal": "Remediate PR #12: a", "pr_readiness_snapshot": {"n": 1}},
-            {"goal": "Remediate PR #12: b", "pr_readiness_snapshot": {"n": 2}},
-        ]
-        assert latest_pr_readiness_snapshots(history) == {12: {"n": 2}}
-
-    def test_skips_unmatched_and_malformed_records(self) -> None:
-        history: list[dict[str, object]] = [
-            {"goal": "Write a doc", "pr_readiness_snapshot": {"x": 1}},
-            {"goal": "Remediate PR #12: a", "pr_readiness_snapshot": "not-a-dict"},
-            {"goal": "Remediate PR #13: b"},
-            {"pr_readiness_snapshot": {"y": 1}},
-            {"goal": 17, "title": None, "pr_readiness_snapshot": {"z": 1}},
-        ]
-        assert latest_pr_readiness_snapshots(history) == {}
-
-    def test_empty_history_yields_empty(self) -> None:
-        assert latest_pr_readiness_snapshots([]) == {}
-
-    def test_not_before_skips_a_record_older_than_the_floor(self) -> None:
-        """A snapshot predating the floor is dropped, not read as current."""
-        history: list[dict[str, object]] = [
-            {
-                "goal": "Remediate PR #12: a",
-                "timestamp": "2026-01-01T00:00:00+00:00",
-                "pr_readiness_snapshot": {"n": 1},
-            },
-        ]
-        floor = {12: "2026-01-02T00:00:00+00:00"}
-        assert latest_pr_readiness_snapshots(history, not_before=floor) == {}
-
-    def test_not_before_keeps_a_record_at_or_after_the_floor(self) -> None:
-        history: list[dict[str, object]] = [
-            {
-                "goal": "Remediate PR #12: a",
-                "timestamp": "2026-01-02T00:00:00+00:00",
-                "pr_readiness_snapshot": {"n": 1},
-            },
-        ]
-        floor = {12: "2026-01-02T00:00:00+00:00"}
-        assert latest_pr_readiness_snapshots(history, not_before=floor) == {
-            12: {"n": 1},
-        }
-
-    def test_not_before_drops_an_unstamped_record(self) -> None:
-        """A record with no parseable timestamp cannot be proven post-floor."""
-        history: list[dict[str, object]] = [
-            {"goal": "Remediate PR #12: a", "pr_readiness_snapshot": {"n": 1}},
-        ]
-        floor = {12: "2026-01-02T00:00:00+00:00"}
-        assert latest_pr_readiness_snapshots(history, not_before=floor) == {}
-
-    def test_unparseable_or_absent_floor_leaves_the_pr_unfiltered(self) -> None:
-        """The tolerant direction: an unreadable bound must not blank a reading."""
-        history: list[dict[str, object]] = [
-            {"goal": "Remediate PR #12: a", "pr_readiness_snapshot": {"n": 1}},
-            {"goal": "Remediate PR #13: b", "pr_readiness_snapshot": {"m": 2}},
-        ]
-        floor = {12: "not-a-timestamp"}
-        assert latest_pr_readiness_snapshots(history, not_before=floor) == {
-            12: {"n": 1},
-            13: {"m": 2},
-        }
-
-
 class TestRefutedStanddownIsNotScoredQuiet:
     """Negative control: the refutation annotation is not a stand-down marker.
 
-    The rendering and the quiet-scoring sensors share this module, and both
-    scorers match ``_CHOSEN_QUIET_MARKER`` by substring — so a refutation tag
-    that shared the marker's spelling would let a *contradicted* latch be scored
-    as a deliberate quiet act, exactly inverting what it measures.
+    The rendering and the outcome-state classifier share this module, and the
+    classifier matches ``_CHOSEN_QUIET_MARKER`` by substring — so a refutation
+    tag that shared the marker's spelling would let a *contradicted* latch be
+    classified as a deliberate stand-down, exactly inverting what it records.
     """
 
     def test_not_classified_stood_down(self) -> None:
@@ -1247,73 +1105,10 @@ class TestRefutedStanddownIsNotScoredQuiet:
         )
         assert state != "STOOD_DOWN"
 
-    def test_not_scored_as_a_chosen_quiet(self) -> None:
-        ratio = measure_forced_vs_chosen_quiet(
-            [
-                {
-                    "goal": "Remediate PR #12: fix it",
-                    "result_summary": "[standdown-refuted] owned work reappeared",
-                },
-            ],
-        )
-        assert ratio.chosen == 0
-
-    def test_a_genuine_marker_still_scores_chosen(self) -> None:
-        """The control is not vacuous — the real marker is still recognised."""
-        ratio = measure_forced_vs_chosen_quiet(
-            [
-                {
-                    "goal": "Remediate PR #12: fix it",
-                    "result_summary": "[stood-down] nothing left to do",
-                },
-            ],
-        )
-        assert ratio.chosen == 1
-
 
 # ---------------------------------------------------------------------------
 # Proposal 137 — owed-act divergence over tend cooldown skips
 # ---------------------------------------------------------------------------
-
-
-class _OwedActGateBackend:
-    """In-memory ``GateActivationBackend`` over a fixed row list.
-
-    Structural stand-in for the flag-selected ledger so the sensor tests touch
-    no filesystem. ``read_all`` mirrors the real adapters' full load.
-    """
-
-    def __init__(self, rows: list[GateActivation]) -> None:
-        self.rows = list(rows)
-
-    def append(self, record: GateActivation) -> None:
-        self.rows.append(record)
-
-    def read_all(self) -> list[GateActivation]:
-        return list(self.rows)
-
-    def read_tail(self, limit: int) -> list[GateActivation]:
-        return list(self.rows)[-limit:] if limit > 0 else []
-
-    def read_gate_tail(self, gate: str, limit: int) -> list[GateActivation]:
-        rows = [r for r in self.rows if r.gate == gate]
-        return rows[-limit:] if limit > 0 else []
-
-
-def _skip_row(
-    pr_number: int,
-    owed: str,
-    *,
-    cooldown: str = "conflict",
-    gate: str = COOLDOWN_SKIP_GATE,
-) -> GateActivation:
-    """Build one ``tend_cooldown_skip`` row through the shared renderer."""
-    return GateActivation(
-        gate=gate,
-        action="diverged" if owed == "code-owed" else "aligned",
-        timestamp="2026-09-23T00:00:00+00:00",
-        detail=format_cooldown_skip_detail(pr_number, cooldown, owed),
-    )
 
 
 class TestFormatCooldownSkipDetail:
@@ -1338,247 +1133,4 @@ class TestFormatCooldownSkipDetail:
         detail = format_cooldown_skip_detail(999999, "conflict", "handoff-ready")
         assert len(detail) < 200
 
-    def test_renderer_output_round_trips_through_the_sensor(self) -> None:
-        """Writer and reader agree: what the renderer emits, the sensor parses."""
-        backend = _OwedActGateBackend([_skip_row(11, "code-owed")])
-        measured = measure_owed_act_divergence(backend, 10)
-        assert measured == OwedActDivergence(
-            diverged=1, aligned=0, total=1, prs=(11,),
-            diverged_by_kind=(("cooldown", 1), ("disposal", 0), ("handoff", 0)),
-        )
 
-
-class TestMeasureOwedActDivergence:
-    """The classification leg over the gate-activation trace."""
-
-    def test_empty_corpus_reads_zero(self) -> None:
-        """No rows at all yields an all-zero reading, not an error."""
-        measured = measure_owed_act_divergence(_OwedActGateBackend([]), 10)
-        assert measured == OwedActDivergence(
-            diverged=0, aligned=0, total=0, prs=(),
-        )
-
-    def test_mixed_window_classifies_and_dedupes_prs(self) -> None:
-        """Code-owed skips diverge, others align, and offender PRs de-duplicate."""
-        backend = _OwedActGateBackend([
-            _skip_row(5, "code-owed"),
-            _skip_row(5, "code-owed", cooldown="quality_fix"),
-            _skip_row(3, "wait-ci"),
-            _skip_row(9, "code-owed"),
-            _skip_row(4, "handoff-ready"),
-        ])
-        measured = measure_owed_act_divergence(backend, 50)
-        assert measured == OwedActDivergence(
-            diverged=3, aligned=2, total=5, prs=(5, 9),
-            diverged_by_kind=(("cooldown", 3), ("disposal", 0), ("handoff", 0)),
-        )
-
-    def test_rows_from_another_gate_are_skipped(self) -> None:
-        """Only ``tend_cooldown_skip`` rows are classified."""
-        backend = _OwedActGateBackend([
-            _skip_row(1, "code-owed", gate="plan_grounding"),
-            _skip_row(2, "code-owed"),
-        ])
-        measured = measure_owed_act_divergence(backend, 50)
-        assert measured == OwedActDivergence(
-            diverged=1, aligned=0, total=1, prs=(2,),
-            diverged_by_kind=(("cooldown", 1), ("disposal", 0), ("handoff", 0)),
-        )
-
-    def test_unparseable_detail_is_skipped(self) -> None:
-        """A detail the renderer did not produce manufactures no divergence."""
-        backend = _OwedActGateBackend([
-            GateActivation(
-                gate=COOLDOWN_SKIP_GATE,
-                action="diverged",
-                timestamp="2026-09-23T00:00:00+00:00",
-                detail="cooldown held for a bit",
-            ),
-        ])
-        measured = measure_owed_act_divergence(backend, 50)
-        assert measured == OwedActDivergence(
-            diverged=0, aligned=0, total=0, prs=(),
-        )
-
-    def test_non_string_fields_are_skipped(self) -> None:
-        """A structurally-corrupt row is dropped rather than guessed at."""
-        backend = _OwedActGateBackend([
-            GateActivation(
-                gate=None,  # type: ignore[arg-type]
-                action="diverged",
-                timestamp="2026-09-23T00:00:00+00:00",
-                detail="pr=#1 cooldown=conflict owed=code-owed",
-            ),
-            GateActivation(
-                gate=COOLDOWN_SKIP_GATE,
-                action="diverged",
-                timestamp="2026-09-23T00:00:00+00:00",
-                detail=None,  # type: ignore[arg-type]
-            ),
-        ])
-        measured = measure_owed_act_divergence(backend, 50)
-        assert measured == OwedActDivergence(
-            diverged=0, aligned=0, total=0, prs=(),
-        )
-
-    def test_non_positive_window_reads_nothing(self) -> None:
-        """``n <= 0`` reads no rows at all."""
-        backend = _OwedActGateBackend([_skip_row(1, "code-owed")])
-        measured = measure_owed_act_divergence(backend, 0)
-        assert measured == OwedActDivergence(
-            diverged=0, aligned=0, total=0, prs=(),
-        )
-
-    def test_window_bounds_the_read(self) -> None:
-        """Only the trailing *n* rows are classified."""
-        backend = _OwedActGateBackend([
-            _skip_row(1, "code-owed"),
-            _skip_row(2, "wait-ci"),
-            _skip_row(3, "wait-ci"),
-        ])
-        measured = measure_owed_act_divergence(backend, 2)
-        assert measured == OwedActDivergence(
-            diverged=0, aligned=2, total=2, prs=(),
-        )
-
-    def test_unrelated_gate_rows_do_not_dilute_the_window(self) -> None:
-        """The window counts skips, not raw rows, so chatter cannot evict them."""
-        noise = [_skip_row(9, "code-owed", gate="other_gate") for _ in range(30)]
-        backend = _OwedActGateBackend(
-            [_skip_row(1, "code-owed"), _skip_row(2, "wait-ci"), *noise],
-        )
-        measured = measure_owed_act_divergence(backend, 2)
-        assert measured == OwedActDivergence(
-            diverged=1, aligned=1, total=2, prs=(1,),
-            diverged_by_kind=(("cooldown", 1), ("disposal", 0), ("handoff", 0)),
-        )
-
-    def test_chatter_beyond_any_raw_tail_does_not_hide_skips(self) -> None:
-        """Skips buried under far more unrelated rows than *n* are still read.
-
-        The filter runs over the whole trace, not a bounded raw tail, so a
-        chatty stretch of other gates cannot push the skips out of view.
-        """
-        noise = [_skip_row(9, "code-owed", gate="other_gate") for _ in range(500)]
-        backend = _OwedActGateBackend(
-            [_skip_row(1, "code-owed"), _skip_row(2, "wait-ci"), *noise],
-        )
-        measured = measure_owed_act_divergence(backend, 2)
-        assert measured == OwedActDivergence(
-            diverged=1, aligned=1, total=2, prs=(1,),
-            diverged_by_kind=(("cooldown", 1), ("disposal", 0), ("handoff", 0)),
-        )
-
-    def test_measure_writes_nothing_to_disk(self, mem_fs: dict[str, str]) -> None:
-        """The sensor is a pure read — no file is created or mutated."""
-        before = dict(mem_fs)
-        backend = _OwedActGateBackend([_skip_row(1, "code-owed")])
-        measure_owed_act_divergence(backend, 10)
-        assert mem_fs == before
-
-
-class TestFormatOwedActDivergence:
-    """The rendering leg, including both self-suppression conditions."""
-
-    def test_offender_list_is_capped(self) -> None:
-        """More than five offending PRs render as the first five plus ``+N more``."""
-        rows = [_skip_row(pr, "code-owed") for pr in range(1, 8)]
-        line = format_owed_act_divergence(_OwedActGateBackend(rows), 50)
-        assert "(#1, #2, #3, #4, #5, +2 more)" in line
-
-    def test_below_the_data_floor_suppresses(self) -> None:
-        """A window too thin to read returns the empty string."""
-        rows = [
-            _skip_row(1, "code-owed")
-            for _ in range(_OWED_ACT_DIVERGENCE_DATA_FLOOR - 1)
-        ]
-        assert format_owed_act_divergence(_OwedActGateBackend(rows), 50) == ""
-
-    def test_at_the_data_floor_surfaces(self) -> None:
-        """Exactly at the floor the line appears — the bound is inclusive."""
-        rows = [
-            _skip_row(pr, "code-owed")
-            for pr in range(1, _OWED_ACT_DIVERGENCE_DATA_FLOOR + 1)
-        ]
-        line = format_owed_act_divergence(_OwedActGateBackend(rows), 50)
-        assert line.startswith(
-            f"OWED-ACT-DIVERGENCE: {_OWED_ACT_DIVERGENCE_DATA_FLOOR}/"
-            f"{_OWED_ACT_DIVERGENCE_DATA_FLOOR} owed-act decisions (cooldown "
-            f"{_OWED_ACT_DIVERGENCE_DATA_FLOOR})",
-        )
-
-    def test_zero_divergence_self_extinguishes(self) -> None:
-        """A clean reading above the floor stays dark rather than being noise."""
-        rows = [
-            _skip_row(1, "wait-ci")
-            for _ in range(_OWED_ACT_DIVERGENCE_DATA_FLOOR + 3)
-        ]
-        assert format_owed_act_divergence(_OwedActGateBackend(rows), 50) == ""
-
-    def test_line_names_the_offending_prs(self) -> None:
-        """Offenders are parenthesised, sorted, and prefixed with ``#``."""
-        rows = [_skip_row(9, "code-owed"), _skip_row(2, "code-owed")]
-        rows += [
-            _skip_row(3, "wait-ci")
-            for _ in range(_OWED_ACT_DIVERGENCE_DATA_FLOOR)
-        ]
-        line = format_owed_act_divergence(_OwedActGateBackend(rows), 50)
-        assert "(#2, #9)" in line
-
-    def test_line_disclaims_the_stronger_reading(self) -> None:
-        """The em-dash clause says what the reading does not claim."""
-        rows = [
-            _skip_row(pr, "code-owed")
-            for pr in range(1, _OWED_ACT_DIVERGENCE_DATA_FLOOR + 1)
-        ]
-        line = format_owed_act_divergence(_OwedActGateBackend(rows), 50)
-        assert "does not claim the decision was wrong" in line
-
-    def test_default_window_is_the_module_constant(self) -> None:
-        """The default *n* is the declared window, not a literal at the call site."""
-        captured: list[int] = []
-
-        def _spy(backend: object, n: int) -> OwedActDivergence:
-            captured.append(n)
-            return OwedActDivergence(diverged=0, aligned=0, total=0, prs=())
-
-        with patch.object(
-            remediation_tracker, "measure_owed_act_divergence", _spy,
-        ):
-            format_owed_act_divergence(_OwedActGateBackend([]))
-        assert captured == [_OWED_ACT_DIVERGENCE_WINDOW]
-
-
-class TestOwedActDivergenceInKnownStateSummary:
-    """The line reaches contemplation and task generation through known-state."""
-
-    def test_line_appears_when_the_backend_diverges(self) -> None:
-        """A diverging trace injects the line with no ``data_dir`` needed."""
-        rows = [
-            _skip_row(pr, "code-owed")
-            for pr in range(1, _OWED_ACT_DIVERGENCE_DATA_FLOOR + 1)
-        ]
-        summary = format_known_state_summary(
-            gate_states={},
-            recent_goals=[],
-            gate_activation_backend=_OwedActGateBackend(rows),
-        )
-        assert "OWED-ACT-DIVERGENCE:" in summary
-
-    def test_no_backend_omits_the_line(self) -> None:
-        """Without a backend the block stays empty — the function stays pure."""
-        summary = format_known_state_summary(gate_states={}, recent_goals=[])
-        assert summary == ""
-
-    def test_clean_trace_omits_the_line(self) -> None:
-        """A backend with no divergence adds nothing to the block."""
-        rows = [
-            _skip_row(1, "wait-ci")
-            for _ in range(_OWED_ACT_DIVERGENCE_DATA_FLOOR + 1)
-        ]
-        summary = format_known_state_summary(
-            gate_states={},
-            recent_goals=[],
-            gate_activation_backend=_OwedActGateBackend(rows),
-        )
-        assert summary == ""

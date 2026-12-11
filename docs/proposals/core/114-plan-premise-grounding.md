@@ -3,7 +3,8 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | HIGH |
-| **Status** | burn-in:observing |
+| **Status** | superseded |
+| **Superseded by** | [159](159-overhaul-valid-plans-on-workflow-core.md) — the holistic overhaul; specifically [163](163-mint-workflow-v1.md) and [166](166-critics-evidence-revise.md) step 166.5 replace its plan-premise grounding door; [175](175-legacy-deletion-verdict-loop.md) step 175.4 deletes the remaining door piece. |
 | **Affects** | new `maestro/plan_grounding.py`, `maestro/evolution.py` (`propose_plan`, `submit_for_review`), `maestro/memory.py` (`EvolutionPlan`), `maestro/agent.py` (`contemplate`), `maestro/config.py`, `maestro/toml_config.py`, `maestro.toml`, `tests/test_structural_guards.py`, new `tests/test_plan_grounding.py` |
 | **Depends on** | 112 _(shared "name a readable observable, re-read it, veto on mismatch" principle — see Description; independently mergeable)_ |
 | **Derived from** | live production data via /propose, 2026-08-11 |

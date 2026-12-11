@@ -1082,98 +1082,6 @@ def test_update_plans_environment_hold_type_validation(
         )
 
 
-def test_save_plan_round_trips_workspace_citation(mem_fs: dict[str, str]) -> None:
-    """An EvolutionPlan carrying conscious-access citation provenance survives
-    save + load with values intact (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    plan = _plan("p1", "title", "rationale")
-    plan.workspace_moment_id = "moment-xyz"
-    plan.workspace_item_ids = ["item-a", "item-b"]
-    mem.save_evolution_plan(plan)
-
-    got = mem.get_plan("p1")
-    assert got is not None
-    assert got.workspace_moment_id == "moment-xyz"
-    assert got.workspace_item_ids == ["item-a", "item-b"]
-
-
-def test_plan_workspace_item_ids_empty_list_distinct_from_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """A plan citing the moment but no item ([]) round-trips as [], not None —
-    _parse_plan_line must preserve the None-vs-[] distinction (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    plan = _plan("p1", "title", "rationale")
-    plan.workspace_moment_id = "moment-xyz"
-    plan.workspace_item_ids = []
-    mem.save_evolution_plan(plan)
-
-    got = mem.get_plan("p1")
-    assert got is not None
-    assert got.workspace_item_ids == []
-
-
-def test_legacy_plan_row_deserializes_workspace_citation_as_none(
-    mem_fs: dict[str, str],
-) -> None:
-    """A legacy plan row lacking both citation fields loads with None defaults
-    (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    legacy = {
-        "plan_id": "p1", "title": "t", "stage": "awakening",
-        "category": "capability", "rationale": "r",
-        "proposed_changes": [], "files_affected": [],
-        "expected_impact": "", "status": "pending_review",
-        "created_at": "2025-01-01T00:00:00Z",
-    }
-    mem_fs[str(FAKE_DIR / "evolution_plans.jsonl")] = json.dumps(legacy) + "\n"
-
-    got = mem.get_plan("p1")
-    assert got is not None
-    assert got.workspace_moment_id is None
-    assert got.workspace_item_ids is None
-
-
-def test_plan_workspace_item_ids_malformed_coerces(mem_fs: dict[str, str]) -> None:
-    """_parse_plan_line coerces workspace_item_ids: non-str members are dropped
-    from a list, and a non-list value (even a str) collapses to None — it is not
-    fed through the proposed_changes-style line splitter (proposal 130)."""
-    mem = _make_memory(mem_fs)
-    base = {
-        "title": "t", "stage": "awakening", "category": "capability",
-        "rationale": "r", "proposed_changes": [], "files_affected": [],
-        "expected_impact": "", "status": "pending_review",
-        "created_at": "2025-01-01T00:00:00Z",
-    }
-    rows = [
-        {**base, "plan_id": "p-list",
-         "workspace_item_ids": ["ok", 3, None, "also-ok"]},
-        {**base, "plan_id": "p-nonlist", "workspace_item_ids": "not-a-list"},
-    ]
-    mem_fs[str(FAKE_DIR / "evolution_plans.jsonl")] = "".join(
-        json.dumps(r) + "\n" for r in rows
-    )
-
-    listed = mem.get_plan("p-list")
-    assert listed is not None
-    assert listed.workspace_item_ids == ["ok", "also-ok"]
-    nonlist = mem.get_plan("p-nonlist")
-    assert nonlist is not None
-    assert nonlist.workspace_item_ids is None
-
-
-def test_plan_content_hash_stable_across_workspace_citation() -> None:
-    """compute_plan_content_hash is byte-identical whether or not the citation
-    fields are populated — the allowlist keeps an approved plan's approval hash
-    unchanged when these provenance fields appear (proposal 130)."""
-    bare = _plan("p1", "title", "rationale")
-    cited = _plan("p1", "title", "rationale")
-    cited.workspace_moment_id = "moment-xyz"
-    cited.workspace_item_ids = ["item-a", "item-b"]
-
-    assert compute_plan_content_hash(bare) == compute_plan_content_hash(cited)
-
-
 def test_inherited_hold_count_float_coercion(mem_fs: dict[str, str]) -> None:
     """A float-round-tripped inherited_hold_count loads back as int, so it never
     compares wrong against max_implementation_attempts."""
@@ -1781,7 +1689,7 @@ def test_refine_plan_rejects_over_count_acceptance_criteria(
     """refine_plan caps acceptance_criteria at ``ACCEPTANCE_CRITERIA_MAX_ITEMS``.
 
     The write boundary inherited the type/non-empty/per-item-char validators
-    but not the count cap the producers (propose_plan / task_generation)
+    but not the count cap the producer (propose_plan)
     already enforce — so a curate ``refine`` verdict returning more than the cap
     used to persist verbatim, breaking the binding count contract and
     the context-bloat-cap invariant. The cap is now enforced loudly here.
@@ -1998,9 +1906,7 @@ def test_mark_plan_obsolete_functions_while_backlog_saturated(
 ) -> None:
     """The owned disposal lever never depends on backlog size.
 
-    The submit-time production cap (``pending_plan_submit_block_threshold``)
-    binds only ``Evolution.submit_for_review``; ``mark_plan_obsolete`` — the
-    disposal lever the cap intends the forward path to use — must keep
+    ``mark_plan_obsolete`` — the disposal lever — must keep
     functioning no matter how many ``pending_review`` plans already exist.
     """
     mem = _make_memory(mem_fs)
@@ -2100,24 +2006,23 @@ def test_mark_plan_obsolete_allow_approved_flips_plan(
 ) -> None:
     """With allow_approved=True an approved plan transitions to obsolete.
 
-    Proposal 118's scope-rejection slicing path retires the superseded
-    original — an ``approved`` plan whose too-large intent became an
-    ``EvolutionProposal`` chain — as ``obsolete`` (self-prune), not
+    ``loop.plan_refusal.dispose_over_cap_plan`` retires an ``approved``
+    plan it will not implement as ``obsolete`` (self-prune), not
     ``failed`` (demotion / rejection learning).
     """
     mem = _make_memory(mem_fs)
     mem.save_evolution_plan(_sample_plan())
     mem.update_plan_status("ep1", "approved")
     assert mem.mark_plan_obsolete(
-        "ep1", "sliced into EvolutionProposal chain", allow_approved=True,
+        "ep1", "disposed as over cap", allow_approved=True,
     ) is True
     reloaded = mem.get_plan("ep1")
     assert reloaded is not None
     assert reloaded.status == "obsolete"
-    assert reloaded.obsolete_reason == "sliced into EvolutionProposal chain"
+    assert reloaded.obsolete_reason == "disposed as over cap"
     assert reloaded.reviewed_at is not None
-    # Self-pruning must NOT populate rejection_reason — a sliced plan is
-    # superseded, never rejected; the rejection-learning cycle must not see it.
+    # Self-pruning must NOT populate rejection_reason — a disposed plan is
+    # retired, never rejected; the rejection-learning cycle must not see it.
     assert reloaded.rejection_reason is None
 
 

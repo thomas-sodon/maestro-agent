@@ -35,7 +35,6 @@ from maestro.call_policy import (
 from maestro.sdk import QueryOptions
 from maestro.tool_surface import (
     NAMED_SURFACES,
-    REFLECTION_READ_ONLY,
     REPO_MUTATING,
     RUNTIME_GROUNDED_SURFACES,
     TOOL_FREE,
@@ -49,15 +48,19 @@ _SEAMS = frozenset({"QueryOptions", "query", "query_on_session"})
 _EFFORTS = frozenset({"low", "medium", "high"})
 _NONE_EFFORT_CALLERS = frozenset({"execute_step", "implement_plan"})
 _EVOLUTION_SINGLE_USE = frozenset({
-    "propose_plan", "propose_plan_chain",
+    "propose_plan", "propose_plan_chain", "plan_author",
     "curate_pending_plans",
+    "plan_critic_needed", "plan_critic_premise", "plan_critic_mechanism",
 })
 _SINGLE_USE = _EVOLUTION_SINGLE_USE | {
     "self_review",
+    # Proposal 170: operational_review workflow nodes.
+    "ops_review_lens",
+    "ops_review_synth",
 }
 # Shared callers that only ever run stateless (no session lineage).
 _STATELESS_ONLY = frozenset({
-    "respond_to_messages", "replan_for_scope",
+    "replan_for_scope",
     "startup_probe", "rate_limit_idle_probe", "warning_hold_probe",
 })
 # Openers whose riders are all single-use, so they declare no lineage.
@@ -275,15 +278,9 @@ def _collect_tree() -> dict[str, list[ast.Call]]:
     return found
 
 
-# The flag-off ``[sdk] single_use_evolution_calls_enabled`` arms that still
-# attach a single-use caller to the shared evolution session (slot B). Only
-# shrinks: it empties when slot B is retired.
+# Arms that still attach a single-use caller to a shared session. Only
+# shrinks: the evolution-lineage arms went with proposal 161 step 4.
 _SINGLE_USE_SESSION_ARMS: Counter[tuple[str, str, str]] = Counter({
-    ("evolution.py", "EvolutionEngine.propose_plan", "propose_plan"): 1,
-    ("evolution.py", "EvolutionEngine.propose_plan_chain",
-     "propose_plan_chain"): 1,
-    ("evolution.py", "EvolutionEngine.curate_pending_plans",
-     "curate_pending_plans"): 1,
     # Proposal 140 declares self_review SINGLE_USE; the move off
     # implementation_session lives behind [loop]
     # self_review_own_session_enabled, so the flag-off session arm still
@@ -313,16 +310,6 @@ def _single_use_attachments(
 # Only shrinks: it empties when the call-site literals collapse into
 # ``CALL_POLICIES`` and the guard becomes an absolute ban.
 _EFFORT_LITERAL_SITES: Counter[tuple[str, str, str]] = Counter({
-    # One ``base_kwargs`` dict splatted into two ``QueryOptions`` calls.
-    ("agent.py", "MaestroAgent._build_contemplation_session_options",
-     "contemplation_session"): 2,
-    ("agent.py", "MaestroAgent._curate_pending_plans", "curate_session"): 1,
-    ("agent.py", "MaestroAgent._distill_findings", "distill_findings"): 1,
-    ("agent.py", "MaestroAgent._phase_evolve", "evolution_session"): 1,
-    ("agent.py", "MaestroAgent._phase_generate_task",
-     "task_generation_session"): 1,
-    ("agent.py", "MaestroAgent._phase_review_artifacts",
-     "artifact_review_session"): 1,
     ("agent.py", "MaestroAgent._probe_rate_limit", "startup_probe"): 1,
     ("agent.py", "MaestroAgent._respond_to_messages",
      "respond_to_messages"): 1,
@@ -330,34 +317,17 @@ _EFFORT_LITERAL_SITES: Counter[tuple[str, str, str]] = Counter({
      "rate_limit_idle_probe"): 1,
     ("agent.py", "MaestroAgent._run_warning_hold_probe",
      "warning_hold_probe"): 1,
-    ("artifact_review.py", "ArtifactReviewer.review", "artifact_review"): 1,
-    ("consciousness.py", "Consciousness.introspect", "introspect"): 1,
-    ("consciousness.py", "Consciousness.update_self_model",
-     "update_self_model"): 1,
-    ("counterfactual_probe.py", "default_session_seam",
-     "workspace_counterfactual"): 1,
     # No shared-session arm: the one ``QueryOptions`` literal must declare
     # the policy effort.
     ("evolution_quality.py", "_run_auto_fix_query", "auto_fix"): 1,
-    ("evolution.py", "EvolutionEngine.curate_pending_plans",
-     "curate_pending_plans"): 1,
     ("evolution.py", "EvolutionEngine.learn_from_rejection",
      "rejection_classifier"): 1,
-    ("evolution.py", "EvolutionEngine.propose_plan", "propose_plan"): 1,
-    ("evolution.py", "EvolutionEngine.propose_plan_chain",
-     "propose_plan_chain"): 1,
     ("evolution_quality.py", "self_review", "self_review"): 1,
-    ("loop/implementation.py", "_assess_criteria_outcome",
-     "assess_criteria_outcome"): 1,
     ("loop/implementation.py", "_replan_for_scope", "replan_for_scope"): 1,
     ("loop/implementation.py", "implement_plan", "implementation_session"): 1,
     ("loop/lifecycle.py", "open_run_session", "run_session"): 1,
     ("loop/rejection_sessions.py", "rejection_sessions",
-     "rejection_self_model_session"): 1,
-    ("loop/rejection_sessions.py", "rejection_sessions",
      "rejection_session"): 1,
-    ("loop/task_generation.py", "TaskGenerator.generate_task",
-     "generate_task"): 1,
     ("planner.py", "Planner.decompose", "planner"): 1,
     ("planner.py", "Planner.replan", "replan"): 1,
 })
@@ -533,11 +503,102 @@ def test_every_seam_caller_is_registered() -> None:
     assert missing == set()
 
 
+# Slot-B openers no call site opens since proposal 161 step 4; registered only
+# for their historical cost rows. Shrink-only: empties when slot B is retired.
+_DORMANT_CALLERS = frozenset({"evolution_session", "curate_session"})
+
+
+# Parsing the whole ``maestro/`` tree once takes ~2s.
+@pytest.mark.timeout(15)
+def test_dormant_callers_are_really_dormant() -> None:
+    assert _DORMANT_CALLERS & set(_collect_tree()) == set()
+
+
+@functools.cache
+def _single_use_call_tags() -> frozenset[str]:
+    """Literal first arguments of every ``single_use_call(...)`` in ``maestro/``."""
+    tags: set[str] = set()
+    for path in sorted(_MAESTRO_DIR.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and _seam_name(node) == "single_use_call"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                tags.add(node.args[0].value)
+    return frozenset(tags)
+
+
+def _workflow_node_tags_in(source: str) -> set[str]:
+    """Caller tags of every ``WorkflowNode(...)`` in *source*.
+
+    The caller is the 2nd positional argument or ``caller=``; a module-level
+    ``str`` constant (``LENS_CALLER = "..."``) is resolved.
+    """
+    tree = ast.parse(source)
+    constants: dict[str, str] = {}
+    for stmt in tree.body:
+        value = stmt.value if isinstance(stmt, ast.Assign | ast.AnnAssign) else None
+        if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
+            continue
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                constants[target.id] = value.value
+    tags: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and _seam_name(node) == "WorkflowNode"):
+            continue
+        arg: ast.expr | None = node.args[1] if len(node.args) > 1 else None
+        for kw in node.keywords:
+            if kw.arg == "caller":
+                arg = kw.value
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            tags.add(arg.value)
+        elif isinstance(arg, ast.Name) and arg.id in constants:
+            tags.add(constants[arg.id])
+    return tags
+
+
+@functools.cache
+def _workflow_node_caller_tags() -> frozenset[str]:
+    """Caller tags of every ``WorkflowNode(...)`` built in ``maestro/``."""
+    tags: set[str] = set()
+    for path in sorted(_MAESTRO_DIR.rglob("*.py")):
+        tags |= _workflow_node_tags_in(path.read_text(encoding="utf-8"))
+    return frozenset(tags)
+
+
+def test_workflow_node_collector_positive_controls() -> None:
+    source = (
+        'LENS = "lens_tag"\n'
+        'a = WorkflowNode("n1", LENS, "p")\n'
+        'b = WorkflowNode("n2", "lit_tag", "p")\n'
+        'c = engine.WorkflowNode(node_id="n3", caller="kw_tag", prompt="p")\n'
+    )
+    assert _workflow_node_tags_in(source) == {"lens_tag", "lit_tag", "kw_tag"}
+
+
+def test_workflow_node_collector_negative_controls() -> None:
+    source = (
+        'n = 3\n'
+        'a = WorkflowNode("n1", unknown, "p")\n'
+        'b = WorkflowNode("n2")\n'
+        'c = OtherNode("n3", "not_a_tag", "p")\n'
+        'd = WorkflowNode("n4", n, "p")\n'
+    )
+    assert _workflow_node_tags_in(source) == set()
+
+
 # Parsing the whole ``maestro/`` tree once takes ~2s.
 @pytest.mark.timeout(15)
 def test_every_registry_key_is_still_live() -> None:
-    collected = set(_collect_tree())
-    stale = set(CALL_POLICIES) - collected
+    collected = (
+        set(_collect_tree()) | _single_use_call_tags() | _workflow_node_caller_tags()
+    )
+    stale = set(CALL_POLICIES) - collected - _DORMANT_CALLERS
     assert stale == set()
 
 
@@ -560,8 +621,10 @@ def test_single_use_set_is_pinned() -> None:
 # Parsing the whole ``maestro/`` tree once takes ~2s.
 @pytest.mark.timeout(15)
 def test_single_use_callers_have_a_stateless_arm() -> None:
+    # Only self_review keeps a session arm beside its stateless one; the
+    # evolution-lineage callers build no QueryOptions — single_use_call does.
     found = _collect_tree()
-    for tag in sorted(_SINGLE_USE):
+    for tag in ("self_review",):
         options = [n for n in found[tag] if _seam_name(n) == "QueryOptions"]
         assert options, tag
 
@@ -575,7 +638,7 @@ def test_query_options_literals_agree_with_registry() -> None:
 # Parsing the whole ``maestro/`` tree once takes ~2s.
 @pytest.mark.timeout(15)
 def test_single_use_callers_attach_only_on_allowlisted_arms() -> None:
-    """Live single-use session attachments equal the pinned flag-off arms.
+    """Live single-use session attachments equal the pinned arms.
 
     A new site (or a second attachment inside a pinned arm) would ride a
     shared session and inherit another phase's effort and transcript; a
@@ -627,15 +690,6 @@ def test_model_id_literals_live_only_in_model_profiles() -> None:
     assert stale == [], f"lower stale _MODEL_LITERAL_SITES counts: {stale}"
 
 
-def test_pinned_single_use_examples() -> None:
-    assert CALL_POLICIES["self_review"].effort == "high"
-    assert CALL_POLICIES["propose_plan"] == CallPolicy(
-        "high", TREE_READ_ONLY, "evolution", SessionScope.SINGLE_USE,
-    )
-    assert CALL_POLICIES["introspect"].surface is REFLECTION_READ_ONLY
-    assert CALL_POLICIES["implementation_session"].surface is REPO_MUTATING
-
-
 def test_every_policy_declares_a_named_surface() -> None:
     named = list(NAMED_SURFACES.values())
     for tag, policy in CALL_POLICIES.items():
@@ -643,12 +697,10 @@ def test_every_policy_declares_a_named_surface() -> None:
 
 
 def test_single_use_policies_match_evolution_slot() -> None:
-    from maestro.agent import _SESSION_SLOT_PHASES
-
     for tag in sorted(_EVOLUTION_SINGLE_USE):
         policy = CALL_POLICIES[tag]
         assert effective_surface(tag, grounded=False) is TOOL_FREE, tag
-        assert policy.phase == _SESSION_SLOT_PHASES["b"], tag
+        assert policy.phase == "evolution", tag
 
 
 def test_propose_plan_declares_tree_read_only() -> None:
@@ -754,7 +806,7 @@ def seam(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("caller", "effort"),
     [
-        ("propose_plan", "high"),
+        ("propose_plan", "medium"),
     ],
 )
 @pytest.mark.asyncio
@@ -823,8 +875,8 @@ async def test_single_use_call_disconnect_failure_propagates(
 async def test_single_use_call_refuses_shared_caller(
     seam: dict[str, Any],
 ) -> None:
-    with pytest.raises(ValueError, match="introspect"):
-        await single_use_call("introspect", "p", system=None)
+    with pytest.raises(ValueError, match="planner"):
+        await single_use_call("planner", "p", system=None)
     seam["create_session"].assert_not_awaited()
 
 
@@ -925,15 +977,6 @@ def test_seeded_tool_free_auto_fix_is_flagged(
     ]
 
 
-def test_seeded_tool_free_introspect_is_flagged_only_grounded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_surface(monkeypatch, "introspect", TOOL_FREE)
-    assert _surface_lineage_violations(SESSION_LINEAGES) == [
-        ("contemplation_session", "introspect", True),
-    ]
-
-
 def test_tier_members_are_registered_and_disjoint() -> None:
     seen: set[str] = set()
     for members in EFFORT_TIERS.values():
@@ -947,6 +990,7 @@ def test_tier_members_are_registered_and_disjoint() -> None:
     [
         ("self_review", "high"),
         ("propose_plan", "medium"),
+        ("plan_author", "medium"),
         ("replan_for_scope", "medium"),
         ("execute_step", "low"),
     ],
@@ -961,7 +1005,7 @@ def test_tier_of_unregistered_raises() -> None:
 
 
 def test_tier_of_default() -> None:
-    assert tier_of("generate_task") is EffortTier.DEFAULT
+    assert tier_of("rejection_classifier") is EffortTier.DEFAULT
 
 
 def test_lineage_tags_registered_and_shared() -> None:
@@ -1055,7 +1099,7 @@ async def test_single_use_call_options_keep_policy_tools(
     options = seam["create_session"].await_args.kwargs["options"]
     assert options.tools == []
     assert options.cwd == "/work"
-    assert options.effort == "high"
+    assert options.effort == "medium"
 
 
 @pytest.mark.parametrize(
@@ -1075,39 +1119,38 @@ async def test_single_use_call_refuses_disagreeing_options(
 
 
 _PROPOSE_ARM = (
-    "class EvolutionEngine:\n"
-    "    async def propose_plan(self, session, p):\n"
-    '        return await query_on_session(session, p, caller="propose_plan")\n'
+    "async def self_review(session, p):\n"
+    '    return await query_on_session(session, p, caller="self_review")\n'
 )
 
 
 def test_seeded_unpinned_attachment_is_flagged() -> None:
     source = _PROPOSE_ARM + (
-        "    async def brand_new(self, session, p):\n"
-        '        return await query_on_session(session, p, caller="propose_plan")\n'
+        "async def brand_new(session, p):\n"
+        '    return await query_on_session(session, p, caller="self_review")\n'
     )
-    live = _single_use_attachments(_scoped_rows("evolution.py", source))
+    live = _single_use_attachments(_scoped_rows("evolution_quality.py", source))
     new = live - _SINGLE_USE_SESSION_ARMS
     assert new == Counter({
-        ("evolution.py", "EvolutionEngine.brand_new", "propose_plan"): 1,
+        ("evolution_quality.py", "brand_new", "self_review"): 1,
     })
 
 
 def test_seeded_second_attachment_in_pinned_arm_is_flagged() -> None:
     source = _PROPOSE_ARM + (
-        '        await query_on_session(session, p, caller="propose_plan")\n'
+        '    await query_on_session(session, p, caller="self_review")\n'
     )
-    live = _single_use_attachments(_scoped_rows("evolution.py", source))
+    live = _single_use_attachments(_scoped_rows("evolution_quality.py", source))
     new = live - _SINGLE_USE_SESSION_ARMS
     assert new == Counter({
-        ("evolution.py", "EvolutionEngine.propose_plan", "propose_plan"): 1,
+        ("evolution_quality.py", "self_review", "self_review"): 1,
     })
 
 
 def test_shared_caller_attachment_is_not_flagged() -> None:
     source = (
         "def f(session, p):\n"
-        '    return query_on_session(session, p, caller="introspect")\n'
+        '    return query_on_session(session, p, caller="planner")\n'
     )
     assert _single_use_attachments(_scoped_rows("m.py", source)) == Counter()
 
@@ -1139,7 +1182,7 @@ def test_seeded_policy_literal_disagreement_is_flagged(
 
 def test_omitted_and_unregistered_policy_literals_are_not_flagged() -> None:
     source = (
-        'QueryOptions(caller="introspect")\n'
+        'QueryOptions(caller="planner")\n'
         'QueryOptions(effort="medium", caller="evolution_introspect")\n'
         'QueryOptions(effort="low", caller="bogus")\n'
         'query(p, effort="low", caller="self_review")\n'
@@ -1167,10 +1210,10 @@ def test_seeded_caller_less_named_splat_is_checked() -> None:
     source = (
         "def f():\n"
         '    opts = {"effort": "low"}\n'
-        '    return QueryOptions(caller="introspect", **opts)\n'
+        '    return QueryOptions(caller="planner", **opts)\n'
     )
     rows = _scoped_rows("m.py", source)
-    assert _policy_literal_mismatches(rows) == [("m.py", "introspect", "effort")]
+    assert _policy_literal_mismatches(rows) == [("m.py", "planner", "effort")]
 
 
 def test_module_level_seam_has_empty_qualname() -> None:
@@ -1181,20 +1224,20 @@ def test_module_level_seam_has_empty_qualname() -> None:
 @pytest.mark.parametrize(
     "splat",
     [
-        '    kw = {"effort": "low", "caller": "contemplation_session"}\n'
+        '    kw = {"effort": "high", "caller": "evolution_session"}\n'
         "    return QueryOptions(**kw)\n",
-        '    return QueryOptions(**{"effort": "low", '
-        '"caller": "contemplation_session"})\n',
+        '    return QueryOptions(**{"effort": "high", '
+        '"caller": "evolution_session"})\n',
     ],
 )
 def test_seeded_splatted_policy_literal_disagreement_is_flagged(
     splat: str,
 ) -> None:
-    policy = CALL_POLICIES["contemplation_session"]
-    assert policy.effort != "low"
+    policy = CALL_POLICIES["evolution_session"]
+    assert policy.effort != "high"
     rows = _scoped_rows("m.py", "def f():\n" + splat)
     assert _policy_literal_mismatches(rows) == [
-        ("m.py", "contemplation_session", "effort"),
+        ("m.py", "evolution_session", "effort"),
     ]
 
 
@@ -1273,8 +1316,6 @@ def test_raw_effort_calls_ignore_other_calls_and_keys() -> None:
 
 
 def test_seeded_caller_less_effort_in_real_consciousness_is_flagged() -> None:
-    # introspect's ``a if c else b`` caller yields two rows for one call, so a
-    # per-module total would let one caller-less literal hide behind it.
     source = (_MAESTRO_DIR / "consciousness.py").read_text(encoding="utf-8")
     rows = _scoped_rows("consciousness.py", source)
     assert _unkeyed_effort_literals({"consciousness.py": source}, rows) == {}

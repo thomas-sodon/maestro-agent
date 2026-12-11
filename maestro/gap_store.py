@@ -104,8 +104,29 @@ RED_MAIN_TABLE = LedgerTable(
     ),
 )
 
+#: Thomas's build-decision guidance on a gap, keyed by the reply it came in on.
+#: Written only through :mod:`maestro.evolution_fuel`'s ``apply_gap_decision``
+#: when a 'build' is applied; the current-episode read lives there too (this
+#: store declares no query/insert method for it). Operator reply text is
+#: external, so each note carries an ``untrusted_input`` provenance flag.
+GAP_BUILD_NOTES_TABLE = LedgerTable(
+    name="gap_build_notes",
+    columns=(
+        "id INTEGER PRIMARY KEY AUTOINCREMENT",
+        "issue_number INTEGER NOT NULL",
+        "reply_id TEXT NOT NULL",
+        "note TEXT NOT NULL",
+        f"{UNTRUSTED_INPUT_COLUMN} INTEGER NOT NULL",
+        "created_at TEXT NOT NULL",
+    ),
+    indexes=("issue_number",),
+    holds_derived_content=True,
+)
+
 #: The closed registry of gap-store tables.
-GAP_TABLES: tuple[LedgerTable, ...] = (GAP_OPENS_TABLE, RED_MAIN_TABLE)
+GAP_TABLES: tuple[LedgerTable, ...] = (
+    GAP_OPENS_TABLE, RED_MAIN_TABLE, GAP_BUILD_NOTES_TABLE,
+)
 
 
 _UTC_STAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"

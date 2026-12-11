@@ -85,8 +85,8 @@ def _capabilities_fields() -> set[str]:
     return {f.name for f in dataclasses.fields(base.Capabilities)}
 
 
-def test_capabilities_has_the_eight_declared_flags() -> None:
-    """The descriptor splits MCP into in-process vs. remote, eight flags total."""
+def test_capabilities_has_the_nine_declared_flags() -> None:
+    """The descriptor splits MCP into in-process vs. remote, nine flags total."""
     assert _capabilities_fields() == {
         "sessions",
         "in_process_tools",
@@ -96,6 +96,7 @@ def test_capabilities_has_the_eight_declared_flags() -> None:
         "structured_output",
         "usage_metering",
         "streaming",
+        "setting_sources",
     }
 
 
@@ -116,6 +117,7 @@ def test_capabilities_is_frozen() -> None:
         structured_output=True,
         usage_metering=True,
         streaming=True,
+        setting_sources=True,
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
         caps.remote_mcp = False  # type: ignore[misc]
@@ -133,6 +135,7 @@ class _StubProvider:
         structured_output=True,
         usage_metering=True,
         streaming=True,
+        setting_sources=True,
     )
 
     async def query(self, prompt, *, options=None, system=None,

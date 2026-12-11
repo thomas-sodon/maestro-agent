@@ -19,8 +19,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("maestro")
 
-# Bound on the joined unread-message context that feeds contemplation, the
-# reply prompt, the journal, and lifecycle resume (context bloat caps). Sized
+# Bound on the joined unread-message context that feeds the reply prompt,
+# the journal, and lifecycle resume (context bloat caps). Sized
 # so one maximum-size writer — the 4000-char ``notify-pre-deploy`` notice —
 # survives intact alongside its label and the elision marker.
 MAX_MESSAGE_CONTEXT_CHARS = 4500
@@ -35,10 +35,33 @@ PRE_DEPLOY_MESSAGE_ID_PREFIX = "pre-deploy-"
 DASHBOARD_FEEDBACK_MESSAGE_ID_PREFIX = "dashboard-feedback-"
 
 
+# ``message_id`` prefix the ``operational_review`` Stage 3 post stamps on its
+# row, so the reply drain can skip the loop's own report.
+OPERATIONAL_REVIEW_MESSAGE_ID_PREFIX = "operational-review-"
+
+
+def is_operational_review_post(msg: Message) -> bool:
+    """True iff ``msg`` is an ``operational_review`` report the loop posted."""
+    return msg.sender == "maestro" and msg.message_id.startswith(
+        OPERATIONAL_REVIEW_MESSAGE_ID_PREFIX
+    )
+
+
+def build_operational_review_message(text: str) -> Message:
+    """Build the one ``messages.jsonl`` row an ``operational_review`` run posts."""
+    return Message(
+        message_id=OPERATIONAL_REVIEW_MESSAGE_ID_PREFIX + uuid.uuid4().hex[:12],
+        timestamp=datetime.now(UTC).isoformat(),
+        sender="maestro",
+        content=text,
+        message_type="info",
+    )
+
+
 def is_pre_deploy_notice(msg: Message) -> bool:
     """True iff ``msg`` is a ``notify-pre-deploy`` notice, not a typed message.
 
-    The notice informs contemplation and the journal but is never something
+    The notice informs the journal but is never something
     to reply to.
     """
     return msg.sender == "thomas" and msg.message_id.startswith(
@@ -173,6 +196,14 @@ class MessageStore:
                 continue
         return messages
 
+    def get_all(self) -> list[Message]:
+        """Every stored message, in file (append) order.
+
+        For readers that must see a thread's oldest question, which a
+        :meth:`get_recent` window would drop once newer messages arrive.
+        """
+        return self._load_all()
+
     def get_recent(self, n: int = 50) -> list[Message]:
         if n <= 0:
             return []
@@ -183,35 +214,6 @@ class MessageStore:
             m for m in self._load_all()
             if m.sender == "thomas" and not m.read
         ]
-
-    def latest_inbound_message_id(self) -> str | None:
-        """Return the message_id of the most recent sender=thomas message.
-
-        Returns ``None`` when no inbound messages have ever been received.
-        Used by the burn-rate standby gate to anchor "any strictly-later
-        inbound message releases standby" without relying on timestamp
-        arithmetic.
-        """
-        for m in reversed(self._load_all()):
-            if m.sender == "thomas":
-                return m.message_id
-        return None
-
-    def mark_read(self, message_id: str) -> bool:
-        with file_lock(self._messages_path):
-            messages = self._load_all()
-            found = False
-            for m in messages:
-                if m.message_id == message_id:
-                    m.read = True
-                    found = True
-                    break
-            if found:
-                atomic_write(
-                    self._messages_path,
-                    "".join(json.dumps(asdict(m)) + "\n" for m in messages),
-                )
-            return found
 
     def mark_read_many(self, message_ids: set[str]) -> int:
         """Mark every message in ``message_ids`` as read in one pass.
@@ -241,14 +243,4 @@ class MessageStore:
         return [
             m for m in all_msgs
             if m.message_id == message_id or m.reply_to == message_id
-        ]
-
-    def get_unanswered_questions(self) -> list[Message]:
-        all_msgs = self._load_all()
-        reply_targets = {m.reply_to for m in all_msgs if m.reply_to}
-        return [
-            m for m in all_msgs
-            if m.sender == "maestro"
-            and m.message_type == "question"
-            and m.message_id not in reply_targets
         ]

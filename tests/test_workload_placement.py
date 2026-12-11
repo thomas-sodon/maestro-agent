@@ -25,8 +25,8 @@ manifest entry's rename or deletion.
 
 Each check is a pure detector over injected ``(manifest, workflows)`` or
 ``(manifest, dropins)`` data plus a thin caller reading the real tree, with a
-seeded negative control per guard arm. Coverage measures only ``maestro/`` and
-``maestro_review/``, so an unreachable branch here is flagged by nothing else.
+seeded negative control per guard arm. Coverage measures only ``maestro/``, so
+an unreachable branch here is flagged by nothing else.
 Like the sibling repo-tree guards in ``tests/test_overlay_safety`` and
 ``tests/test_no_line_citations_in_docs``, they read committed artifacts through
 a real ``Path`` rather than ``mem_fs``.
@@ -82,7 +82,7 @@ _SYSTEMD_KIND = "systemd"
 _INTERACTIVE_CLASS = "interactive"
 
 #: The one systemd class deliberately left un-evicted and unbounded — the
-#: low-draw hobby services — so it is exempt from
+#: ``crafty.service`` / CUPS / VNC-desktop hobby services — so it is exempt from
 #: the drop-in requirement. Every other declared systemd workload must be bounded.
 _EXEMPT_DROPIN_CLASS = "incidental"
 
@@ -454,7 +454,7 @@ def _manifest_unit_name(workload: dict[str, Any]) -> str:
     """Return the systemd unit name for a manifest workload.
 
     The manifest records runner entries without the ``.service`` suffix
-    (``actions.runner.…obsidian``); the host units carry it (``devshell.service``).
+    (``actions.runner.…obsidian``); the host units carry it (``cloudcli.service``).
     Append it when absent so both resolve to a real ``<unit>.d`` directory.
     """
     name: str = workload["name"]
@@ -750,11 +750,10 @@ def test_no_undeclared_batch_colocation() -> None:
 
 
 def test_no_ci_job_on_a_shared_tier() -> None:
-    """No CI job may target a runner on the production host.
+    """Only the deploy job may target a runner on the production host.
 
     The real-tree assertion behind the flip-back guard: every committed
-    ``runs-on:`` must resolve to a tier with no interactive or steady-autonomous
-    tenant, unless ``[ci_placement] production_host_jobs`` licenses it.
+    ``runs-on:`` other than ``deploy.yml``'s must resolve to the dedicated CI pool.
     """
     report = _misplaced_ci_report(_load_manifest(), _load_workflows())
     assert report == "", report
@@ -1162,7 +1161,7 @@ def test_misplaced_ci_report_ignores_a_retired_starvable_tier() -> None:
 
 #: A bounded interactive host unit whose ``name`` already carries ``.service``.
 _SYSTEMD_SHELL = {
-    "name": "devshell.service",
+    "name": "cloudcli.service",
     "class": "interactive",
     "tier": "production-vps",
     "kind": "systemd",
@@ -1220,31 +1219,31 @@ def test_parse_dropin_conf_reads_service_settings() -> None:
 def test_missing_dropin_report_fires_on_a_workload_without_a_dropin() -> None:
     """Negative control: a bounded systemd unit with no drop-in reds."""
     report = _missing_dropin_report(_manifest(_SYSTEMD_SHELL), {})
-    assert "devshell.service" in report
+    assert "cloudcli.service" in report
     assert "no drop-in" in report
 
 
 def test_missing_dropin_report_fires_on_infinity_memory_max() -> None:
     """Negative control: an ``infinity`` ceiling is not a finite bound."""
-    dropins = {"devshell.service": {"CPUWeight": "400", "MemoryMax": "infinity"}}
+    dropins = {"cloudcli.service": {"CPUWeight": "400", "MemoryMax": "infinity"}}
     report = _missing_dropin_report(_manifest(_SYSTEMD_SHELL), dropins)
-    assert "devshell.service" in report
+    assert "cloudcli.service" in report
     assert "MemoryMax" in report
 
 
 def test_missing_dropin_report_fires_on_a_blank_cpu_weight() -> None:
     """Negative control: a blank ``CPUWeight`` is not an explicit weight."""
-    dropins = {"devshell.service": {"CPUWeight": "  ", "MemoryMax": "6G"}}
+    dropins = {"cloudcli.service": {"CPUWeight": "  ", "MemoryMax": "6G"}}
     report = _missing_dropin_report(_manifest(_SYSTEMD_SHELL), dropins)
-    assert "devshell.service" in report
+    assert "cloudcli.service" in report
     assert "CPUWeight" in report
 
 
 def test_missing_dropin_report_fires_on_an_absent_cpu_weight() -> None:
     """Negative control: a drop-in missing ``CPUWeight`` entirely reds."""
-    dropins = {"devshell.service": {"MemoryMax": "6G"}}
+    dropins = {"cloudcli.service": {"MemoryMax": "6G"}}
     report = _missing_dropin_report(_manifest(_SYSTEMD_SHELL), dropins)
-    assert "devshell.service" in report
+    assert "cloudcli.service" in report
     assert "CPUWeight" in report
 
 
@@ -1263,7 +1262,7 @@ def test_missing_dropin_report_accepts_a_well_formed_pair() -> None:
     """Positive control: explicit weights and finite ceilings yield no report."""
     manifest = _manifest(_SYSTEMD_SHELL, _SYSTEMD_RUNNER)
     dropins = {
-        "devshell.service": {"CPUWeight": "400", "MemoryMax": "6G"},
+        "cloudcli.service": {"CPUWeight": "400", "MemoryMax": "6G"},
         "runner.service": {"CPUWeight": "100", "MemoryMax": "2G"},
     }
     assert _missing_dropin_report(manifest, dropins) == ""
@@ -1283,7 +1282,7 @@ def test_batch_outranks_interactive_report_fires_when_batch_ties_interactive() -
     """Negative control: an interactive weight not exceeding a batch one reds."""
     manifest = _manifest(_SYSTEMD_SHELL, _SYSTEMD_RUNNER)
     dropins = {
-        "devshell.service": {"CPUWeight": "100", "MemoryMax": "6G"},
+        "cloudcli.service": {"CPUWeight": "100", "MemoryMax": "6G"},
         "runner.service": {"CPUWeight": "100", "MemoryMax": "2G"},
     }
     report = _batch_outranks_interactive_report(manifest, dropins)
@@ -1294,7 +1293,7 @@ def test_batch_outranks_interactive_report_accepts_interactive_above_batch() -> 
     """Positive control: interactive strictly above batch yields no report."""
     manifest = _manifest(_SYSTEMD_SHELL, _SYSTEMD_RUNNER)
     dropins = {
-        "devshell.service": {"CPUWeight": "400", "MemoryMax": "6G"},
+        "cloudcli.service": {"CPUWeight": "400", "MemoryMax": "6G"},
         "runner.service": {"CPUWeight": "100", "MemoryMax": "2G"},
     }
     assert _batch_outranks_interactive_report(manifest, dropins) == ""
@@ -1417,10 +1416,10 @@ def test_load_dropins_reds_when_no_bounded_workload_resolves(
 def test_orphan_dropin_report_fires_on_an_unclaimed_directory() -> None:
     """Negative control: a drop-in dir no manifest workload claims is named."""
     report = _orphan_dropin_report(
-        _manifest(_SYSTEMD_SHELL), {"devshell.service", "ghost.service"}
+        _manifest(_SYSTEMD_SHELL), {"cloudcli.service", "ghost.service"}
     )
     assert "ghost.service.d" in report
-    assert "devshell.service.d" not in report
+    assert "cloudcli.service.d" not in report
 
 
 def test_orphan_dropin_report_flags_a_directory_for_an_incidental_unit() -> None:
@@ -1433,7 +1432,7 @@ def test_orphan_dropin_report_accepts_a_fully_claimed_tree() -> None:
     """Positive control: every present dir maps to a bounded workload — no report."""
     manifest = _manifest(_SYSTEMD_SHELL, _SYSTEMD_RUNNER)
     assert (
-        _orphan_dropin_report(manifest, {"devshell.service", "runner.service"}) == ""
+        _orphan_dropin_report(manifest, {"cloudcli.service", "runner.service"}) == ""
     )
 
 

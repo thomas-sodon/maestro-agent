@@ -35,7 +35,7 @@ The end state: on a CI-red own-PR lap, the first thing the loop knows is the con
 
 ## Production Evidence
 
-Live data from `$DATA_DIR = /opt/maestro/data` (host bind-mount of `maestro-loop`).
+Live data from `$DATA_DIR = /home/maestro/maestro/data` (host bind-mount of `maestro-loop`).
 
 - **CI-blocker laps, `task_history.jsonl`, window 2026-07-15 → 2026-07-24 (9 days):** 25 of the last 85 `Remediate PR #N` laps (29 %) carried a CI merge blocker — 22 `CI_PENDING`, 3 `CI_FAILING` — across 16 distinct PR lineages (#2811, #3083, #3106, #3111, #3112, #3145, #3155, #3165, #3175, #3176, #3179, #3192, #3195, #3197, #3208, #3210). **Every one closed `partial`.** None recorded a concrete CI error.
 

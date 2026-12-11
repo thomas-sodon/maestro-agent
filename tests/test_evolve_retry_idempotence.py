@@ -21,7 +21,7 @@ async def test_phase_evolve_hands_the_selection_to_the_body(
 ) -> None:
     agent = make_agent()
     body = stub_evolve_phase(agent, AsyncMock())
-    with patch.object(agent, "_get_or_create_session", AsyncMock(return_value=None)):
+    with patch("maestro.agent.create_session", AsyncMock(return_value=None)):
         await agent._phase_evolve(iteration=9)
 
     selection = agent._admitted_evolution_fuel.return_value
@@ -35,6 +35,6 @@ async def test_phase_evolve_without_fuel_opens_no_session(
     agent = make_agent()
     agent._admitted_evolution_fuel = MagicMock(return_value=None)  # type: ignore[method-assign]
     opener = AsyncMock()
-    with patch.object(agent, "_get_or_create_session", opener):
+    with patch("maestro.agent.create_session", opener):
         await agent._phase_evolve(iteration=9)
     opener.assert_not_awaited()

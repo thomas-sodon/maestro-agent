@@ -65,6 +65,7 @@ from maestro.sdk import (
 from maestro.uncalled_scope import UNCALLED_GREP_EXCLUDES, counts_for_uncalled_scan
 from maestro.vcs import (
     VCSError,
+    evolution_branch,
 )
 
 if TYPE_CHECKING:
@@ -160,8 +161,7 @@ _AUTO_FIX_FAILURE_ROW_LIMIT = 50
 #: against are ``origin/main`` and the handful of ``source_task_id`` branches an
 #: iteration builds on, so four spans them with room to spare while a stale
 #: entry costs nothing but memory. Bounded by dropping the oldest *inserted*
-#: key — the dict analogue of ``directive_ledger._MAX_ENTRIES``' drop-oldest
-#: list trim, spelled plainly because the package uses neither ``OrderedDict``
+#: key — a drop-oldest trim spelled plainly because the package uses neither ``OrderedDict``
 #: nor ``lru_cache`` anywhere.
 _MAX_GATE_BASELINES = 4
 
@@ -1287,6 +1287,20 @@ memory-limited cgroup and stall the whole run (#3760)."""
             plan.acceptance_criteria, style="writing",
         )
 
+    # Snapshot HEAD before the query so a fix agent that self-commits its work
+    # — the action gate permits commits on the plan's own evolve branch, and
+    # this prompt does not forbid them — is still counted as progress even
+    # though it leaves a clean working tree. The commit is attributed exactly
+    # the safe way ``evolution.py::_session_advanced_head`` attributes an
+    # implement session's own commit: a non-empty pre-query HEAD, still on the
+    # plan's evolve branch, and a new HEAD that both differs from and descends
+    # from the old one. That descendant check is load-bearing: the action gate
+    # also permits ``git reset`` / ``git checkout main``, so a bare
+    # hash-changed test would read a reset or branch switch as progress and the
+    # next gate run could pass on a tree with the implementation erased.
+    pre_head = engine._vcs.get_head_hash() or ""
+    branch = evolution_branch(plan.plan_id)
+
     if session is not None:
         await query_on_session(
             session, prompt, caller="auto_fix",
@@ -1320,7 +1334,9 @@ memory-limited cgroup and stall the whole run (#3760)."""
             phase="implementation",
         )
 
-    return engine._vcs.has_changes()
+    return engine._vcs.has_changes() or engine._session_advanced_head(
+        pre_head, branch,
+    )
 
 
 async def auto_fix(
@@ -1374,8 +1390,13 @@ async def auto_fix(
         attribution=attribution,
     ):
         return False
-    engine._vcs.stage_all()
-    engine._vcs.amend_commit()
+    # Amend only a dirty tree. A fix agent that self-committed its partial fix
+    # already advanced HEAD (which is why ``_run_auto_fix_query`` returned
+    # ``True``) and left a clean tree; staging + amending an empty change set
+    # would be a null act, so the self-committed work is accepted as-is.
+    if engine._vcs.has_changes():
+        engine._vcs.stage_all()
+        engine._vcs.amend_commit()
     return True
 
 

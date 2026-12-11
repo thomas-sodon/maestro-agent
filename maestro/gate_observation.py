@@ -1433,7 +1433,7 @@ def render_identities(
     """Render *observation*'s failure identities as one bounded, sorted string.
 
     The proposal-124 inherited-hold arm names the base failures that held a plan
-    in two places — the base-repair ``next_task_directive`` and the eventual
+    in two places — the hold's warning and journal note, and the eventual
     terminal-demote ``failure_reason`` — and both are slices of this one string,
     so the rendering rule (:meth:`GateRunObservation.signature` sorted for a
     deterministic order, capped at *limit* identities, then the join capped at

@@ -13,6 +13,9 @@ from pathlib import Path
 
 import pytest
 
+# rollback()'s success exit — 1, or 5 for an inconclusive (rate-limited) smoke.
+_SUCCESS_EXIT = 'exit "$ROLLBACK_SUCCESS_EXIT"'
+
 
 @pytest.fixture()
 def git_repo(tmp_path: Path) -> Path:
@@ -612,7 +615,8 @@ class TestRollbackCleansTags:
 
     Issue #175: ``cleanup()`` removes the ``maestro-loop:rollback`` /
     ``maestro-dashboard:rollback`` tags, but it was only ever invoked on the
-    success path. The successful-rollback path (``exit 1``) never ran it, so the
+    success path. The successful-rollback path (``exit 1``, now
+    ``exit "$ROLLBACK_SUCCESS_EXIT"`` so an inconclusive smoke can exit 5) never ran it, so the
     rollback tags accumulated across every failed deploy. The fix adds a single
     ``cleanup`` call on the ``exit 1`` path — *after* the services have been
     restarted from the rollback image, so ``:latest`` already points at the
@@ -651,7 +655,7 @@ class TestRollbackCleansTags:
             if lines[index - 1].strip() == "cleanup":
                 return index
         raise AssertionError(
-            "Expected a bare 'cleanup' call inside rollback() before 'exit 1' in "
+            "Expected a bare 'cleanup' call inside rollback() before its success exit in "
             "scripts/safe-deploy.sh — the successful-rollback path must drop the "
             "stale ':rollback' image tags (#175)"
         )
@@ -660,12 +664,12 @@ class TestRollbackCleansTags:
         self, script_lines: list[str]
     ) -> None:
         rollback_def = self._first_line_from(script_lines, "rollback() {", 1)
-        exit1_line = self._first_line_from(script_lines, "exit 1", rollback_def)
+        exit1_line = self._first_line_from(script_lines, _SUCCESS_EXIT, rollback_def)
         cleanup_call = self._bare_cleanup_call(
             script_lines, rollback_def + 1, exit1_line
         )
         assert rollback_def < cleanup_call < exit1_line, (
-            "rollback() must call cleanup after the restore but before 'exit 1' "
+            "rollback() must call cleanup after the restore but before its success exit "
             "so the stale ':rollback' tags are dropped on a successful rollback "
             "(#175)"
         )
@@ -674,7 +678,7 @@ class TestRollbackCleansTags:
         self, script_lines: list[str]
     ) -> None:
         rollback_def = self._first_line_from(script_lines, "rollback() {", 1)
-        exit1_line = self._first_line_from(script_lines, "exit 1", rollback_def)
+        exit1_line = self._first_line_from(script_lines, _SUCCESS_EXIT, rollback_def)
         restart_line = self._first_line_from(
             script_lines, "docker compose up", rollback_def
         )

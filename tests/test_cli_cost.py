@@ -49,7 +49,7 @@ def test_cost_report_subcommand_registered(mem_fs: dict[str, str]) -> None:
 def test_cmd_cost_report_no_data(mem_fs: dict[str, str]) -> None:
     """With no usage.jsonl, the command prints the no-data message."""
     config = _make_config()
-    args = argparse.Namespace(days=7, json=False, by_caller=False)
+    args = argparse.Namespace(days=7, json=False, by_caller=False, by_run_label=False)
     output = capture_stdout(cmd_cost_report, args, config)
     assert "No usage data" in output
 
@@ -71,7 +71,7 @@ def test_cmd_cost_report_with_data(mem_fs: dict[str, str]) -> None:
         "\n".join(json.dumps(r) for r in rows) + "\n"
     )
 
-    args = argparse.Namespace(days=30, json=False, by_caller=False)
+    args = argparse.Namespace(days=30, json=False, by_caller=False, by_run_label=False)
     output = capture_stdout(cmd_cost_report, args, config)
     assert "Total cost" in output
 
@@ -87,7 +87,7 @@ def test_cmd_cost_report_defaults_nonpositive_days(mem_fs: dict[str, str]) -> No
         "providers": ["anthropic"],
     }) + "\n"
 
-    args = argparse.Namespace(days=0, json=False, by_caller=False)
+    args = argparse.Namespace(days=0, json=False, by_caller=False, by_run_label=False)
     output = capture_stdout(cmd_cost_report, args, config)
     assert "last 7 days" in output
 
@@ -145,7 +145,7 @@ def test_cmd_cost_report_by_caller_json_reports_exact_figures(
     config.ensure_dirs()
     _seed_caller_spend(mem_fs, config)
 
-    args = argparse.Namespace(days=30, json=True, by_caller=True)
+    args = argparse.Namespace(days=30, json=True, by_caller=True, by_run_label=False)
     with patch("maestro.cli.SubprocessCodeHost") as host, \
          patch("maestro.cli.SubprocessVCS") as vcs:
         output = capture_stdout(cmd_cost_report, args, config)
@@ -168,7 +168,7 @@ def test_cmd_cost_report_json_omits_by_caller_without_flag(
     config = _make_config()
     config.ensure_dirs()
     _seed_caller_spend(mem_fs, config)
-    args = argparse.Namespace(days=30, json=True, by_caller=False)
+    args = argparse.Namespace(days=30, json=True, by_caller=False, by_run_label=False)
     assert "by_caller" not in json.loads(capture_stdout(cmd_cost_report, args, config))
 
 
@@ -181,7 +181,7 @@ def test_cmd_cost_report_by_caller_text_lists_top_callers(
     _seed_caller_spend(mem_fs, config)
 
     output = capture_stdout(
-        cmd_cost_report, argparse.Namespace(days=30, json=False, by_caller=True), config,
+        cmd_cost_report, argparse.Namespace(days=30, json=False, by_caller=True, by_run_label=False), config,
     )
 
     assert "Spend by caller — last 30 days, 2 iterations" in output
@@ -199,7 +199,7 @@ def test_cmd_cost_report_by_caller_no_data(mem_fs: dict[str, str]) -> None:
     config = _make_config()
 
     output = capture_stdout(
-        cmd_cost_report, argparse.Namespace(days=7, json=False, by_caller=True), config,
+        cmd_cost_report, argparse.Namespace(days=7, json=False, by_caller=True, by_run_label=False), config,
     )
 
     assert "0 iterations" in output
@@ -218,14 +218,14 @@ def test_cmd_cost_report_by_caller_clamps_window_to_archive_threshold(
     config = _make_config(archive_threshold_days=8)
 
     payload = json.loads(capture_stdout(
-        cmd_cost_report, argparse.Namespace(days=30, json=True, by_caller=True), config,
+        cmd_cost_report, argparse.Namespace(days=30, json=True, by_caller=True, by_run_label=False), config,
     ))
     assert payload["caller_spend"]["window_days"] == 8
     assert payload["caller_spend"]["requested_window_days"] == 30
 
     _clear_cost_rate_cache()
     text = capture_stdout(
-        cmd_cost_report, argparse.Namespace(days=30, json=False, by_caller=True), config,
+        cmd_cost_report, argparse.Namespace(days=30, json=False, by_caller=True, by_run_label=False), config,
     )
     assert "last 8 days" in text
     assert "clamped from 30 days" in text
@@ -325,7 +325,7 @@ def test_cmd_cost_report_json_emits_aggregates(mem_fs: dict[str, str]) -> None:
 
     # A fixed reference date keeps every seeded row inside the 30-day window.
     now = datetime(2026, 7, 11, 15, 0, tzinfo=UTC)
-    args = argparse.Namespace(days=30, json=True, by_caller=False)
+    args = argparse.Namespace(days=30, json=True, by_caller=False, by_run_label=False)
     with patch("maestro.cost_tracking.datetime") as mock_dt:
         mock_dt.now.return_value = now
         mock_dt.fromisoformat = datetime.fromisoformat
@@ -353,7 +353,7 @@ def test_cmd_cost_report_json_emits_aggregates(mem_fs: dict[str, str]) -> None:
 def test_cmd_cost_report_json_no_data(mem_fs: dict[str, str]) -> None:
     """--json with no log still prints a parseable object and exits 0."""
     config = _make_config()
-    args = argparse.Namespace(days=7, json=True, by_caller=False)
+    args = argparse.Namespace(days=7, json=True, by_caller=False, by_run_label=False)
     output = capture_stdout(cmd_cost_report, args, config)
 
     payload = json.loads(output)
@@ -383,7 +383,7 @@ def test_cmd_cost_report_default_text_branch_unchanged(
         "providers": ["anthropic"],
     }) + "\n"
 
-    args = argparse.Namespace(days=30, json=False, by_caller=False)
+    args = argparse.Namespace(days=30, json=False, by_caller=False, by_run_label=False)
     output = capture_stdout(cmd_cost_report, args, config)
 
     assert output.startswith("Cost Report (last 30 days)")

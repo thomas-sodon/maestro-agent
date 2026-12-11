@@ -29,6 +29,12 @@ LONG_CONTEXT_PRICING_SUFFIX = "[1m]"
 #: The model Maestro runs when no ``[models] default`` is configured.
 DEFAULT_MODEL = "claude-opus-4-8"
 
+#: A 5-minute-TTL cache write bills at 1.25x the input rate (the
+#: ``cache_creation`` rate key); a 1-hour-TTL write bills at 2x input, which
+#: ``maestro.sdk.configure_sdk_pricing`` derives from ``input``.
+CACHE_WRITE_5M_INPUT_MULTIPLIER = 1.25
+CACHE_WRITE_1H_INPUT_MULTIPLIER = 2.0
+
 
 @dataclass(frozen=True)
 class ModelProfile:
@@ -48,7 +54,7 @@ def _rates(
     return MappingProxyType({
         "input": input_rate,
         "output": output_rate,
-        "cache_creation": input_rate * 1.25,
+        "cache_creation": input_rate * CACHE_WRITE_5M_INPUT_MULTIPLIER,
         "cache_read": input_rate * 0.1 if cache_read is None else cache_read,
     })
 

@@ -100,7 +100,7 @@ runs CI once each, it does not grant the loop a new way to land code.
 ## Production Evidence
 
 Live data resolved from the loop container bind-mount at
-`/opt/maestro/data` (host lookup succeeded; no `docker exec` fallback
+`/home/maestro/maestro/data` (host lookup succeeded; no `docker exec` fallback
 needed). All reads strictly read-only.
 
 **The O(N×M) re-sync pattern, in the raw** — `journal.jsonl`, window
@@ -126,7 +126,7 @@ advances), not the *N*.
 AI Code Review 53, Reply Coverage 53, Deploy 18, Auto-Update 5. 125 models
 ≈ 13,808 CI min/month at the 29-day mean but ≈ **25,218 min/month (2.6×)** at the
 sustained 2026-09-02 rate. On Blacksmith's $0.004/min that spread is the
-difference between ≈ $— and ≈ $—+/month — the redundant re-runs, formerly a
+difference between ≈ $43 and ≈ $89+/month — the redundant re-runs, formerly a
 free queue wait on the shared runner, are now billed.
 
 **Remediation monoculture feeds the push volume** — `task_history.jsonl` hot

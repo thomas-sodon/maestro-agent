@@ -1,4 +1,4 @@
-"""The stuck-gap tripwire and its build/buy/drop decision (proposal 155 step 5)."""
+"""The stuck-gap tripwire and its build/park/drop decision (proposal 155 step 5)."""
 
 from __future__ import annotations
 
@@ -12,19 +12,24 @@ import pytest
 
 from maestro.evolution_fuel import (
     NEEDS_DECISION_LABEL,
+    EvolutionFuel,
     FuelSelection,
+    GapContextInputs,
+    GapDecision,
     apply_gap_decision,
     close_gap_issue,
+    current_episode_build_notes,
     format_gap_decision_ask,
     gap_decision_note,
     gap_issue_url,
     open_gap_issue,
     parse_gap_decision_question,
     parse_gap_decision_reply,
+    render_gap_block,
     select_evolution_fuel,
 )
 from maestro.gap_store import GapStore, build_gap_store
-from maestro.issues import IssueTracker
+from maestro.issues import Issue, IssueTracker
 from maestro.memory import EvolutionPlan
 from maestro.vcs import IssueClosure, LabelRemoval
 from tests.component.mock_vcs import MockCodeHost
@@ -190,14 +195,78 @@ def test_build_label_removal_failure_is_reported(mem_fs: dict[str, str]) -> None
     assert "removal failed" in journal.record_event.call_args.args[0]
 
 
-def test_buy_keeps_the_label_and_the_closer_still_closes(mem_fs: dict[str, str]) -> None:
+def test_build_note_round_trips_into_the_next_gap_block(mem_fs: dict[str, str]) -> None:
+    """Criterion 4: a 'build: X' reply re-renders the gap block containing X."""
+    _host, tracker, store, n = _rig()
+    assert apply_gap_decision(
+        tracker, _journal(), n, "build",
+        note="split it by subcommand", reply_id="m1", store=store,
+    ) is True
+    notes = current_episode_build_notes(store, n)
+    issue = Issue(number=n, title="t", body="b", labels=["gap:maestro"], created_at="2026-10-01")
+    fuel = EvolutionFuel(
+        issue=issue, owner=None, label="gap:maestro", fuel_class=4, trust="operator",
+    )
+    block = render_gap_block(fuel, GapContextInputs(build_notes=notes))
+    assert "split it by subcommand" in block
+
+
+def test_apply_gap_decision_build_persists_note_via_store_kwarg(
+    mem_fs: dict[str, str],
+) -> None:
+    _host, tracker, store, n = _rig()
+    # A build with a note and reply_id, threaded through the store kwarg.
+    assert apply_gap_decision(
+        tracker, _journal(), n, "build",
+        note="scope it to the cli", reply_id="m1", store=store,
+    ) is True
+    rows = store.connection.execute(
+        "SELECT issue_number, reply_id, note, untrusted_input FROM gap_build_notes"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [(n, "m1", "scope it to the cli", 1)]
+    # Idempotent: a re-drained reply with the same id persists nothing new.
+    assert apply_gap_decision(
+        tracker, _journal(), n, "build",
+        note="scope it to the cli", reply_id="m1", store=store,
+    ) is True
+    assert store.connection.execute(
+        "SELECT COUNT(*) FROM gap_build_notes"
+    ).fetchone()[0] == 1
+    # A build with no note persists nothing (criterion 5).
+    assert apply_gap_decision(
+        tracker, _journal(), n, "build", note="", reply_id="m2", store=store,
+    ) is True
+    # A park with a note persists nothing: only an applied build persists.
+    assert apply_gap_decision(
+        tracker, _journal(), n, "park", note="not this", reply_id="m3", store=store,
+    ) is True
+    assert store.connection.execute(
+        "SELECT COUNT(*) FROM gap_build_notes"
+    ).fetchone()[0] == 1
+
+
+def test_apply_gap_decision_build_failure_persists_no_note(
+    mem_fs: dict[str, str],
+) -> None:
+    host, tracker, store, n = _rig()
+    host.label_edit_fail = True
+    assert apply_gap_decision(
+        tracker, _journal(), n, "build",
+        note="scope it", reply_id="m1", store=store,
+    ) is False
+    assert store.connection.execute(
+        "SELECT COUNT(*) FROM gap_build_notes"
+    ).fetchone()[0] == 0
+
+
+def test_park_keeps_the_label_and_the_closer_still_closes(mem_fs: dict[str, str]) -> None:
     host, tracker, store, n = _rig()
     _select(tracker, store, [_plan("a", n), _plan("b", n)])
     journal = _journal()
-    assert apply_gap_decision(tracker, journal, n, "buy") is True
+    assert apply_gap_decision(tracker, journal, n, "park") is True
     assert NEEDS_DECISION_LABEL in _labels(host, n)
-    assert "buy" in journal.record_event.call_args.args[0]
-    assert close_gap_issue(OWNER, "bought", tracker=tracker, store=store, now=NOW) == n
+    assert f"gap-decision #{n}: park" in journal.record_event.call_args.args[0]
+    assert close_gap_issue(OWNER, "parked", tracker=tracker, store=store, now=NOW) == n
 
 
 def test_drop_makes_no_host_write(mem_fs: dict[str, str]) -> None:
@@ -259,7 +328,8 @@ def test_ask_lists_reply_words_and_drop_only_as_a_link() -> None:
     assert lines[0] == "[gap-decision #12] Decide gap issue 12"
     assert "spent its plan attempts" in lines[1]
     assert "  build — clear needs-decision and plan this gap differently" in lines
-    assert "  buy — keep the gap parked while it is bought" in lines
+    assert "  park — keep needs-decision; the gap stays parked and no plan spends on it" in lines
+    assert "buy" not in text
     assert not any(line.startswith("  drop") for line in lines)
     assert lines[-1] == f"To drop it, close the issue yourself: {url}"
 
@@ -269,7 +339,8 @@ def test_parsers_round_trip() -> None:
     assert parse_gap_decision_question("plain question") is None
     assert parse_gap_decision_question("[gap-decision #0] x") is None
     assert parse_gap_decision_reply("Build!") == "build"
-    assert parse_gap_decision_reply("  buy it") == "buy"
+    assert parse_gap_decision_reply("park") == "park"
+    assert parse_gap_decision_reply("  buy it") == "park"
     assert parse_gap_decision_reply("drop") == "drop"
     assert parse_gap_decision_reply("maybe later") is None
     assert parse_gap_decision_reply("42") is None
@@ -291,7 +362,7 @@ def test_closed_then_reopened_gap_is_fuel_again_and_asks_again(mem_fs: dict[str,
     host, tracker, store, n = _rig()
     plans = [_plan("a", n), _plan("b", n)]
     _select(tracker, store, plans)
-    assert apply_gap_decision(tracker, _journal(), n, "buy") is True
+    assert apply_gap_decision(tracker, _journal(), n, "park") is True
     host.label_removed_stamp = "2026-10-10T00:00:00Z"
     assert close_gap_issue(OWNER, "green", tracker=tracker, store=store, now=NOW) == n
     assert NEEDS_DECISION_LABEL not in _labels(host, n)
@@ -375,6 +446,50 @@ def test_is_build_removal_row_reads_only_landed_builds() -> None:
         f"— {NEEDS_DECISION_LABEL} removed; the attempt count restarts"
     )
     assert is_build_removal_row(failed, 7) is False
+
+
+def _applied_rows(
+    tracker: MagicMock, *calls: tuple[int, GapDecision, str, str],
+) -> list[str]:
+    """The rows the real :func:`apply_gap_decision` journals, read back from a mem_fs Journal."""
+    from maestro.journal import Journal
+
+    journal = Journal(Path("/fake/mem"))
+    for issue, decision, reply_id, note in calls:
+        apply_gap_decision(tracker, journal, issue, decision, note=note, reply_id=reply_id)
+    return [e.content for e in journal.read_events_by_type("audit_observation")]
+
+
+def test_applied_decision_reply_id_reads_applied_build_and_park(mem_fs: dict[str, str]) -> None:
+    from maestro.evolution_fuel import applied_decision_reply_id
+
+    tracker = MagicMock()
+    tracker.remove_label.return_value = True
+    build, park, noted = _applied_rows(
+        tracker, (7, "build", "r1", ""), (7, "park", "r2", ""), (7, "build", "r3", "split it"),
+    )
+    assert applied_decision_reply_id(build, 7) == "r1"
+    assert applied_decision_reply_id(park, 7) == "r2"
+    assert applied_decision_reply_id(noted, 7) == "r3"
+
+
+def test_applied_decision_reply_id_refuses_unapplied_rows(mem_fs: dict[str, str]) -> None:
+    from maestro.evolution_fuel import applied_decision_reply_id
+
+    tracker = MagicMock()
+    tracker.remove_label.return_value = False
+    failed, drop, unstamped = _applied_rows(
+        tracker, (7, "build", "r1", ""), (7, "drop", "r2", ""), (7, "park", "", ""),
+    )
+    assert applied_decision_reply_id(failed, 7) is None
+    assert applied_decision_reply_id(drop, 7) is None
+    assert applied_decision_reply_id(unstamped, 7) is None
+    tracker.remove_label.return_value = True
+    seventy = _applied_rows(tracker, (70, "build", "r4", ""))[-1]
+    assert applied_decision_reply_id(seventy, 7) is None
+    assert applied_decision_reply_id(seventy, 70) == "r4"
+    assert applied_decision_reply_id("gap-decision #7: buy (reply ) — x", 7) is None
+    assert applied_decision_reply_id("unrelated row", 7) is None
 
 
 def test_uncorroborated_own_login_removal_trips_when_never_asked(mem_fs: dict[str, str]) -> None:
@@ -499,3 +614,18 @@ def test_capped_gap_is_deferred_when_label_events_are_unreadable(
     assert selection.tripped == ()
     assert (n, "reset-unread") in selection.skipped
     assert NEEDS_DECISION_LABEL not in _labels(host, n)
+
+
+def test_applied_decision_reply_id_reads_a_legacy_buy_row() -> None:
+    """A row persisted before the park rename still counts as applied."""
+    from maestro.evolution_fuel import applied_decision_reply_id
+
+    row = "gap-decision #7: buy (reply X) — stays parked until its opener's closer closes it"
+    assert applied_decision_reply_id(row, 7) == "X"
+
+
+def test_trip_comment_offers_park_not_buy() -> None:
+    from maestro.evolution_fuel import _TRIP_COMMENT
+
+    assert "park (reply 'park'; the gap stays parked)" in _TRIP_COMMENT
+    assert "buy" not in _TRIP_COMMENT

@@ -126,13 +126,13 @@ class Marker(StrEnum):
     #: the costume count so the latch cannot re-arm itself.
     BRANCH_RESOLVED = "[branch-resolved]"
     #: The on-branch re-lap costume — a fresh remediation that resolved on the
-    #: branch yet landed nothing; counts as a *forced* quiet.
+    #: branch yet landed nothing.
     AWAITING_TEND_PUSH = "awaiting tend push"
     #: A lap that PUSHED successfully — the resolution commit reached
     #: ``origin/<pr_branch>`` but the PR has not yet been reviewed and merged
     #: into ``main`` by the human. Distinct from ``AWAITING_TEND_PUSH`` (which
     #: now means only what it says: the push has NOT happened). Delivery
-    #: succeeded, so this is neither a *forced* quiet nor an on-branch costume.
+    #: succeeded, so this is not an on-branch costume.
     #: Value is all-lowercase like every other member so the case-insensitive
     #: substring match (``marker in blob.lower()``) finds it (proposal 091
     #: step 2).
@@ -141,25 +141,24 @@ class Marker(StrEnum):
     #: PR branch is ahead of origin (``git rev-list --count <branch> --not
     #: --remotes=origin > 0``): an ahead branch is an owned, pushable act, never
     #: an external quiet. Recorded as ``partial`` — the lap landed nothing — in
-    #: place of the false external-quiet verdict, and paired with a fire-or-close
-    #: ``next_task_directive``.
+    #: place of the false external-quiet verdict.
     OWNED_PUSH_AVAILABLE = "[owned-push-available]"
     #: Stamped when a mechanical owned-branch push subprocess exited 0 but a
     #: same-turn ``verify_push_advanced_remote_head`` read showed
     #: ``origin/<branch>`` did **not** advance to the pushed SHA (a no-op push,
     #: or a fetch/read failure). 'Delivered' binds to that physical read, not the
     #: subprocess return, so an unconfirmed advance is recorded ``partial`` — the
-    #: head never moved by our hand — and routed to fire-or-close. As a
+    #: head never moved by our hand. As a
     #: non-delivery it is registered alongside ``OWNED_PUSH_AVAILABLE`` in every
-    #: parallel push-marker set (audit rules 10/14, the forced-quiet /
-    #: fetch-required / costume sensors, the #2825 cooldown bypass) so the marker
+    #: parallel push-marker set (audit rules 10/14, the fetch-required /
+    #: costume sensors, the #2825 cooldown bypass) so the marker
     #: swap keeps audit/sensor coverage.
     PUSH_UNCONFIRMED = "[push-unconfirmed]"
     #: Stamped by the uncommitted-edit arm of the ahead-of-origin actuator when
     #: an uncommitted working-tree edit failed the quality gates: ``git reset
     #: --hard`` rewound the tree so nothing was committed or pushed. Recorded
-    #: ``partial`` — the head never moved by our hand — with no fire-or-close
-    #: directive (the unverified edit was discarded, so there is nothing to
+    #: ``partial`` — the head never moved by our hand — with nothing owed
+    #: (the unverified edit was discarded, so there is nothing to
     #: push or close).
     UNCOMMITTED_RED = "[red]"
     #: Stamped by the committed-but-unpushed arm of the ahead-of-origin actuator
@@ -167,7 +166,7 @@ class Marker(StrEnum):
     #: quality gates: ``git reset --hard origin/<branch>`` rewound the local head
     #: back to the remote so the red commit is discarded and nothing was pushed —
     #: a red head never reaches origin. Recorded ``partial`` (the remote head
-    #: never advanced by our hand) with no fire-or-close directive: the broken
+    #: never advanced by our hand) with nothing owed: the broken
     #: commit was discarded, so there is nothing owed to push or close.
     COMMITTED_RED = "[committed-red]"
     #: Stamped by a record-time landing arm (or the post-merge tend arm) when the

@@ -62,8 +62,7 @@ general shell sandboxing (that overlaps proposals 024/025, which can reuse the
 ``QueryOptions.hooks`` passthrough this module relies on).  It does not attempt
 to defeat deliberate evasion (``gh`` invoked by absolute path or a GraphQL
 mutation); the threat model is a redirected, non-adversarial model,
-backed for defense in depth by the ``generate_task`` goal filter and the
-PR-funnel regression test.  Within that model the parser follows the shapes a
+backed for defense in depth by the PR-funnel regression test.  Within that model the parser follows the shapes a
 model naturally writes: a newline ends a command like ``;`` does, a
 compound-command reserved word (``if``/``then``/``do``/``{``/``!``/``time`` …)
 is stripped before dispatch, and any gated program the leading dispatch
@@ -231,6 +230,10 @@ _FORCE_PUSH_FLAGS: frozenset[str] = frozenset(
     {"-f", "--force", "--force-with-lease", "--force-if-includes"},
 )
 
+#: ``git push``'s only value-taking short option (``-o``/``--push-option``): in a
+#: grouped short bundle, everything after it is that option's value, not flags.
+_PUSH_VALUE_SHORT_FLAGS: frozenset[str] = frozenset({"o"})
+
 #: ``git push`` flags that push *every* local branch to the remote irrespective
 #: of the refspec or current branch: ``--all`` pushes all ``refs/heads/*`` and
 #: ``--mirror`` mirrors every ref (force-updating and deleting remote refs).
@@ -288,10 +291,9 @@ _MAESTRO_CLI_MODULES: frozenset[str] = frozenset({"maestro", "maestro.cli"})
 _MAX_UNWRAP_DEPTH = 5
 
 _REDIRECT = (
-    "To land a task branch on main, nominate it via "
-    "EvolutionPlan.source_task_id so the change goes through the "
-    "approval-gated evolution path; the task executor must not open, merge, "
-    "or push PRs directly."
+    "Only the evolve phase can nominate a task branch for main (via "
+    "EvolutionPlan.source_task_id); the task executor must not open, merge, "
+    "or push PRs directly. Report a diagnosis or recommend an issue instead."
 )
 _PR_DENY = (
     "Blocked: opening or merging a pull request from the task-execution path "
@@ -325,6 +327,154 @@ _PUSH_REMOTE_FOREIGN_DENY = (
     "remote/url config override, or rewriting a remote is refused. "
     + _REDIRECT
 )
+_EVOLVE_BRANCH_DENY = (
+    "Blocked: the maestro/evolve/* namespace belongs to the approval-gated "
+    "implementation phase; a task may not create one. Report a diagnosis or "
+    "recommend an issue instead."
+)
+_EVOLVE_NAMESPACE = "maestro/evolve/"
+#: Short flag letters that create a ref (``-b NAME``), clustered or not.
+_CHECKOUT_CREATE_LETTERS = frozenset("bBcC")
+_WORKTREE_CREATE_LETTERS = frozenset("bB")
+_CHECKOUT_CREATE_LONG = frozenset({"--create", "--force-create", "--orphan"})
+#: ``worktree add`` creates only via ``-b`` / ``-B``; its ``--orphan`` is a
+#: boolean (the next token is a path or another flag, never a ref name).
+_WORKTREE_CREATE_LONG: frozenset[str] = frozenset()
+#: Exact long flags that a create-flag abbreviation must not swallow
+#: (``--force`` is a prefix of ``--force-create`` but creates nothing).
+_CHECKOUT_NON_CREATE_LONG = frozenset({"--force"})
+_BRANCH_NON_CREATE_LONG = frozenset({
+    "--delete", "--list", "--show-current", "--contains", "--no-contains",
+    "--merged", "--no-merged", "--all", "--remotes", "--verbose",
+    "--points-at", "--format", "--edit-description", "--unset-upstream",
+    "--set-upstream-to",
+})
+_BRANCH_NON_CREATE_LETTERS = frozenset("dDlarvu")
+_BRANCH_RENAME_LONG = frozenset({"--move", "--copy"})
+_BRANCH_RENAME_LETTERS = frozenset("mMcC")
+
+
+def _long_flag_in(token: str, flags: frozenset[str]) -> bool:
+    """Whether a ``--flag`` / ``--flag=value`` token names (or abbreviates) a
+    member of *flags*, as git's parse-options accepts a unique prefix."""
+    flag = token.partition("=")[0]
+    return flag in flags or _abbreviates_long_flag(flag, flags)
+
+
+def _short_cluster(token: str) -> str:
+    """The letters of a ``-abc`` short-flag cluster, or ``""``."""
+    if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+        return token[1:]
+    return ""
+
+
+def _create_flag_target(
+    tokens: list[str], letters: frozenset[str],
+    long_flags: frozenset[str] = _CHECKOUT_CREATE_LONG,
+) -> str | None:
+    """The ref a create flag names: ``-b NAME`` / ``-qbNAME`` (a bundled
+    cluster) / ``--create NAME`` / ``--cr=NAME`` / ``--orphan NAME``."""
+    for i, tok in enumerate(tokens):
+        following = tokens[i + 1] if i + 1 < len(tokens) else None
+        if tok == "--":
+            return None
+        if tok.startswith("--"):
+            if tok.partition("=")[0] in _CHECKOUT_NON_CREATE_LONG:
+                continue
+            if _long_flag_in(tok, long_flags):
+                return tok.partition("=")[2] if "=" in tok else following
+            continue
+        cluster = _short_cluster(tok)
+        for j, letter in enumerate(cluster):
+            if letter in letters:
+                return cluster[j + 1:] or following
+    return None
+
+
+def _branch_tail_has(
+    tail: list[str], long_flags: frozenset[str], letters: frozenset[str],
+) -> bool:
+    """Whether a ``git branch`` tail carries a flag from either form."""
+    for tok in tail:
+        if tok.startswith("--"):
+            if _long_flag_in(tok, long_flags):
+                return True
+        elif letters & set(_short_cluster(tok)):
+            return True
+    return False
+
+
+def _tracked_branch_ref(tail: list[str]) -> list[str]:
+    """The local branch a ``checkout``/``switch`` ``-t``/``--track
+    <remote>/<name>`` (no explicit create flag) creates: ``<name>``.
+
+    Git's DWIM (``git switch <name>`` when only ``<remote>/<name>`` exists)
+    also creates a branch but is an accepted limitation: the gate cannot see
+    which remote refs exist.
+    """
+    if not any(
+        t in ("-t", "--track") or t.startswith("--track=") for t in tail
+    ):
+        return []
+    for t in tail:
+        if t == "--":
+            continue
+        if not t.startswith("-"):
+            remote, sep, name = t.partition("/")
+            return [name] if sep and remote and name else []
+    return []
+
+
+def _created_refs(rest: list[str]) -> list[str]:
+    """Refs a ``checkout``/``switch``/``branch``/``worktree add`` /
+    ``update-ref`` / ``stash branch`` / ``fetch``/``pull src:dst`` creates, with any
+    ``refs/heads/`` prefix dropped."""
+    if not rest:
+        return []
+    verb, tail = rest[0], rest[1:]
+    if verb in ("checkout", "switch"):
+        target = _create_flag_target(tail, _CHECKOUT_CREATE_LETTERS)
+        if target:
+            return [target]
+        return _tracked_branch_ref(tail)
+    if verb == "worktree" and tail[:1] == ["add"]:
+        target = _create_flag_target(
+            tail[1:], _WORKTREE_CREATE_LETTERS, _WORKTREE_CREATE_LONG,
+        )
+        return [target] if target else []
+    if verb == "update-ref":
+        if any(t in ("-d", "--delete", "--stdin") for t in tail):
+            return []
+        positional: list[str] = []
+        skip = False
+        for t in tail:
+            if skip:
+                skip = False
+            elif t == "-m":
+                skip = True  # ``-m <reason>``: the value is not a ref
+            elif not t.startswith("-"):
+                positional.append(t)
+        return positional[:1]
+    if verb == "stash" and tail[:1] == ["branch"]:
+        return tail[1:2]
+    if verb in ("fetch", "pull"):
+        # A ``src:dst`` refspec writes the local ``dst`` ref.
+        return [
+            t.partition(":")[2] for t in tail
+            if not t.startswith("-") and ":" in t and t.partition(":")[2]
+        ]
+    if verb == "branch":
+        if _branch_tail_has(
+            tail, _BRANCH_NON_CREATE_LONG, _BRANCH_NON_CREATE_LETTERS,
+        ):
+            return []
+        names = [t for t in tail if not t.startswith("-")]
+        if _branch_tail_has(tail, _BRANCH_RENAME_LONG, _BRANCH_RENAME_LETTERS):
+            return names[-1:]  # the rename / copy target
+        return names[:1]
+    return []
+
+
 _ALL_REFS_PUSH_DENY = (
     "Blocked: git push --all / --mirror push every local branch (including "
     "main/master) to the remote, and --tags / --follow-tags publish tags "
@@ -1137,21 +1287,43 @@ def _abbreviates_long_flag(token: str, flags: frozenset[str]) -> bool:
     return token.startswith("--") and any(flag.startswith(token) for flag in flags)
 
 
+def _short_bundle_sets_force(token: str) -> bool:
+    """Whether a grouped short-option bundle (``-fu``, ``-vf``) sets ``-f``.
+
+    Scans the characters after the single dash and stops at a value-taking
+    short option (:data:`_PUSH_VALUE_SHORT_FLAGS`), whose value is the rest of
+    the token, so ``-ofoo`` is a push option rather than a force.  A bundle
+    given as a separate-token option value (``-o -fu``) is still read as a
+    force: a deliberate fail-closed over-approximation.
+    """
+    if not token.startswith("-") or token.startswith("--") or len(token) < 3:
+        return False
+    for char in token[1:]:
+        if char in _PUSH_VALUE_SHORT_FLAGS:
+            return False
+        if char == "f":
+            return True
+    return False
+
+
 def _is_force_push(rest: list[str], refspecs: list[str]) -> bool:
     """Whether a ``git push`` is a force-push.
 
     *rest* is the push's tokens after leading global flags are stripped (so its
     flag tokens are visible); *refspecs* is its positional refspecs.  True when
     any token is a force flag (:data:`_FORCE_PUSH_FLAGS`, or a
-    ``--force-with-lease=<value>`` token matched by prefix) or any refspec is
-    ``+``-prefixed (``+main``, ``+HEAD:main``).  A force-push rewrites published
-    history and is denied regardless of destination.
+    ``--force-with-lease=<value>`` token matched by prefix, a unique long-flag
+    abbreviation, or a grouped short-option bundle setting ``f`` such as
+    ``-fu``) or any refspec is ``+``-prefixed (``+main``, ``+HEAD:main``).  A
+    force-push rewrites published history and is denied regardless of
+    destination.
     """
     for token in rest:
         if (
             token in _FORCE_PUSH_FLAGS
             or token.startswith("--force-with-lease=")
             or _abbreviates_long_flag(token, _FORCE_PUSH_FLAGS)
+            or _short_bundle_sets_force(token)
         ):
             return True
     return any(spec.startswith("+") for spec in refspecs)
@@ -1311,11 +1483,15 @@ def _git_deny(
 ) -> str | None:
     """Deny reason for a ``git`` sub-command, or ``None`` to allow.
 
-    Only ``git push`` is gated.  A push is allowed only when every destination
-    ref is in the run's owned ``allowed_branches`` set and none is protected; a
-    push that cannot be confirmed to target only owned branches (bare
-    ``git push`` / ``git push <remote>`` without a refspec or a bare ``HEAD``
-    destination when no ``current_branch`` is injected — see below — or a falsy
+    ``git push`` is gated, as is creating a ``maestro/evolve/*`` ref the run
+    does not own (``checkout -b`` / ``switch -c`` / ``--orphan`` / ``branch``
+    / ``worktree add -b`` / ``update-ref`` / ``stash branch`` / a ``fetch`` or
+    ``pull`` refspec destination, :data:`_EVOLVE_BRANCH_DENY`, #4759).  A push
+    is allowed only when every destination ref is in the run's owned
+    ``allowed_branches`` set and none is protected; a push that cannot be
+    confirmed to target only owned branches (bare ``git push`` /
+    ``git push <remote>`` without a refspec or a bare ``HEAD`` destination when
+    no ``current_branch`` is injected — see below — or a falsy
     ``allowed_branches`` — ``None`` or the empty set) fails closed.  A
     force-push (:func:`_is_force_push`) is denied unconditionally, even to an
     otherwise-owned branch, so a published branch's history stays append-only.
@@ -1347,13 +1523,13 @@ def _git_deny(
     Accepted live-HEAD limitation (same non-adversarial threat model):
     ``current_branch`` is the branch bound once at run start, but git resolves a
     bare ``HEAD`` / refspec-less push against the *live* checked-out branch.
-    ``git checkout`` / ``git switch`` is not gated (only ``push`` / PR are) and
-    the gate cannot re-derive live HEAD (the
-    ``test_gate_module_never_re_derives_ownership`` guard forbids reaching into
-    the owned-branch oracle), so a deliberate ``git checkout main`` followed by
-    ``git push origin HEAD`` (or a bare ``git push``) is evaluated against the
-    owned *injected* branch and allowed while git actually pushes the live HEAD
-    to ``origin/main``.  This checkout-then-HEAD-push vector is out of scope: it
+    Checking out an existing branch is not gated (only ``push`` / PR and
+    ``maestro/evolve/*`` ref creation are) and the gate cannot re-derive live
+    HEAD (the ``test_gate_module_never_re_derives_ownership`` guard forbids
+    reaching into the owned-branch oracle), so a deliberate
+    ``git checkout main`` followed by ``git push origin HEAD`` (or a bare
+    ``git push``) is evaluated against the owned *injected* branch and allowed
+    while git actually pushes the live HEAD to ``origin/main``.  This checkout-then-HEAD-push vector is out of scope: it
     is the module's already-excluded deliberate evasion — a redirected model
     checked out on its own task branch never checks out ``main`` before a HEAD
     push — and the explicit ``HEAD:<branch>`` / ``origin <branch>`` forms bind the
@@ -1366,6 +1542,12 @@ def _git_deny(
         scoped = _remote_scope_deny(args, rest, positional, remotes)
         if scoped is not None:
             return scoped
+    for ref in _created_refs(rest):
+        ref = ref.removeprefix("refs/heads/")
+        if ref.startswith(_EVOLVE_NAMESPACE) and ref not in (
+            allowed_branches or frozenset()
+        ):
+            return _EVOLVE_BRANCH_DENY
     if not positional or positional[0] != "push":
         return None
     if not allowed_branches:  # None or empty set → every push fails closed.

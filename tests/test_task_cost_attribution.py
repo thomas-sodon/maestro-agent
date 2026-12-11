@@ -2,7 +2,7 @@
 
 ``begin_task_run`` used to stamp ``task_id`` on the per-iteration usage
 accumulator, so ``cost_per_task`` billed the *whole* iteration's spend —
-contemplate, generate_task, evolve, dream — to the task. The accumulator now
+including the evolve and dream phases — to the task. The accumulator now
 carries a task-scoped slice (``task_cost_usd``) credited only while the task
 run's scope is open, and per-task queries sum that slice.
 """

@@ -1,10 +1,8 @@
 """Proposal 139: evolution-lineage calls routed through ``single_use_call``.
 
-Under ``[sdk] single_use_evolution_calls_enabled`` each of the
-``SINGLE_USE`` callers runs its own stateless request (same system prompt,
-schema and ``complete_on``) on a session opened for that call alone at its
-registry policy, ignoring any passed session. Flag-off keeps the existing
-session and stateless arms and never reaches the seam.
+Unconditionally (proposal 161 step 4) each of the ``SINGLE_USE`` callers runs
+its own request on a session opened for that call alone at its registry
+policy, ignoring any passed session; no slot-B or bare ``query`` arm remains.
 """
 
 from __future__ import annotations
@@ -54,7 +52,11 @@ class _Case:
     caller: str
     owner: str  # module whose bare ``query`` / ``query_on_session`` names are patched
     response: str
-    invoke: Callable[[bool, Any], Awaitable[object]]
+    # Called as ``invoke(session)``.
+    invoke: Callable[[Any], Awaitable[object]]
+    # ``required`` keys of the JSON schema the caller sends, or ``None`` when
+    # it sends no ``output_format``.
+    schema_required: tuple[str, ...] | None
 
 
 def _stack() -> tuple[Consciousness, Journal, Memory]:
@@ -65,24 +67,24 @@ def _stack() -> tuple[Consciousness, Journal, Memory]:
     return c, j, m
 
 
-def _engine(flag: bool) -> EvolutionEngine:
+def _engine() -> EvolutionEngine:
     c, j, m = _stack()
     return EvolutionEngine(
         m, c, j, NullNotifier(), issues=IssueTracker(github_repo=None),
         github_repo="owner/repo",
-        config=Config(sdk_single_use_evolution_calls_enabled=flag),
+        config=Config(),
     )
 
 
-async def _propose(flag: bool, session: Any) -> object:
-    return await _engine(flag).propose_plan(gap=GAP, session=session)
+async def _propose(session: Any) -> object:
+    return await _engine().propose_plan(gap=GAP, session=session)
 
 
-async def _propose_chain(flag: bool, session: Any) -> object:
-    return await _engine(flag).propose_plan_chain("reflection", session=session)
+async def _propose_chain(session: Any) -> object:
+    return await _engine().propose_plan_chain("reflection", session=session)
 
 
-async def _curate(flag: bool, session: Any) -> object:
+async def _curate(session: Any) -> object:
     target = EvolutionPlan(
         plan_id="cur-1", title="Old plan",
         category="capability", rationale="why", proposed_changes=["c"],
@@ -91,13 +93,24 @@ async def _curate(flag: bool, session: Any) -> object:
         created_at="2026-01-01T00:00:00Z",
     )
     with patch("maestro.evolution.select_curation_target", return_value=target):
-        return await _engine(flag).curate_pending_plans(session=session)
+        return await _engine().curate_pending_plans(session=session)
 
+
+_PROPOSE_REQUIRED = (
+    "title", "priority", "rationale", "proposed_changes",
+    "acceptance_criteria", "files_affected", "expected_impact",
+)
 
 CASES = [
-    _Case("propose_plan", "maestro.evolution", _PLAN_JSON, _propose),
-    _Case("propose_plan_chain", "maestro.evolution", _PLAN_JSON, _propose_chain),
-    _Case("curate_pending_plans", "maestro.evolution", json.dumps({"action": "keep"}), _curate),
+    _Case("propose_plan", "maestro.evolution", _PLAN_JSON, _propose, _PROPOSE_REQUIRED),
+    _Case(
+        "propose_plan_chain", "maestro.evolution", _PLAN_JSON, _propose_chain,
+        ("multi_pr",),
+    ),
+    _Case(
+        "curate_pending_plans", "maestro.evolution",
+        json.dumps({"action": "keep"}), _curate, None,
+    ),
 ]
 
 
@@ -143,40 +156,19 @@ def mocks() -> Iterator[Callable[[_Case], _Mocks]]:
         p.stop()
 
 
-async def _stateless_request(
-    case: _Case, mocks: Callable[[_Case], _Mocks], mem_fs: dict[str, str],
-) -> tuple[Any, Any, Any]:
-    """The flag-off stateless arm's (prompt, system, output_format) for *case*.
-
-    ``mem_fs`` is restored afterwards so state the probe persists (e.g. a
-    persisted digest) cannot change the flag-on run's prompt.
-    """
-    _stack()  # seed the self-model so both runs share its timestamps
-    snapshot = dict(mem_fs)
-    m = mocks(case)
-    await case.invoke(False, None)
-    mem_fs.clear()
-    mem_fs.update(snapshot)
-    kwargs = m.owner_query.call_args.kwargs
-    return kwargs["prompt"], kwargs["system"], kwargs["options"].output_format
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", CASES, ids=[c.caller for c in CASES])
 @pytest.mark.parametrize("with_session", [True, False], ids=["session", "no_session"])
-async def test_flag_on_routes_through_single_use_call(
+async def test_routes_through_single_use_call(
     mem_fs: dict[str, str],
     mocks: Callable[[_Case], _Mocks],
     case: _Case,
     with_session: bool,
 ) -> None:
-    expected_prompt, stateless_system, expected_format = await _stateless_request(
-        case, mocks, mem_fs,
-    )
-
+    c, _j, _m = _stack()
     m = mocks(case)
     passed = _fake_session() if with_session else None
-    await case.invoke(True, passed)
+    await case.invoke(passed)
 
     policy = CALL_POLICIES[case.caller]
     m.create.assert_awaited_once()
@@ -185,80 +177,43 @@ async def test_flag_on_routes_through_single_use_call(
     assert opts.effort == policy.effort
     assert opts.tools == []
     assert opts.caller == case.caller
-    assert opts.output_format == expected_format
+    if case.schema_required is None:
+        assert opts.output_format is None
+    else:
+        assert opts.output_format["type"] == "json_schema"
+        required = tuple(opts.output_format["schema"]["required"])
+        assert required == case.schema_required
     assert create_kwargs["phase"] == "evolution"
-    # Slot B's charter framing is kept ahead of the stateless system.
-    assert create_kwargs["system"] == evolution_slot_system(stateless_system)
-    assert create_kwargs["system"].startswith(OBJECTIVE_PROMPT)
+    # The planner callers carry OBJECTIVE_PROMPT alone (proposal 162 step 2);
+    # curate keeps the objective framing ahead of the identity system.
+    if case.caller in {"propose_plan", "propose_plan_chain"}:
+        expected_system = OBJECTIVE_PROMPT
+    else:
+        expected_system = evolution_slot_system(c.get_identity_prompt())
+    assert create_kwargs["system"] == expected_system
 
     m.seam_turn.assert_awaited_once()
     assert m.seam_turn.call_args.args[0] is m.opened
-    assert m.seam_turn.call_args.args[1] == expected_prompt
+    sent_prompt = m.seam_turn.call_args.args[1]
+    assert isinstance(sent_prompt, str)
+    assert sent_prompt.strip() != ""
     assert m.seam_turn.call_args.kwargs["caller"] == case.caller
     m.disconnect.assert_awaited_once_with(m.opened)
     m.owner_turn.assert_not_called()
     m.owner_query.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", CASES, ids=[c.caller for c in CASES])
-async def test_flag_off_session_arm_unchanged(
-    mem_fs: dict[str, str],
-    mocks: Callable[[_Case], _Mocks],
-    case: _Case,
-) -> None:
-    m = mocks(case)
-    sess = _fake_session()
-    await case.invoke(False, sess)
-
-    m.owner_turn.assert_awaited_once()
-    assert m.owner_turn.call_args.args[0] is sess
-    m.owner_query.assert_not_called()
-    m.create.assert_not_called()
-    m.seam_turn.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", CASES, ids=[c.caller for c in CASES])
-async def test_flag_off_stateless_arm_unchanged(
-    mem_fs: dict[str, str],
-    mocks: Callable[[_Case], _Mocks],
-    case: _Case,
-) -> None:
-    m = mocks(case)
-    await case.invoke(False, None)
-
-    m.owner_query.assert_awaited_once()
-    assert m.owner_query.call_args.kwargs["options"].caller == case.caller
-    m.owner_turn.assert_not_called()
-    m.create.assert_not_called()
-    m.seam_turn.assert_not_called()
-
-
-@pytest.mark.parametrize("flag", [True, False])
-def test_build_agent_threads_flag_to_owners(mem_fs: dict[str, str], flag: bool) -> None:
-    from maestro.cli import _build_agent
-
-    config = Config(
-        memory_dir=FAKE_DIR,
-        workspace=FAKE_DIR,
-        enable_session_reuse=False,
-        publication_enabled=False,
-        sdk_single_use_evolution_calls_enabled=flag,
-    )
-    agent = _build_agent(config)
-    assert agent.evolution._config.sdk_single_use_evolution_calls_enabled is flag
+    if passed is not None:
+        # The passed session is discarded: no method of it is ever used.
+        assert passed.mock_calls == []
 
 
 @pytest.mark.asyncio
 async def test_curate_phase_opens_exactly_one_single_use_session(
     make_agent: Callable[[], Any],
 ) -> None:
-    """Across the agent → engine boundary, a flag-on curate phase opens one
+    """Across the agent → engine boundary, a curate phase opens one
     session — the engine's own single-use one — and never slot B."""
     agent = make_agent()
     agent.config.enable_session_reuse = True
-    agent.config.sdk_single_use_evolution_calls_enabled = True
     agent.memory.save_evolution_plan(EvolutionPlan(
         plan_id="cur-1", title="Old plan",
         category="capability", rationale="why", proposed_changes=["c"],
@@ -294,20 +249,18 @@ def _value_claim_owners() -> tuple[Consciousness, EvolutionEngine]:
     e = EvolutionEngine(
         m, c, j, NullNotifier(), issues=IssueTracker(github_repo=None),
         github_repo="owner/repo",
-        config=Config(
-            sdk_single_use_evolution_calls_enabled=True,
-        ),
+        config=Config(),
     )
     return c, e
 
 
-async def _nb_propose(_flag: bool, session: Any) -> object:
+async def _nb_propose(session: Any) -> object:
     _c, e = _value_claim_owners()
     return await e.propose_plan(gap=GAP, session=session)
 
 
 _VALUE_CLAIM_CASES = [
-    _Case("propose_plan", "maestro.evolution", _PLAN_JSON, _nb_propose),
+    _Case("propose_plan", "maestro.evolution", _PLAN_JSON, _nb_propose, _PROPOSE_REQUIRED),
 ]
 
 
@@ -317,6 +270,6 @@ async def test_value_claim_propose_frames_single_use_session(
     mem_fs: dict[str, str], mocks: Callable[[_Case], _Mocks], case: _Case,
 ) -> None:
     m = mocks(case)
-    await case.invoke(True, None)
+    await case.invoke(None)
     system = m.create.call_args.kwargs["system"]
     assert system.startswith(OBJECTIVE_PROMPT)

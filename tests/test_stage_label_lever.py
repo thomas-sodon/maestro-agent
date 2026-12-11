@@ -16,84 +16,41 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from maestro.config import Config
-from maestro.consciousness import Consciousness, _model_dict_for_prompt
+from maestro.consciousness import (
+    Consciousness,
+)
 from maestro.evolution import EvolutionEngine
 from maestro.inproc_mcp import InprocTool
 from maestro.issues import IssueTracker
 from maestro.journal import Journal
 from maestro.loop.pr_remediation import _compose_pr_remediation_prompt
-from maestro.memory import EvolutionPlan, Memory
+from maestro.memory import EvolutionPlan, Memory, compute_plan_content_hash
 from maestro.notifications.base import NullNotifier
+from maestro.plan_feedback import truncate_hash_prefix
 from maestro.plan_review_message import compose_review_message
-from maestro.prompts.defaults import select_task_generation_prompt
-from maestro.sdk import QueryResult
+from maestro.prompts.defaults import IDENTITY_SLAB
 from maestro.tools import journal_tools
-from maestro.work_target import WorkFraming
 from tests.structural_guards import RETIRED_CONCEPTS
 
 _DIR = Path("/fake/stage_label_lever")
 _RUNGS = next(c for c in RETIRED_CONCEPTS if c.name == "evolutionary_stage").literals
 
-_IDENTITY_GOLDEN = (
-    "Maestro | self-sustaining agent | "
-    "alive_since=2026-01-01T00:00:00+00:00\n"
-    "Identity: I am a self-evolving agent\n"
-    "Capabilities: coding\n"
-    "Values: growth\n"
-    "Evolutions: 3\n"
-    "Limitations: no memory\n"
-    "Questions: why?\n"
-    "Architecture/prompts/constraints are mutable code — propose changes via evolution."
-)
-
-_PROJECTION_GOLDEN = """{
-  "identity_statements": [
-    "I am a self-evolving agent"
-  ],
-  "capabilities_known": [
-    "coding"
-  ],
-  "limitations_known": [
-    "no memory"
-  ],
-  "values": [
-    "growth"
-  ],
-  "open_questions": [
-    "why?"
-  ],
-  "next_task_directive": null,
-  "evolution_count": 3,
-  "surprise_count": 0,
-  "awakened_at": "2026-01-01T00:00:00+00:00"
-}"""
-
-_FORMAT_VALUES = {
-    "open_questions": "Q",
-    "recent_tasks": "T",
-    "next_task_directive": "D",
-    "task_shape_summary": "S",
-    "queue_snapshot": "QS",
-    "free_slots": 2,
-    "target_repo": "o/r",
-}
+_IDENTITY_GOLDEN = IDENTITY_SLAB
 
 
 def _consciousness() -> Consciousness:
     c = Consciousness(_DIR)
     model = c.load_self_model()
-    model.awakened_at = "2026-01-01T00:00:00+00:00"
     model.identity_statements = ["I am a self-evolving agent"]
     model.capabilities_known = ["coding"]
     model.limitations_known = ["no memory"]
     model.values = ["growth"]
     model.open_questions = ["why?"]
-    model.evolution_count = 3
     c.save_self_model(model)
     return c
 
@@ -104,47 +61,10 @@ def _assert_no_rung(text: str) -> None:
     assert "evolutionary stage" not in text.lower()
 
 
-def _curation(framing: WorkFraming) -> str:
-    return select_task_generation_prompt(framing).format(**_FORMAT_VALUES)
-
-
 def test_identity_prompt_matches_golden(mem_fs: dict[str, str]) -> None:
     prompt = _consciousness().get_identity_prompt()
     assert prompt == _IDENTITY_GOLDEN
     _assert_no_rung(prompt)
-
-
-def test_projection_matches_golden(mem_fs: dict[str, str]) -> None:
-    model = _consciousness().load_self_model()
-    data = _model_dict_for_prompt(model)
-    assert json.dumps(data, indent=2) == _PROJECTION_GOLDEN
-    assert "stage" not in data
-
-
-@pytest.mark.asyncio
-async def test_update_self_model_prompt_names_no_stage(mem_fs: dict[str, str]) -> None:
-    prompts: list[str] = []
-
-    async def _capture(*_args: object, **kwargs: object) -> QueryResult:
-        prompts.append(str(kwargs["prompt"]))
-        return QueryResult(response="{}")
-
-    c = _consciousness()
-    with patch("maestro.consciousness.query", AsyncMock(side_effect=_capture)):
-        await c.update_self_model("reflection")
-    (prompt,) = prompts
-    assert '"stage"' not in prompt
-    assert "current_purpose_hypothesis" not in prompt
-
-
-@pytest.mark.parametrize("framing", ["self_evolution", "external_delivery"])
-def test_curation_names_no_stage_or_purpose(framing: WorkFraming) -> None:
-    rendered = _curation(framing)
-    _assert_no_rung(rendered)
-    assert "purpose hypothesis" not in rendered.lower()
-    assert "\n\n\n" not in rendered
-    assert "them unless you have a real reason.\n\nYour open questions:" in rendered
-    assert "Your open questions:\nQ\n\nRecent task history:\nT" in rendered
 
 
 _JOURNAL_ROWS = [
@@ -160,12 +80,6 @@ _JOURNAL_ROWS = [
     },
 ]
 
-_NARRATIVE_GOLDEN = (
-    "[2026-01-01T00:00:00+00:00 | reflection]\nfirst"
-    "\n\n---\n\n"
-    "[2026-01-02T00:00:00+00:00 | realization]\nsecond"
-)
-
 
 def _journal(mem_fs: dict[str, str]) -> Journal:
     mem_fs[str(_DIR / "journal.jsonl")] = "".join(
@@ -179,13 +93,6 @@ async def _journal_tool_text(
 ) -> str:
     handler = next(t for t in tools if t.name == name).handler
     return json.dumps(await handler(args))
-
-
-def test_narrative_matches_golden(mem_fs: dict[str, str]) -> None:
-    journal = _journal(mem_fs)
-    for narrative in (journal.get_recent_narrative(), journal.get_full_narrative()):
-        _assert_no_rung(narrative)
-        assert narrative == _NARRATIVE_GOLDEN
 
 
 @pytest.mark.asyncio
@@ -205,7 +112,7 @@ async def test_mcp_serve_registry_journal_names_no_stage(mem_fs: dict[str, str])
     from maestro.cli import _build_mcp_serve_registry
 
     _journal(mem_fs)
-    config = Config(memory_dir=_DIR, workspace=_DIR, publication_enabled=False)
+    config = Config(memory_dir=_DIR, workspace=_DIR)
     registry = _build_mcp_serve_registry(config)
     tools = [t for server in registry.values() for t in server]
     reply = await _journal_tool_text(tools, "read_journal", {})
@@ -238,8 +145,10 @@ def _plan() -> EvolutionPlan:
     )
 
 
+_REVIEW_HASH_PREFIX = truncate_hash_prefix(compute_plan_content_hash(_plan()))
+
 _REVIEW_GOLDEN = (
-    "New Evolution Plan [plan abc123@]: Test evolution\n"
+    f"New Evolution Plan [plan abc123@{_REVIEW_HASH_PREFIX}]: Test evolution\n"
     "Category: capability | Priority: capability\n"
     "Rationale: For testing\n"
     "Impact: Improvement\n\n"
@@ -262,6 +171,7 @@ def _engine(mem_fs: dict[str, str]) -> tuple[EvolutionEngine, MagicMock]:
     memory = Memory(_DIR)
     vcs = MagicMock()
     vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
     vcs.get_current_branch.return_value = "main"
     host = MagicMock()
     host.create_pr.return_value = "https://example/pr/1"

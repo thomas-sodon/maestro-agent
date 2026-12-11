@@ -18,7 +18,7 @@ from tests.component.sdk_mock import SDKMock
 
 
 @pytest.mark.asyncio
-async def test_learn_from_rejection_journals_and_updates_model(memory_dir, config):
+async def test_learn_from_rejection_journals_and_records(memory_dir, config):
     write_self_model(memory_dir,
                      identity_statements=["I am Maestro"],
                      capabilities_known=["code generation"],
@@ -40,22 +40,15 @@ async def test_learn_from_rejection_journals_and_updates_model(memory_dir, confi
     assert plan is not None
 
     sdk = SDKMock()
-    # Order matches the call sequence inside learn_from_rejection():
-    #   1. maestro.evolution.query — rejection classifier (low effort).
-    #   2. maestro.consciousness.query — update_self_model.
-    sdk.then(
-        "scope_too_large",
-        json.dumps({
-            "identity_statements": ["I am Maestro"],
-            "capabilities_known": ["code generation"],
-            "limitations_known": [
-                "sometimes overambitious", "teleportation is impossible",
-            ],
-        }),
-    )
-    with sdk.patch("maestro.consciousness", "maestro.evolution", "maestro.evolution_quality"):
+    # learn_from_rejection() makes one call: the rejection classifier. No
+    # self-model update follows (proposal 169 Step 8).
+    sdk.then("scope_too_large")
+    self_model_before = (memory_dir / "self_model.json").read_bytes()
+    with sdk.patch("maestro.evolution", "maestro.evolution_quality"):
         await evolution.learn_from_rejection(plan, "Too ambitious")
     sdk.assert_all_consumed()
+    assert sdk.call_count == 1
+    assert (memory_dir / "self_model.json").read_bytes() == self_model_before
 
     entries = [json.loads(line) for line in
                (memory_dir / "events.jsonl").read_text().strip().splitlines()]

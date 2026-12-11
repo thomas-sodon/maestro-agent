@@ -3,12 +3,15 @@
 | Field | Value |
 |-------|-------|
 | **Impact** | MEDIUM |
-| **Status** | shipped |
+| **Status** | superseded |
+| **Superseded by** | [169](169-retirements-w-r.md) — r2 #4739 deleted rule 16, `measure_reality_refutation` and `deliver_reality_refutation`; r5 #4744 deleted `_REALITY_GROUNDED_RULES` |
 | **Affects** | `maestro/audit_checks.py`, `maestro/agent.py`, `maestro/escalation_bridge.py`, `maestro/config.py`, `maestro/toml_config.py`, `maestro.toml`, `CLAUDE.md`, tests |
 | **Depends on** | none |
 | **Derived from** | The merge-truth grounding layer (`MERGE_TRUTH_FIRST_PREAMBLE`, `_git_pr_merged_default`, `is_branch_merged_into_main`) and the audit-stall actuator (`compute_audit_stall_counts`, `[audit] stall_block_enabled`); an epistemic audit of which Maestro beliefs are reality-grounded vs. self-report-only |
 
 ## Description
+
+> **Superseded by [169](169-retirements-w-r.md).** r2 #4739 deleted rule 16, `measure_reality_refutation` and `deliver_reality_refutation`; r5 #4744 deleted `_REALITY_GROUNDED_RULES`. The file is retained for history; do not implement its remaining steps.
 
 > Status updated to shipped on 2026-06-22 by /update-proposals — see [README.md](../README.md#shipped) for the landing record.
 

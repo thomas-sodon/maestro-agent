@@ -144,7 +144,6 @@ async def resolve_task_plan(
         steps = await agent.planner.decompose(
             goal, identity_context, context, session=run_session,
             require_claude_md_update=agent.config.require_claude_md_update,
-            workspace_moment=agent._broadcast_moment_prefix("task_execution"),
         )
         errors = []
         all_output = []

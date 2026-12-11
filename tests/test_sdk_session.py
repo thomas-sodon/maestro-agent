@@ -18,6 +18,7 @@ from claude_agent_sdk.types import (
     TextBlock,
 )
 
+from maestro import sdk as sdk_mod
 from maestro.sdk import (
     ErrorCategory,
     QueryOptions,
@@ -35,6 +36,7 @@ from maestro.sdk import (
     is_warning_hold_active,
     query,
 )
+from tests.support.seam_tags import SEAM_CALLER, tag_session
 from tests.test_sdk import (
     _result_msg,
 )
@@ -187,7 +189,7 @@ class TestCreateSession:
         mock_client.connect = AsyncMock()
 
         with patch("maestro.sdk.ClaudeSDKClient", return_value=mock_client):
-            client = await create_session("hello", system="You are helpful")
+            client = await create_session("hello", system="You are helpful", options=QueryOptions(caller=SEAM_CALLER))
 
         assert client is mock_client
         mock_client.connect.assert_awaited_once_with("hello")
@@ -225,7 +227,7 @@ class TestCreateSession:
         mock_client.connect = AsyncMock()
 
         with patch("maestro.sdk.ClaudeSDKClient", return_value=mock_client):
-            await create_session("hello", system="You are helpful")
+            await create_session("hello", system="You are helpful", options=QueryOptions(caller=SEAM_CALLER))
 
         # Post-call invariant: the drain inside create_session completed
         # the residual task before client.connect ran. Without the fix
@@ -241,7 +243,7 @@ class TestCreateSession:
         mock_client.connect = AsyncMock()
 
         with patch("maestro.sdk.ClaudeSDKClient", return_value=mock_client):
-            client = await create_session(system="You are helpful")
+            client = await create_session(system="You are helpful", options=QueryOptions(caller=SEAM_CALLER))
 
         assert client is mock_client
         mock_client.connect.assert_awaited_once_with(None)
@@ -259,7 +261,7 @@ class TestCreateSession:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello")
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         assert len(captured_opts) == 1
         assert captured_opts[0].stderr is not None
@@ -278,7 +280,7 @@ class TestCreateSession:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello")
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         stderr_fn = captured_opts[0].stderr
         stderr_fn("test error line")
@@ -306,7 +308,7 @@ class TestCreateSession:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello")
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         stderr_fn = captured_opts[0].stderr
         for i in range(_SESSION_STDERR_MAX_LINES + 50):
@@ -335,7 +337,7 @@ class TestCreateSession:
             await create_session(
                 "hello",
                 system="sys",
-                options=QueryOptions(cwd="/work", caller="test"),
+                options=QueryOptions(cwd="/work", caller=SEAM_CALLER),
             )
 
         assert len(captured_opts) == 1
@@ -356,7 +358,7 @@ class TestCreateSession:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello")
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         assert len(captured_opts) == 1
         assert captured_opts[0].extra_args.get("debug-to-stderr") is None
@@ -380,7 +382,7 @@ class TestCreateSession:
             "maestro.sdk.ClaudeSDKClient", side_effect=lambda **_: mock_client,
         ):
             await create_session(
-                "hello", options=QueryOptions(output_format=schema),
+                "hello", options=QueryOptions(output_format=schema, caller=SEAM_CALLER),
             )
 
         assert mock_client._maestro_output_format == schema
@@ -400,7 +402,7 @@ class TestCreateSession:
         with patch(
             "maestro.sdk.ClaudeSDKClient", side_effect=lambda **_: mock_client,
         ):
-            await create_session("hello", options=QueryOptions(caller="t"))
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         assert mock_client._maestro_output_format is None
 
@@ -420,7 +422,7 @@ class TestCreateSession:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session("hello")
+            await create_session("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         stderr_fn = captured_opts[0].stderr
         with caplog.at_level(logging.DEBUG, logger="maestro"):
@@ -451,7 +453,7 @@ class TestQueryOnSession:
 
         mock_client.receive_messages = receive
 
-        result = await query_on_session(mock_client, "follow up", caller="test")
+        result = await query_on_session(tag_session(mock_client), "follow up", caller=SEAM_CALLER)
         assert result.response == "session reply"
         mock_client.query.assert_awaited_once_with("follow up")
 
@@ -483,7 +485,7 @@ class TestQueryOnSession:
             async def receive_messages(self) -> Any:
                 yield _result_msg("", structured_output=None)
 
-        result = await query_on_session(_FakeSession(), "p", caller="planner")
+        result = await query_on_session(tag_session(_FakeSession()), "p", caller="planner")
         assert result.structured_output is None
         assert result.parse_json() is None
 
@@ -505,7 +507,7 @@ class TestQueryOnSession:
             async def receive_messages(self) -> Any:
                 yield _result_msg("plain reply", structured_output=None)
 
-        result = await query_on_session(_FakeSession(), "p", caller="planner")
+        result = await query_on_session(tag_session(_FakeSession()), "p", caller="planner")
         assert result.response == "plain reply"
         assert result.structured_output is _STRUCTURED_UNSET
 
@@ -536,7 +538,7 @@ class TestQueryOnSession:
 
         result = await asyncio.wait_for(
             query_on_session(
-                mock_client, "follow up", caller="test",
+                tag_session(mock_client), "follow up", caller=SEAM_CALLER,
                 stream_idle_timeout_seconds=0,
             ),
             timeout=2.0,
@@ -557,7 +559,7 @@ class TestQueryOnSession:
 
         mock_client.receive_messages = receive
 
-        result = await query_on_session(mock_client, "test")
+        result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
         assert result.response == "ok"
 
     @pytest.mark.asyncio
@@ -575,14 +577,13 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query_on_session(mock_client, "test", caller="test")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         mock_sleep.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_usage_tracking(self) -> None:
-        from maestro.sdk import query_on_session
 
         mock_client = MagicMock()
         mock_client.query = AsyncMock()
@@ -592,7 +593,8 @@ class TestQueryOnSession:
 
         mock_client.receive_messages = receive
 
-        result = await query_on_session(mock_client, "test", caller="tracker")
+        # The provider impl directly: the caller tag is usage telemetry here.
+        result = await sdk_mod._query_on_session_impl(mock_client, "test", caller="tracker")
         assert result.usage.num_turns == 3
         assert result.usage.total_cost_usd == 0.05
         assert result.usage.caller == "tracker"
@@ -602,7 +604,6 @@ class TestQueryOnSession:
         self, mem_fs: dict[str, str],
     ) -> None:
         import maestro.sdk as sdk_mod
-        from maestro.sdk import query_on_session
 
         sdk_dir = Path("/fake/sdk_session_test")
         sdk_mod.configure_sdk_logging(sdk_dir)
@@ -615,7 +616,7 @@ class TestQueryOnSession:
 
         mock_client.receive_messages = receive
 
-        result = await query_on_session(mock_client, "session prompt", caller="t")
+        result = await sdk_mod._query_on_session_impl(mock_client, "session prompt", caller="t")
         assert result.response == "logged reply"
 
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -644,7 +645,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query_on_session(mock_client, "test", caller="test")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "recovered"
         assert call_count == 2
@@ -661,7 +662,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert exc_info.value.retries_exhausted is True
         assert exc_info.value.retries_attempted == 3
@@ -686,7 +687,7 @@ class TestQueryOnSession:
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR, logger="maestro"), \
              pytest.raises(SDKError):
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert "SDK session query failed after 3 retries" in caplog.text
 
@@ -699,7 +700,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert exc_info.value.retries_exhausted is False
         assert exc_info.value.retries_attempted == 0
@@ -735,7 +736,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test", caller="test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         # The prompt was accepted: raise for resume-in-place, never re-send (#4159).
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
@@ -781,7 +782,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              patch("maestro.sdk.asyncio.current_task", side_effect=fake_current_task):
-            result = await query_on_session(mock_client, "test")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "recovered after cancel"
         assert call_count == 2
@@ -802,7 +803,7 @@ class TestQueryOnSession:
         mock_client.query = AsyncMock(side_effect=cancel_via_task)
 
         with pytest.raises(asyncio.CancelledError):
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
     @pytest.mark.asyncio
     async def test_keyboard_interrupt_propagates(self) -> None:
@@ -812,7 +813,7 @@ class TestQueryOnSession:
         mock_client.query = AsyncMock(side_effect=KeyboardInterrupt())
 
         with pytest.raises(KeyboardInterrupt):
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
     @pytest.mark.asyncio
     async def test_dirty_cancel_counter_drained_on_entry(
@@ -844,7 +845,7 @@ class TestQueryOnSession:
         with patch("maestro.sdk.asyncio.current_task", return_value=fake_task), \
              patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.WARNING, logger="maestro"):
-            result = await query_on_session(mock_client, "test")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         assert fake_task.uncancel.call_count == 2
@@ -872,7 +873,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            result = await query_on_session(mock_client, "test", caller="test")
+            result = await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert result.response == "ok after rate classify"
         assert call_count == 2
@@ -890,7 +891,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
         assert exc_info.value.retries_exhausted is True
@@ -916,7 +917,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
-            result = await query_on_session(mock_client, "throttled", caller="t")
+            result = await query_on_session(tag_session(mock_client), "throttled", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -935,6 +936,7 @@ class TestQueryOnSession:
 
         sdk_dir = Path("/fake/sdk_session_rate_limit_log")
         sdk_mod.configure_sdk_logging(sdk_dir)
+        reset_epoch = int(_time_mod.time()) + 5
 
         call_count = 0
         mock_client = MagicMock()
@@ -949,7 +951,7 @@ class TestQueryOnSession:
             yield RateLimitEvent(
                 rate_limit_info=RateLimitInfo(
                     status="rejected",
-                    resets_at=int(_time_mod.time()) + 5,
+                    resets_at=reset_epoch,
                 ),
                 uuid="u1",
                 session_id="s1",
@@ -960,9 +962,10 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "rate limited", caller="t")
+            await query_on_session(tag_session(mock_client), "rate limited", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT
+        assert exc_info.value.resets_at == reset_epoch
         assert call_count == 1
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert len(written) == 1
@@ -997,7 +1000,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
-            result = await query_on_session(mock_client, "classify", caller="t")
+            result = await query_on_session(tag_session(mock_client), "classify", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -1032,7 +1035,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock):
-            result = await query_on_session(mock_client, "retry prompt", caller="t")
+            result = await query_on_session(tag_session(mock_client), "retry prompt", caller=SEAM_CALLER)
 
         assert result.response == "ok"
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
@@ -1077,7 +1080,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test", caller="t")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         # The prompt was sent exactly once — no in-place re-send.
         assert mock_client.query.await_count == 1
@@ -1128,7 +1131,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test", caller="t")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         # The prompt was sent exactly once — no in-place re-send.
         assert mock_client.query.await_count == 1
@@ -1158,7 +1161,7 @@ class TestQueryOnSession:
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              caplog.at_level(logging.ERROR), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         # Callback-captured stderr is attached to the SDKError.
         assert exc_info.value.stderr is not None
@@ -1184,7 +1187,7 @@ class TestQueryOnSession:
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), \
              pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert exc_info.value.stderr == "byte error output"
 
@@ -1216,7 +1219,7 @@ class TestQueryOnSession:
              caplog.at_level(logging.ERROR, logger="maestro"), \
              pytest.raises(SDKError):
             await query_on_session(
-                mock_client, "test", caller="sess_caller",
+                tag_session(mock_client), "test", caller=SEAM_CALLER,
             )
 
         empty_records = [
@@ -1227,14 +1230,14 @@ class TestQueryOnSession:
         first = empty_records[0]
         assert "session" in first.message
         assert "attempt=1" in first.message
-        assert "caller=sess_caller" in first.message
+        assert f"caller={SEAM_CALLER}" in first.message
         assert "exc_type=RuntimeError" in first.message
         # The session log should contain a matching EMPTY STDERR line.
         written = [k for k in mem_fs if k.startswith(str(sdk_dir))]
         assert written, "Expected a session log file"
         content = mem_fs[written[0]]
         assert "EMPTY STDERR on crash (session" in content
-        assert "caller=sess_caller" in content
+        assert f"caller={SEAM_CALLER}" in content
         assert "exc_type=RuntimeError" in content
 
     @pytest.mark.asyncio
@@ -1256,8 +1259,8 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         result = await query_on_session(
-            mock_client, "follow up",
-            caller="introspect",
+            tag_session(mock_client), "follow up",
+            caller="planner",
             complete_on=lambda _m, buf: len(buf) >= 100,
         )
 
@@ -1285,9 +1288,9 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         result = await query_on_session(
-            mock_client, "x",
+            tag_session(mock_client), "x",
             complete_on=lambda _m, buf: len(buf) >= 50,
-        )
+        caller=SEAM_CALLER)
         assert result.response.startswith("payload")
 
     @pytest.mark.asyncio
@@ -1311,9 +1314,9 @@ class TestQueryOnSession:
         # Real ``asyncio`` primitives: the stream hangs past the full budget.
         with pytest.raises(SDKError) as ei:
             await query_on_session(
-                mock_client, "x",
+                tag_session(mock_client), "x",
                 stream_idle_timeout_seconds=0.1,
-            )
+            caller=SEAM_CALLER)
         assert ei.value.category is ErrorCategory.STREAM_STALL
 
     @pytest.mark.asyncio
@@ -1353,7 +1356,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         result1 = await query_on_session(
-            mock_client, "turn 1", caller="test",
+            tag_session(mock_client), "turn 1", caller=SEAM_CALLER,
             complete_on=lambda _m, buf: len(buf) >= 100,
         )
         # Early-exit fired and interrupt was called.
@@ -1375,7 +1378,7 @@ class TestQueryOnSession:
         shared_buffer.append(_result_msg("turn2-done", session_id="turn2-sess"))
 
         result2 = await query_on_session(
-            mock_client, "turn 2", caller="test",
+            tag_session(mock_client), "turn 2", caller=SEAM_CALLER,
         )
         assert result2.response == "turn2-done"
         assert result2.session_id == "turn2-sess"
@@ -1437,7 +1440,7 @@ class TestQueryOnSession:
 
         with patch("asyncio.wait_for", side_effect=fake_wait_for):
             result = await query_on_session(
-                mock_client, "follow up", caller="test",
+                tag_session(mock_client), "follow up", caller=SEAM_CALLER,
                 complete_on=lambda _m, buf: len(buf) >= 100,
             )
 
@@ -1485,12 +1488,12 @@ class TestQueryOnSession:
         # Should not raise — the drain swallows the exception at debug.
         with caplog.at_level(logging.DEBUG, logger="maestro"):
             result = await query_on_session(
-                mock_client, "follow up", caller="test",
+                tag_session(mock_client), "follow up", caller=SEAM_CALLER,
                 complete_on=lambda _m, buf: len(buf) >= 100,
             )
         assert result.response.startswith("q")
         assert call_index[0] == 2
-        assert "Post-interrupt drain aborted (caller=test)" in caplog.text
+        assert f"Post-interrupt drain aborted (caller={SEAM_CALLER})" in caplog.text
 
     @pytest.mark.asyncio
     async def test_query_on_session_drain_writes_session_log(
@@ -1529,7 +1532,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         await query_on_session(
-            mock_client, "follow up", caller="test",
+            tag_session(mock_client), "follow up", caller=SEAM_CALLER,
             complete_on=lambda _m, buf: len(buf) >= 100,
         )
 
@@ -1579,7 +1582,7 @@ class TestQueryOnSession:
         mock_client.receive_messages = receive
 
         result = await query_on_session(
-            mock_client, "follow up", caller="test",
+            tag_session(mock_client), "follow up", caller=SEAM_CALLER,
             complete_on=lambda _m, buf: len(buf) >= 100,
         )
 
@@ -1869,7 +1872,7 @@ class TestQueryResultSessionId:
             yield _result_msg("done", session_id="ses_abc123")
 
         with patch("maestro.sdk._query", side_effect=gen):
-            result = await query("hello")
+            result = await query("hello", options=QueryOptions(caller=SEAM_CALLER))
 
         assert result.session_id == "ses_abc123"
 
@@ -1888,7 +1891,7 @@ class TestQueryResultSessionId:
 
         mock_client.receive_messages = receive
 
-        await query_on_session(mock_client, "prompt", caller="t")
+        await query_on_session(tag_session(mock_client), "prompt", caller=SEAM_CALLER)
 
         assert mock_client._maestro_last_session_id == "ses_xyz"
 
@@ -1912,7 +1915,7 @@ class TestCreateSessionResume:
             return mock_client
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=capture_client):
-            await create_session(resume_session_id="ses_saved")
+            await create_session(resume_session_id="ses_saved", options=QueryOptions(caller=SEAM_CALLER))
 
         assert captured_opts[0].resume == "ses_saved"
         assert mock_client._maestro_resume_used is True
@@ -1939,7 +1942,7 @@ class TestCreateSessionResume:
         with patch(
             "maestro.sdk.ClaudeSDKClient", side_effect=make_client,
         ):
-            client = await create_session(resume_session_id="ses_stale")
+            client = await create_session(resume_session_id="ses_stale", options=QueryOptions(caller=SEAM_CALLER))
 
         # First attempt used resume, second did not.
         assert connect_attempts == ["ses_stale", None]
@@ -1958,7 +1961,7 @@ class TestCreateSessionResume:
 
         with patch("maestro.sdk.ClaudeSDKClient", side_effect=make_client), \
              pytest.raises(SDKError, match="cli died"):
-            await create_session(resume_session_id=None)
+            await create_session(resume_session_id=None, options=QueryOptions(caller=SEAM_CALLER))
 
 
 # ---------------------------------------------------------------------------
@@ -1991,7 +1994,7 @@ class TestCreateSessionCancelledError:
             patch("maestro.sdk.ClaudeSDKClient", return_value=mock_client),
             pytest.raises(SDKError),
         ):
-            await create_session("hello", system="sys")
+            await create_session("hello", system="sys", options=QueryOptions(caller=SEAM_CALLER))
 
     @pytest.mark.asyncio
     async def test_cancelled_error_on_connect_with_resume_does_not_propagate(
@@ -2023,7 +2026,7 @@ class TestCreateSessionCancelledError:
                 "hello",
                 system="sys",
                 resume_session_id="ses_old",
-            )
+            options=QueryOptions(caller=SEAM_CALLER))
 
     @pytest.mark.asyncio
     async def test_cancelled_error_drains_cancel_state(self) -> None:
@@ -2049,7 +2052,7 @@ class TestCreateSessionCancelledError:
             patch("maestro.sdk.ClaudeSDKClient", return_value=mock_client),
             pytest.raises(SDKError),
         ):
-            await create_session("hello", system="sys")
+            await create_session("hello", system="sys", options=QueryOptions(caller=SEAM_CALLER))
 
         # After the handler runs, the current task must have zero
         # pending cancels — otherwise the next ``await`` would crash.
@@ -2087,7 +2090,7 @@ class TestCreateSessionCancelledError:
             ),
             pytest.raises(SDKError) as excinfo,
         ):
-            await create_session("hello", system="sys")
+            await create_session("hello", system="sys", options=QueryOptions(caller=SEAM_CALLER))
 
         assert excinfo.value.category == ErrorCategory.CLI_CRASH
         assert isinstance(excinfo.value.original, asyncio.CancelledError)
@@ -2152,7 +2155,7 @@ class TestCreateSessionCancelledError:
             ),
             pytest.raises(SDKError) as excinfo,
         ):
-            await create_session("hello", system="sys")
+            await create_session("hello", system="sys", options=QueryOptions(caller=SEAM_CALLER))
 
         assert excinfo.value.category == ErrorCategory.CLI_CRASH
         # The post-cancel drain inside the failing call must have
@@ -2191,7 +2194,7 @@ class TestCreateSessionCancelledError:
             caplog.at_level(logging.WARNING, logger="maestro"),
             pytest.raises(SDKError),
         ):
-            await create_session("hello", system="sys")
+            await create_session("hello", system="sys", options=QueryOptions(caller=SEAM_CALLER))
 
         assert any(
             "pending_athrow_after_drain=2" in record.message
@@ -2223,7 +2226,7 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "test", caller="t")
+            await query_on_session(tag_session(mock_client), "test", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.STALE_SESSION
 
@@ -2248,7 +2251,7 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "t", caller="c")
+            await query_on_session(tag_session(mock_client), "t", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.STALE_SESSION
 
@@ -2268,7 +2271,7 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "t", caller="c")
+            await query_on_session(tag_session(mock_client), "t", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.NETWORK
 
@@ -2286,7 +2289,7 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "t", caller="c")
+            await query_on_session(tag_session(mock_client), "t", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.AUTH
 
@@ -2304,7 +2307,7 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "t", caller="c")
+            await query_on_session(tag_session(mock_client), "t", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.TIMEOUT
 
@@ -2327,7 +2330,7 @@ class TestStaleSessionClassification:
         mock_client.receive_messages = receive_ok
 
         # First turn succeeds — flag should clear.
-        result = await query_on_session(mock_client, "one")
+        result = await query_on_session(tag_session(mock_client), "one", caller=SEAM_CALLER)
         assert result.response == "ok"
         assert mock_client._maestro_resume_used is False
 
@@ -2338,7 +2341,7 @@ class TestStaleSessionClassification:
         )
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "two")
+            await query_on_session(tag_session(mock_client), "two", caller=SEAM_CALLER)
 
         assert exc_info.value.category != ErrorCategory.STALE_SESSION
 
@@ -2355,6 +2358,6 @@ class TestStaleSessionClassification:
         mock_client._maestro_resume_used = True
 
         with patch("maestro.sdk.asyncio.sleep", new_callable=AsyncMock), pytest.raises(SDKError) as exc_info:
-            await query_on_session(mock_client, "t", caller="c")
+            await query_on_session(tag_session(mock_client), "t", caller=SEAM_CALLER)
 
         assert exc_info.value.category == ErrorCategory.RATE_LIMIT

@@ -31,6 +31,7 @@ If `.env` does not exist or the token is empty, stop before the first `gh` call 
 2. Iterate from oldest to newest. **Skip** an issue (recording the skip reason for the final summary) if any of:
    - Lock state is not available from `gh issue list --json`, so it is checked at the per-candidate fetch in **Read and parse the picked issue** below: a locked pick is recorded with skip reason `locked` and iteration resumes at the next-oldest entry.
    - Its labels include `wontfix`, `duplicate`, `question`, `discussion`, or `epic`. These have been triaged into a non-actionable bucket and should not be auto-acted on.
+   - Its labels include any `gap:*` label (`gap:maestro`, …), or its title starts with a fuel owner id (`maestro:gate — …`, `maestro:source_budget:…`, `maestro:toolchain:…`, `capability:…`) → skip reason `gap_fuel`. These issues are Maestro's own evolution fuel: `maestro/evolution_fuel.py` is the sole owner of the `gap:*` labels and their open/close lifecycle, so an operator-side plan or close would race the loop (a human-closed `gap:*` issue reads as an abandoned gap).
    - A plan file already exists at `~/.claude/plans/fix-<NNN>-*.md`. The previous `/backlog` run (or a manual `/bug-fix`) already produced a plan; advancing prevents re-planning the same issue every invocation.
    - An open PR is linked to the issue. Detect via a single `gh pr list --state open --search "#<NNN> in:body" --json number,url,body`, then keep only PRs whose body contains a GitHub closing keyword immediately before the reference — a case-insensitive `\b(close[sd]?|fix(es|ed)?|resolve[sd]?):?\s+#<NNN>\b` match. The leading `\b` keeps the keyword whole (so `discloses #<NNN>` is not read as `closes #<NNN>`); the optional `:?` accepts GitHub's colon-separated form (`Fixes: #<NNN>`); the trailing `\b` bounds the issue number on a non-digit, so triaging `#12` does not match a PR's `Fixes #123` — bare-substring matching of the digits alone is insufficient, matching Trigger A's guard. This covers every closing keyword GitHub recognizes (`close`/`closes`/`closed`, `fix`/`fixes`/`fixed`, `resolve`/`resolves`/`resolved`), not just `Fixes`/`Closes`, and excludes a bare non-closing mention like `see #<NNN>`. Keep the `in:body` field — PR-title keywords are not auto-linked by GitHub. A non-empty filtered result means an implementer is already on it.
 
@@ -155,7 +156,11 @@ After the plan file is written, record it as this folder's most-recent plan so `
       }
     }
 
-Use atomic read-modify-write: read the file (missing → treat as `{}`; malformed JSON → warn, treat as `{}`, do not overwrite silently), set the entry for the current working directory's absolute path to the just-written plan's absolute path plus the current ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` — no fractional seconds, literal `Z`), serialize the full object, write to `~/.claude/last-plan-by-folder.json.tmp.<pid>`, then rename in place. Preserve unrelated keys untouched. This is best-effort: if the write fails (permission denied, disk full, missing parent), warn and proceed — the pointer is an optimization for `/impl`'s auto-pick, never a correctness requirement.
+Record it with the shared helper, which owns the read-modify-write under an `flock` on `~/.claude/last-plan-by-folder.json.lock` (missing file → `{}`; malformed file → copied aside to `.corrupt.<ts>` with a warning, then `{}`; unrelated keys preserved; `.tmp.<pid>` write then `os.replace`; `written_at` in `YYYY-MM-DDTHH:MM:SSZ`):
+
+    scripts/record-plan-pointer.sh "<absolute plan path>" --cwd "<absolute working directory>"
+
+This is best-effort: a non-zero exit (2 bad argument, 1 lock timeout or I/O failure) is a warning, never a stop — the pointer is an optimization for `/impl`'s auto-pick, never a correctness requirement.
 
 ## What to skip
 

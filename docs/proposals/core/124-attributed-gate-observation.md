@@ -124,7 +124,7 @@ feeds rejection learning stops recording diagnoses that were false when written.
 
 ## Production Evidence
 
-Live data at the loop container's bind-mount (`/opt/maestro/data`), read
+Live data at the loop container's bind-mount (`/home/maestro/maestro/data`), read
 read-only. Windows are stated per figure.
 
 **The decisive incident.** `logs/maestro.log`, plan `b8e2da8e4c2a` ("Flip
@@ -182,10 +182,10 @@ was attempted 3 times and demoted 3 times, twice on the very collection error it
 existed to eliminate.
 
 **Cost and yield.** `cost_samples.jsonl`, 2026-08-27 → 2026-09-03 (7 days):
-`implement_plan` $— (n=28) + `self_review` $— (n=29) + `auto_fix`
-$— (n=12) = **$—, 35% of the window's $— total**. Over
-2026-08-20 → 2026-09-03 (14 days) the same three callers total **$— of
-$— (22.5%)**. `version_archive.jsonl` records **zero merges since
+`implement_plan` $123.20 (n=28) + `self_review` $149.04 (n=29) + `auto_fix`
+$72.39 (n=12) = **$344.63, 35% of the window's $978.00 total**. Over
+2026-08-20 → 2026-09-03 (14 days) the same three callers total **$478.38 of
+$2,122.76 (22.5%)**. `version_archive.jsonl` records **zero merges since
 2026-09-01**, and the last three merges before that — 2026-08-29, 2026-08-30,
 2026-09-01 — were "Register the `browser_context_args` pytest marker…",
 "Red-root mypy provisioning-signature carve-out…", and "Put `maestro_sdk/src`
@@ -568,7 +568,7 @@ terminal re-read (only on the `not fixed` path — the post-round terminals
 reuse the read they already hold). Measured full-suite runtime is ~103s
 against a `selfcheck_timeout` of 300s, so a doubled red path fits the existing
 budget; if it does not, the observation records `TIMEOUT` explicitly rather
-than degrading to today's `"could not run"`. Against a measured $— of
+than degrading to today's `"could not run"`. Against a measured $344.63 of
 implement-lineage spend per 7 days producing zero merges, one to three extra
 deterministic runs per red gate is the cheap side of the trade.
 
@@ -583,7 +583,7 @@ regression is caught at the PR, not merged.
 
 **A correct `INHERITED` verdict must not loop.** Declining to demote removes
 `max_implementation_attempts` as the lineage's only terminal, and a base that
-stays red would otherwise re-buy the same ~$— implementation every iteration.
+stays red would otherwise re-buy the same ~$12 implementation every iteration.
 Step 9's hold is bounded on both axes: a plan is not re-attempted while
 `origin/main` still equals the head it was held at, and after
 `max_implementation_attempts` distinct inherited holds it demotes exactly as

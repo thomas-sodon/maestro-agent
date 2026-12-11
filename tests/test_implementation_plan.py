@@ -1,5 +1,5 @@
-"""implement_plan scope gate, scope replan, scope-reject slicing and slice-rollout
-sequencing (``maestro/loop/implementation.py``); split out of
+"""implement_plan scope gate, scope replan and slice-rollout sequencing
+(``maestro/loop/implementation.py``); split out of
 ``tests/test_agent.py``.
 """
 
@@ -20,7 +20,6 @@ from maestro.types import EvolutionProposalStatus, PlanStatus
 from tests.conftest import MockQueryResult
 from tests.test_agent import (
     _OK_REVIEW,
-    _pending_review_plan,
 )
 
 # --- implement_plan scope gate tests ---
@@ -55,19 +54,86 @@ async def test_implement_plan_scope_gate_rejects_uncovered_multi_file(make_agent
 
     # Should NOT call implement — should return early
     implement_mock = AsyncMock()
+    manager = MagicMock()
+    demote_spy = AsyncMock(wraps=agent._demote_plan_to_failed)
+    refusal_spy = MagicMock(
+        wraps=lambda *a, **k: None,
+    )
+    manager.attach_mock(demote_spy, "demote")
+    manager.attach_mock(refusal_spy, "refusal")
+    create_issue_mock = MagicMock()
     with (
         patch.object(agent, "_replan_for_scope", AsyncMock(return_value=None)),
+        patch.object(agent, "_demote_plan_to_failed", demote_spy),
+        patch(
+            "maestro.loop.implementation.journal_plan_refusal", refusal_spy,
+        ),
+        patch.object(agent.evolution, "create_issue", create_issue_mock),
         patch.object(agent.evolution, "implement", implement_mock),
     ):
         await agent.implement_plan("p-scope-gate")
 
     implement_mock.assert_not_called()
-
+    # Criterion 1: routed through _demote_plan_to_failed, not a bare
+    # update_plan_status(plan_id, "failed") write.
+    demote_spy.assert_awaited_once()
+    # Criterion 5: the journal_plan_refusal row is written before the demotion.
+    refusal_spy.assert_called_once()
+    assert [c[0] for c in manager.mock_calls] == ["refusal", "demote"]
+    # Criterion 2 + 3: the pre-demote count is forced to max-1 so the demote's
+    # own +1 lands the stored count exactly at the cap (3), removing the plan
+    # from the retry pool with no "attempt 4/3".
     stored = agent.memory.get_plan("p-scope-gate")
     assert stored is not None
     assert stored.status == "failed"
-    assert stored.failure_count == 1
+    assert stored.failure_count == agent.config.max_implementation_attempts
     assert "scope gate" in (stored.last_failure_reason or "").lower()
+    # Terminal demote opens the GitHub issue.
+    create_issue_mock.assert_called_once()
+    issue_title = create_issue_mock.call_args.args[0]
+    assert "Implementation failed" in issue_title
+
+
+@pytest.mark.asyncio
+async def test_implement_plan_single_code_file_skips_scope_replan(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """The 21d8262993f6 shape (one code file plus its new test) passes the gate."""
+    from maestro.memory import EvolutionPlan
+
+    agent = make_agent()
+    plan = EvolutionPlan(
+        plan_id="p-single-code",
+        title="Single code file",
+        category="capability",
+        rationale="test",
+        proposed_changes=[
+            "modify maestro/dashboard/routes.py::create_router",
+            "create tests/test_dashboard_plan_feedback.py::test_feedback_409_counts_queued_messages",
+        ],
+        files_affected=["maestro/dashboard/routes.py", "tests/test_dashboard_plan_feedback.py"],
+        expected_impact="better",
+        status="approved",
+        created_at="2025-01-01T00:00:00Z",
+    )
+    agent.memory.save_evolution_plan(plan)
+
+    def _stop_past_gate(msg: str, *args: object) -> None:
+        if msg.startswith("Implementing plan"):
+            raise RuntimeError("past the gate")
+
+    replan_mock = AsyncMock(return_value=None)
+    logger_mock = MagicMock()
+    logger_mock.info.side_effect = _stop_past_gate
+    with (
+        patch.object(agent, "_replan_for_scope", replan_mock),
+        patch("maestro.loop.implementation.logger", logger_mock),
+        pytest.raises(RuntimeError, match="past the gate"),
+    ):
+        await agent.implement_plan("p-single-code")
+
+    replan_mock.assert_not_called()
+    stored = agent.memory.get_plan("p-single-code")
+    assert stored is not None
+    assert stored.status == "approved"
 
 
 @pytest.mark.asyncio
@@ -140,7 +206,7 @@ async def test_implement_plan_scope_gate_journal_failure_tolerated(make_agent) -
     stored = agent.memory.get_plan("p-scope-journal-fail")
     assert stored is not None
     assert stored.status == "failed"
-    assert stored.failure_count == 1
+    assert stored.failure_count == agent.config.max_implementation_attempts
 
 
 @pytest.mark.asyncio
@@ -177,7 +243,7 @@ async def test_implement_plan_scope_gate_passes_single_file(make_agent) -> None:
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.evolution, "create_pr", create_pr_mock),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-scope-pass")
 
@@ -198,6 +264,76 @@ async def test_implement_plan_scope_gate_passes_single_file(make_agent) -> None:
     stored = agent.memory.get_plan("p-scope-pass")
     assert stored is not None
     assert stored.status == "approved"
+
+
+@pytest.mark.asyncio
+async def test_implement_plan_reaches_record_own_commit_on_notifier_transport_error(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """A transient ``NotifierTransportError`` in ``create_pr``'s post-PR notify
+    must not escape and short-circuit ``implement_plan``'s post-PR bookkeeping.
+
+    Before the fix (gap #4814) the transport blip escaped ``create_pr`` after the
+    PR was opened and the plan marked ``implemented``, hit the generic handler in
+    ``implement_plan`` and re-raised, so ``record_own_commit`` and the milestone
+    event were skipped. With ``create_pr`` now absorbing the transient
+    best-effort, ``implement_plan`` reaches both.
+    """
+    from maestro.memory import EvolutionPlan
+    from maestro.notifications.base import NotifierTransportError
+
+    agent = make_agent()
+
+    plan = EvolutionPlan(
+        plan_id="p-notify-transport",
+        title="Transport Blip Plan",
+        category="capability",
+        rationale="test",
+        proposed_changes=[
+            "Add function to maestro/planner.py",
+            "Run the test suite",
+        ],
+        files_affected=["maestro/planner.py"],
+        expected_impact="better",
+        status="approved",
+        created_at="2025-01-01T00:00:00Z",
+    )
+    agent.memory.save_evolution_plan(plan)
+
+    # Let the real ``create_pr`` run with a transient notifier failure; mock the
+    # host/vcs seams it touches so no real process or network is used.
+    vcs = MagicMock()
+    vcs.porcelain_status.return_value = ""
+    vcs.commits_ahead_behind.return_value = (0, 0)
+    host = MagicMock()
+    host.create_pr.return_value = "https://github.com/repo/pull/99"
+    notifier = AsyncMock()
+    notifier.notify.side_effect = NotifierTransportError("telegram blip")
+
+    record_own_commit_mock = MagicMock()
+    record_event_spy = MagicMock(wraps=agent.journal.record_event)
+
+    with (
+        patch.object(agent.evolution, "implement", AsyncMock(return_value="base000")),
+        patch.object(agent.evolution, "run_quality_gates", return_value=_OK_REVIEW),
+        patch.object(agent.evolution, "_vcs", vcs),
+        patch.object(agent.evolution, "_host", host),
+        patch.object(agent.evolution, "_notifier", notifier),
+        patch.object(agent.contributions, "get_current_head", return_value="headabc"),
+        patch.object(agent.contributions, "get_new_commits", return_value=[]),
+        patch.object(agent.contributions, "record_own_commit", record_own_commit_mock),
+        patch.object(agent.journal, "record_event", record_event_spy),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
+    ):
+        await agent.implement_plan("p-notify-transport")
+
+    # The post-PR bookkeeping block ran: the evolution head was recorded and the
+    # milestone event written — neither reached had the transport error escaped.
+    record_own_commit_mock.assert_called_once_with("headabc")
+    milestone_calls = [
+        c for c in record_event_spy.call_args_list
+        if c.kwargs.get("entry_type") == "milestone"
+    ]
+    assert len(milestone_calls) == 1
+    notifier.notify.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -241,7 +377,7 @@ async def test_implement_plan_replans_once_when_scope_rejects(make_agent) -> Non
         patch.object(agent.contributions, "get_new_commits", return_value=[]),
         patch.object(agent.evolution, "create_pr", AsyncMock(return_value="https://github.com/repo/pull/1")),
         patch.object(agent.contributions, "record_own_commit", MagicMock()),
-        patch.object(agent.consciousness, "increment_evolution", MagicMock()),
+        patch.object(agent.loop_state, "increment_evolution", MagicMock()),
     ):
         await agent.implement_plan("p-replan-success")
 
@@ -315,8 +451,8 @@ async def test_implement_plan_aborts_when_replan_persist_returns_false(make_agen
 @pytest.mark.asyncio
 async def test_implement_plan_marks_failed_when_replan_output_still_fails_gate(make_agent) -> None:  # type: ignore[no-untyped-def]
     """If ``_replan_for_scope`` returns prose that STILL lacks per-file
-    verification, the plan is demoted to ``failed`` with ``failure_count=1``
-    and the original rejection reason is preserved."""
+    verification, the plan is terminalised to ``failed`` at the attempt cap
+    (the refusal is deterministic) and the rejection reason is preserved."""
     from maestro.memory import EvolutionPlan
 
     agent = make_agent()
@@ -360,7 +496,8 @@ async def test_implement_plan_marks_failed_when_replan_output_still_fails_gate(m
     stored = agent.memory.get_plan("p-replan-bad")
     assert stored is not None
     assert stored.status == "failed"
-    assert stored.failure_count == 1
+    # Terminalised at the cap (deterministic refusal); not re-selectable.
+    assert stored.failure_count == agent.config.max_implementation_attempts
     assert "scope gate" in (stored.last_failure_reason or "").lower()
 
 
@@ -405,14 +542,16 @@ async def test_implement_plan_marks_failed_when_replan_returns_none(make_agent) 
     stored = agent.memory.get_plan("p-replan-none")
     assert stored is not None
     assert stored.status == "failed"
-    assert stored.failure_count == 1
+    assert stored.failure_count == agent.config.max_implementation_attempts
 
 
 @pytest.mark.asyncio
 async def test_implement_plan_does_not_replan_on_retry(make_agent) -> None:  # type: ignore[no-untyped-def]
     """Replan happens at most once per plan lifetime — once
-    ``failure_count >= 1``, the gate-rejection path skips the LLM call
-    and goes straight to the failure path."""
+    ``failure_count >= 1``, the gate-rejection path skips the LLM call and
+    terminalises the plan at the cap so ``_implement_approved_plans`` never
+    re-selects it, paying no second ``_bind_existing_pr`` lookup on a later
+    iteration (criterion 4)."""
     from maestro.memory import EvolutionPlan
 
     agent = make_agent()
@@ -436,9 +575,15 @@ async def test_implement_plan_does_not_replan_on_retry(make_agent) -> None:  # t
 
     replan_mock = AsyncMock(return_value=None)
     implement_mock = AsyncMock()
+    demote_spy = AsyncMock(wraps=agent._demote_plan_to_failed)
+    bind_spy = MagicMock(return_value=False)
+    create_issue_mock = MagicMock()
 
     with (
         patch.object(agent, "_replan_for_scope", replan_mock),
+        patch.object(agent, "_demote_plan_to_failed", demote_spy),
+        patch.object(agent, "_bind_existing_pr", bind_spy),
+        patch.object(agent.evolution, "create_issue", create_issue_mock),
         patch.object(agent.evolution, "implement", implement_mock),
     ):
         await agent.implement_plan("p-replan-retry")
@@ -446,711 +591,18 @@ async def test_implement_plan_does_not_replan_on_retry(make_agent) -> None:  # t
     # _replan_for_scope must NOT have been called — already replanned once.
     replan_mock.assert_not_called()
     implement_mock.assert_not_called()
+    # Demoted once through the terminal path (not a bare update_plan_status).
+    demote_spy.assert_awaited_once()
+    # Criterion 4: only one _bind_existing_pr lookup is paid; the plan is
+    # terminalised at the cap, so there is no later-iteration re-selection.
+    bind_spy.assert_called_once()
+    create_issue_mock.assert_called_once()
 
     stored = agent.memory.get_plan("p-replan-retry")
     assert stored is not None
     assert stored.status == "failed"
-    # bumped from 1 → 2
-    assert stored.failure_count == 2
-
-
-@pytest.mark.asyncio
-async def test_implement_plan_scope_reject_slices_when_flag_on(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Proposal 118 Step 6: flag on + a genuinely-too-large scope-rejected plan.
-
-    When ``propose_plan_chain`` yields an ``(EvolutionProposal, slices)`` chain,
-    the scope-rejection path submits the chain, retires the original plan as
-    ``obsolete`` (not ``failed``), and never calls ``_replan_for_scope``.
-    """
-    from maestro.memory import EvolutionPlan, EvolutionProposal
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-slice",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=[
-            "Modify maestro/foo.py",
-            "Modify maestro/bar.py",
-        ],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    proposal = EvolutionProposal(
-        proposal_id="prop-scope-1",
-        title="Sliced initiative",
-        goal="Deliver the big change across ordered PRs",
-        status="rolling_out",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    slices = [
-        EvolutionPlan(
-            plan_id=f"slice-{i}",
-            title=f"Slice {i}",
-            category="capability",
-            rationale="slice",
-            proposed_changes=[f"Change {i}; verify with tests"],
-            files_affected=["maestro/foo.py"],
-            expected_impact="better",
-            status="pending_review" if i == 0 else "sliced",
-            created_at="2025-01-01T00:00:00Z",
-            parent_plan_id="prop-scope-1",
-            phase_index=i,
-        )
-        for i in range(2)
-    ]
-
-    chain_mock = AsyncMock(return_value=(proposal, slices))
-    # submit_proposal_chain returns True iff the head was accepted and the
-    # chain persisted; the slicing helper retires the original only on True.
-    submit_mock = AsyncMock(return_value=True)
-    replan_mock = AsyncMock(return_value=None)
-    implement_mock = AsyncMock()
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", chain_mock),
-        patch.object(agent.evolution, "submit_proposal_chain", submit_mock),
-        patch.object(agent, "_replan_for_scope", replan_mock),
-        patch.object(agent.evolution, "implement", implement_mock),
-    ):
-        await agent.implement_plan("p-scope-slice")
-
-    # Chain submitted; original retired as obsolete, not demoted; no replan.
-    submit_mock.assert_awaited_once_with(
-        proposal, slices, exempt_saturation=False,
-    )
-    replan_mock.assert_not_called()
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-scope-slice")
-    assert stored is not None
-    assert stored.status == "obsolete"
-    assert "prop-scope-1" in (stored.obsolete_reason or "")
-    # A self-prune must never populate rejection_reason.
-    assert stored.rejection_reason is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("red_gate", [False, True])
-async def test_scope_sliced_gap_plan_pins_every_slice(make_agent, red_gate) -> None:  # type: ignore[no-untyped-def]
-    """A sliced gap plan's chain keeps its issue and category (155)."""
-    from maestro.memory import EvolutionPlan, EvolutionProposal
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-    plan = EvolutionPlan(
-        plan_id="p-gap-slice", title="Too-large gap plan", category="maintenance",
-        rationale="test", proposed_changes=["Modify maestro/foo.py", "Modify maestro/bar.py"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"], expected_impact="better",
-        status="approved", created_at="2025-01-01T00:00:00Z", issue_number=9,
-    )
-    agent.memory.save_evolution_plan(plan)
-    proposal = EvolutionProposal(
-        proposal_id="prop-gap", title="Sliced", goal="g", status="rolling_out",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    slices = [
-        EvolutionPlan(
-            plan_id=f"gs-{i}", title=f"Gap slice {i}", category="capability",
-            rationale="slice", proposed_changes=[f"Change {i}; verify with tests"],
-            files_affected=["maestro/foo.py"], expected_impact="better",
-            status="pending_review" if i == 0 else "sliced",
-            created_at="2025-01-01T00:00:00Z", parent_plan_id="prop-gap", phase_index=i,
-            problem_ref="x",
-        )
-        for i in range(2)
-    ]
-    submit_mock = AsyncMock(return_value=True)
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", AsyncMock(return_value=(proposal, slices))),
-        patch.object(agent.evolution, "submit_proposal_chain", submit_mock),
-        patch.object(agent, "_replan_for_scope", AsyncMock(return_value=None)),
-        patch.object(agent.evolution, "implement", AsyncMock()),
-        patch.object(agent.evolution, "is_open_gap_issue", return_value=True),
-        patch.object(agent.evolution, "gap_issue_bypasses_gates", return_value=red_gate),
-    ):
-        await agent.implement_plan("p-gap-slice")
-
-    submit_mock.assert_awaited_once_with(
-        proposal, slices, exempt_saturation=red_gate,
-    )
-    assert [s.issue_number for s in slices] == [9, 9]
-    assert [s.category for s in slices] == ["maintenance", "maintenance"]
-    assert [s.problem_ref for s in slices] == [None, None]
-
-
-@pytest.mark.asyncio
-async def test_scope_sliced_non_gap_issue_plan_is_not_pinned(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """An ``issue_number`` that is no open gap issue is not propagated (155)."""
-    from maestro.memory import EvolutionPlan, EvolutionProposal
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-    plan = EvolutionPlan(
-        plan_id="p-llm-issue", title="Too-large plan", category="capability",
-        rationale="test", proposed_changes=["Modify maestro/foo.py", "Modify maestro/bar.py"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"], expected_impact="better",
-        status="approved", created_at="2025-01-01T00:00:00Z", issue_number=77,
-    )
-    agent.memory.save_evolution_plan(plan)
-    proposal = EvolutionProposal(
-        proposal_id="prop-llm", title="Sliced", goal="g", status="rolling_out",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    slices = [
-        EvolutionPlan(
-            plan_id=f"ls-{i}", title=f"Slice {i}", category="capability",
-            rationale="slice", proposed_changes=[f"Change {i}; verify with tests"],
-            files_affected=["maestro/foo.py"], expected_impact="better",
-            status="pending_review" if i == 0 else "sliced",
-            created_at="2025-01-01T00:00:00Z", parent_plan_id="prop-llm", phase_index=i,
-            problem_ref="x",
-        )
-        for i in range(2)
-    ]
-    chain_mock = AsyncMock(return_value=(proposal, slices))
-    bypass_mock = MagicMock(return_value=False)
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", chain_mock),
-        patch.object(agent.evolution, "submit_proposal_chain", AsyncMock(return_value=True)),
-        patch.object(agent, "_replan_for_scope", AsyncMock(return_value=None)),
-        patch.object(agent.evolution, "implement", AsyncMock()),
-        patch.object(agent.evolution, "is_open_gap_issue", return_value=False),
-        patch.object(agent.evolution, "gap_issue_bypasses_gates", bypass_mock),
-    ):
-        await agent.implement_plan("p-llm-issue")
-
-    assert chain_mock.await_args.kwargs["gap_pinned"] is False
-    bypass_mock.assert_not_called()
-    assert [s.issue_number for s in slices] == [None, None]
-    assert [s.category for s in slices] == ["capability", "capability"]
-    assert [s.problem_ref for s in slices] == ["x", "x"]
-
-
-@pytest.mark.parametrize(
-    ("meta", "expected"),
-    [
-        (("open", "maestro:gate — the main quality gate is red"), True),
-        (("closed", "maestro:gate — the main quality gate is red"), False),
-        (("open", "an issue a planner cited"), False),
-        (None, False),
-    ],
-)
-def test_is_open_gap_issue_reads_state_and_door_title(make_agent, meta, expected) -> None:  # type: ignore[no-untyped-def]
-    """Only an open, door-shaped gap issue counts; anything else fails closed."""
-    from maestro.vcs import IssueMeta
-
-    agent = make_agent()
-    tracker = MagicMock()
-    tracker.meta.return_value = (
-        None if meta is None else IssueMeta(state=meta[0], title=meta[1])
-    )
-    agent.evolution._issues = tracker
-    with (
-        patch("maestro.evolution.build_gap_store"),
-        patch("maestro.evolution.classify_gap_trust", return_value="rederived"),
-        patch.object(type(agent.evolution), "code_host"),
-    ):
-        assert agent.evolution.is_open_gap_issue(9) is expected
-
-
-@pytest.mark.parametrize(
-    ("trust", "expected"),
-    [("operator", True), ("rederived", True), ("unverified", False)],
-)
-def test_is_open_gap_issue_requires_gap_trust(make_agent, trust, expected) -> None:  # type: ignore[no-untyped-def]
-    """A door-titled open issue no operator labelled and the door never wrote is not pinned."""
-    from maestro.vcs import IssueMeta
-
-    agent = make_agent()
-    tracker = MagicMock()
-    tracker.meta.return_value = IssueMeta(
-        state="open", title="maestro:gate — the main quality gate is red",
-        labels=("gap:gate",),
-    )
-    agent.evolution._issues = tracker
-    store = MagicMock()
-    with (
-        patch("maestro.evolution.build_gap_store", return_value=store),
-        patch("maestro.evolution.classify_gap_trust", return_value=trust) as classify,
-        patch.object(type(agent.evolution), "code_host"),
-    ):
-        assert agent.evolution.is_open_gap_issue(9) is expected
-    issue = classify.call_args.args[0]
-    assert issue.number == 9
-    assert issue.labels == ["gap:gate"]
-    store.close.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("meta", "expected"),
-    [
-        (("open", "maestro:gate — red gate"), True),
-        (("closed", "maestro:gate — red gate"), False),
-        (("open", "not a door title"), False),
-        (None, False),
-    ],
-)
-def test_gap_issue_bypasses_gates_reads_red_gate_title(make_agent, meta, expected) -> None:  # type: ignore[no-untyped-def]
-    """Only an open issue whose door title names ``maestro:gate`` bypasses gates."""
-    from unittest.mock import MagicMock
-
-    from maestro.evolution_fuel import GATE_OWNER_ID, gap_title, parse_owner_id
-    from maestro.vcs import IssueMeta
-
-    agent = make_agent()
-    tracker = MagicMock()
-    if meta is None:
-        tracker.meta.return_value = None
-    else:
-        owner = parse_owner_id(GATE_OWNER_ID)
-        assert owner is not None
-        title = gap_title(owner) if meta[1].startswith("maestro:gate") else meta[1]
-        tracker.meta.return_value = IssueMeta(state=meta[0], title=title)
-    agent.evolution._issues = tracker
-    assert agent.evolution.gap_issue_bypasses_gates(9) is expected
-
-
-
-@pytest.mark.asyncio
-async def test_implement_plan_scope_reject_lone_plan_falls_back_to_replan(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Proposal 118 Step 6: flag on but chain emission collapses to a lone plan.
-
-    When ``propose_plan_chain`` returns a lone ``EvolutionPlan`` (the intent
-    still fits one PR), the helper returns ``False`` and the unchanged
-    ``_replan_for_scope`` rewrite-or-fail fallback runs — here it fails and the
-    plan demotes to ``failed`` exactly as without the flag.
-    """
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-lone",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=[
-            "Modify maestro/foo.py",
-            "Modify maestro/bar.py",
-        ],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    lone = EvolutionPlan(
-        plan_id="lone-1",
-        title="Single-PR intent",
-        category="capability",
-        rationale="fits one PR",
-        proposed_changes=["Change; verify with tests"],
-        files_affected=["maestro/foo.py"],
-        expected_impact="better",
-        status="pending_review",
-        created_at="2025-01-01T00:00:00Z",
-    )
-
-    chain_mock = AsyncMock(return_value=lone)
-    submit_mock = AsyncMock()
-    replan_mock = AsyncMock(return_value=None)
-    implement_mock = AsyncMock()
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", chain_mock),
-        patch.object(agent.evolution, "submit_proposal_chain", submit_mock),
-        patch.object(agent, "_replan_for_scope", replan_mock),
-        patch.object(agent.evolution, "implement", implement_mock),
-    ):
-        await agent.implement_plan("p-scope-lone")
-
-    # Chain emission was consulted but collapsed; no chain was submitted, the
-    # replan fallback ran, and the plan demoted to failed as usual.
-    chain_mock.assert_awaited_once()
-    submit_mock.assert_not_called()
-    replan_mock.assert_awaited_once()
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-scope-lone")
-    assert stored is not None
-    assert stored.status == "failed"
-    assert stored.failure_count == 1
-
-
-@pytest.mark.asyncio
-async def test_implement_plan_scope_reject_no_slicing_when_flag_off(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Proposal 118 Step 6: flag off → chain emission is never attempted.
-
-    The scope-rejection path is byte-identical to before proposal 118: the
-    slicing helper is never called and the plan demotes to ``failed``.
-    """
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    # multi_pr_proposals_enabled is False by default in the fixture; assert it
-    # to document the precondition.
-    assert agent.config.multi_pr_proposals_enabled is False
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-flagoff",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=[
-            "Modify maestro/foo.py",
-            "Modify maestro/bar.py",
-        ],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    slice_mock = AsyncMock(return_value=True)
-    replan_mock = AsyncMock(return_value=None)
-    implement_mock = AsyncMock()
-    with (
-        patch.object(agent, "_slice_scope_rejected_plan", slice_mock),
-        patch.object(agent, "_replan_for_scope", replan_mock),
-        patch.object(agent.evolution, "implement", implement_mock),
-    ):
-        await agent.implement_plan("p-scope-flagoff")
-
-    # The slicing helper must never be reached with the flag off.
-    slice_mock.assert_not_called()
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-scope-flagoff")
-    assert stored is not None
-    assert stored.status == "failed"
-    assert stored.failure_count == 1
-
-
-@pytest.mark.asyncio
-async def test_implement_plan_scope_reject_skips_slicing_for_chain_slice(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """Proposal 118 Step 6: a chain slice is never re-sliced at the scope gate.
-
-    A plan that is itself a slice of an in-flight ``EvolutionProposal``
-    (``parent_plan_id`` set) reaches ``implement_plan`` as the eligible head
-    slice. Even with the flag on, the scope-rejection path must NOT route it to
-    ``_slice_scope_rejected_plan`` — doing so mints a competing proposal and
-    retires the slice as ``obsolete``, which strands the parent chain (the
-    obsolete slice never opens a PR, so it never settles and its downstream
-    slices are orphaned). A too-large slice must fall through to the unchanged
-    ``_replan_for_scope`` rewrite-or-fail path instead, demoting to ``failed``.
-    """
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-childslice",
-        title="Too-large head slice",
-        category="capability",
-        rationale="test",
-        proposed_changes=[
-            "Modify maestro/foo.py",
-            "Modify maestro/bar.py",
-        ],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-        parent_plan_id="prop-parent-1",
-        phase_index=0,
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    slice_mock = AsyncMock(return_value=True)
-    replan_mock = AsyncMock(return_value=None)
-    implement_mock = AsyncMock()
-    with (
-        patch.object(agent, "_slice_scope_rejected_plan", slice_mock),
-        patch.object(agent, "_replan_for_scope", replan_mock),
-        patch.object(agent.evolution, "implement", implement_mock),
-    ):
-        await agent.implement_plan("p-scope-childslice")
-
-    # The slicing helper must never fire for a plan that is itself a slice; the
-    # unchanged replan-or-fail fallback runs and the plan demotes to failed.
-    slice_mock.assert_not_called()
-    replan_mock.assert_awaited_once()
-    implement_mock.assert_not_called()
-    stored = agent.memory.get_plan("p-scope-childslice")
-    assert stored is not None
-    assert stored.status == "failed"
-    assert stored.failure_count == 1
-
-
-@pytest.mark.asyncio
-async def test_slice_scope_rejected_plan_tolerates_parse_error(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """``_slice_scope_rejected_plan`` returns False on an unparseable chain reply.
-
-    A ``ProposalParseError`` from ``propose_plan_chain`` must fall back to the
-    replan path (return False), never crash the implementation.
-    """
-    from maestro.evolution import ProposalParseError
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-parsefail",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=["Change one", "Change two"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    chain_mock = AsyncMock(side_effect=ProposalParseError("bad json"))
-    with patch.object(agent.evolution, "propose_plan_chain", chain_mock):
-        result = await agent._slice_scope_rejected_plan(plan, "scope reason")
-
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_slice_scope_rejected_plan_returns_true_when_dispose_fails(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """The chain is authoritative even if the original can't be retired.
-
-    If ``mark_plan_obsolete`` returns ``False`` (the original vanished or its
-    status changed between read and dispose), the helper still returns ``True``
-    — the chain was already submitted — and surfaces the anomaly via a warning
-    rather than silently demoting the sliced intent.
-    """
-    from maestro.memory import EvolutionPlan, EvolutionProposal
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    # Deliberately NOT saved to memory, so mark_plan_obsolete finds no row
-    # and returns False, exercising the dispose-failure branch.
-    plan = EvolutionPlan(
-        plan_id="p-gone",
-        title="Vanished plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=["Change one", "Change two"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    proposal = EvolutionProposal(
-        proposal_id="prop-gone",
-        title="Sliced initiative",
-        goal="Deliver the change across ordered PRs",
-        status="rolling_out",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    slices = [
-        EvolutionPlan(
-            plan_id=f"gone-slice-{i}",
-            title=f"Slice {i}",
-            category="capability",
-            rationale="slice",
-            proposed_changes=[f"Change {i}; verify with tests"],
-            files_affected=["maestro/foo.py"],
-            expected_impact="better",
-            status="pending_review" if i == 0 else "sliced",
-            created_at="2025-01-01T00:00:00Z",
-            parent_plan_id=proposal.proposal_id,
-            phase_index=i,
-        )
-        for i in range(2)
-    ]
-
-    chain_mock = AsyncMock(return_value=(proposal, slices))
-    # Head accepted + chain persisted → True; the dispose of the (vanished)
-    # original then fails, but the chain is authoritative so we still return True.
-    submit_mock = AsyncMock(return_value=True)
-    with (
-        patch.object(agent.evolution, "propose_plan_chain", chain_mock),
-        patch.object(agent.evolution, "submit_proposal_chain", submit_mock),
-    ):
-        result = await agent._slice_scope_rejected_plan(plan, "scope reason")
-
-    assert result is True
-    submit_mock.assert_awaited_once_with(
-        proposal, slices, exempt_saturation=False,
-    )
-    # The original was never persisted, so it could not be retired.
-    assert agent.memory.get_plan("p-gone") is None
-
-
-@pytest.mark.asyncio
-async def test_slice_scope_rejected_plan_refused_head_leaves_original(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """A guard-refused chain head leaves the original plan intact (r1 regression).
-
-    Exercises the *real* ``submit_proposal_chain`` (not a mock): a pre-seeded
-    pending plan sharing the head slice's exact title makes ``submit_for_review``
-    refuse the head, so the chain persists nothing. ``_slice_scope_rejected_plan``
-    must then return ``False`` and leave the original approved plan untouched —
-    never drop it with a false "superseded by proposal" reason — so the caller
-    falls back to ``_replan_for_scope``. Before the fix the helper ignored the
-    (``None``) return and obsoleted the original regardless.
-    """
-    from maestro.memory import EvolutionPlan, EvolutionProposal
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-
-    plan = EvolutionPlan(
-        plan_id="p-orig",
-        title="Original too-large plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=["Change one", "Change two"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    agent.memory.save_evolution_plan(plan)
-
-    # Pre-seed a pending plan sharing the head slice's exact title so
-    # submit_for_review's exact-title dedup refuses the head without saving it.
-    # (No parent_plan_id, so the sibling exemption never applies to it.)
-    agent.memory.save_evolution_plan(EvolutionPlan(
-        plan_id="blocker",
-        title="Head slice",
-        category="capability",
-        rationale="already pending",
-        proposed_changes=["change"],
-        files_affected=[],
-        expected_impact="",
-        status="pending_review",
-        created_at="2025-01-01T00:00:00Z",
-    ))
-
-    proposal = EvolutionProposal(
-        proposal_id="prop-refused",
-        title="Sliced initiative",
-        goal="Deliver the change across ordered PRs",
-        status="rolling_out",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    slices = [
-        EvolutionPlan(
-            plan_id=f"slice-{i}",
-            title="Head slice" if i == 0 else f"Slice {i}",
-            category="capability",
-            rationale="slice",
-            proposed_changes=[f"Change {i}; verify with tests"],
-            files_affected=["maestro/foo.py"],
-            expected_impact="better",
-            status="pending_review" if i == 0 else "sliced",
-            created_at="2025-01-01T00:00:00Z",
-            parent_plan_id="prop-refused",
-            phase_index=i,
-        )
-        for i in range(2)
-    ]
-
-    chain_mock = AsyncMock(return_value=(proposal, slices))
-    with patch.object(agent.evolution, "propose_plan_chain", chain_mock):
-        # submit_proposal_chain is REAL: the exact-title guard refuses the head.
-        result = await agent._slice_scope_rejected_plan(plan, "scope reason")
-
-    # The head was refused, so no chain was persisted and the original stands.
-    assert result is False
-    stored = agent.memory.get_plan("p-orig")
-    assert stored is not None
-    assert stored.status == "approved"
-    assert stored.obsolete_reason is None
-    # No headless chain: neither the proposal nor the head slice was persisted.
-    assert [p.proposal_id for p in agent.memory.get_evolution_proposals()] == []
-    assert agent.memory.get_plan("slice-0") is None
-
-
-@pytest.mark.asyncio
-async def test_slice_scope_rejected_plan_pre_mint_gate_refuses(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """118+120: a saturated backlog blocks slicing before the priced call.
-
-    With ``pre_mint_generation_gate_enabled`` on and the live-work backlog
-    saturated, ``_slice_scope_rejected_plan`` consults the shared generation
-    authority first: on a non-admit verdict it returns ``False`` without
-    awaiting ``propose_plan_chain``, so the caller falls back to the
-    zero-net-new-plan ``_replan_for_scope`` rewrite (proposal 120).
-    """
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-    agent.config.pre_mint_generation_gate_enabled = True
-    # Saturate the live-work corpus at the submit-block threshold (default 5)
-    # so the candidate-independent backlog arm refuses.
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_pending_review_plan(f"p{i}") for i in range(5)],
-    )
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-saturated",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=["Change one", "Change two"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    chain_mock = AsyncMock()
-    with patch.object(agent.evolution, "propose_plan_chain", chain_mock):
-        result = await agent._slice_scope_rejected_plan(plan, "scope reason")
-
-    assert result is False
-    chain_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_slice_scope_rejected_plan_pre_mint_gate_admits(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """118+120: with the gate on but the backlog unsaturated, slicing proceeds.
-
-    The authority admits (empty backlog), so ``propose_plan_chain`` is spent
-    exactly as with the flag off — a lone-plan result still returns ``False``
-    for the caller's rewrite fallback.
-    """
-    from maestro.memory import EvolutionPlan
-
-    agent = make_agent()
-    agent.config.multi_pr_proposals_enabled = True
-    agent.config.pre_mint_generation_gate_enabled = True
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[],
-    )
-
-    plan = EvolutionPlan(
-        plan_id="p-scope-unsaturated",
-        title="Too-large scope plan",
-        category="capability",
-        rationale="test",
-        proposed_changes=["Change one", "Change two"],
-        files_affected=["maestro/foo.py", "maestro/bar.py"],
-        expected_impact="better",
-        status="approved",
-        created_at="2025-01-01T00:00:00Z",
-    )
-    # A lone plan (not a tuple) → the intent still fits one PR → return False.
-    chain_mock = AsyncMock(return_value=plan)
-    with patch.object(agent.evolution, "propose_plan_chain", chain_mock):
-        result = await agent._slice_scope_rejected_plan(plan, "scope reason")
-
-    assert result is False
-    chain_mock.assert_awaited_once()
+    # Landed at the cap (not merely 1 → 2), so it is never re-selected.
+    assert stored.failure_count == agent.config.max_implementation_attempts
 
 
 @pytest.mark.asyncio
@@ -1439,7 +891,7 @@ async def test_replan_for_scope_includes_gap_list(make_agent) -> None:  # type: 
 
     with patch("maestro.loop.implementation.query", side_effect=capture_query):
         result = await agent._replan_for_scope(
-            plan, "Plan-scope gate: multi-file plan lacks per-file verification for: maestro/foo.py, maestro/bar.py",
+            plan, "Plan-scope gate: multi-code-file plan lacks per-file verification for: maestro/foo.py, maestro/bar.py",
         )
 
     assert result == rewritten
@@ -1677,92 +1129,11 @@ def _approved_plan(plan_id: str):  # type: ignore[no-untyped-def]
 
 
 @pytest.mark.asyncio
-async def test_implement_approved_plans_pre_mint_gate_refuses_saturated(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """120: with the flag on and a saturated live-work backlog, the
-    implement-approved-plans channel declines to open a net-new evolution PR —
-    an otherwise-implementable approved plan is left un-implemented, in-flight
-    slice rollouts still advance, and the bounded prune/land directive is written
-    into the empty ``next_task_directive`` slot."""
-    from maestro.generation_gate import GENERATION_STANDDOWN_DIRECTIVE
-
-    agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = True
-    # _wip_owns_slot short-circuits False so the new gate is what stands down.
-    agent.config.wip_primacy_enabled = False
-    agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
-    agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
-    agent.notifier.resolve_plan = AsyncMock()  # type: ignore[method-assign]
-    # 4 pending_review + 1 approved = 5 live plans → saturated at the default
-    # block threshold (5). The approved plan would otherwise be implemented, so
-    # its non-implementation proves the gate — not an empty eligible set — stands
-    # it down.
-    plans = [_pending_review_plan(f"p{i}") for i in range(4)]
-    plans.append(_approved_plan("approved-1"))
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=plans,
-    )
-
-    await agent._implement_approved_plans()
-
-    agent._advance_slice_rollouts.assert_awaited_once()
-    agent.implement_plan.assert_not_awaited()
-    assert (
-        agent.consciousness.load_self_model().next_task_directive
-        == GENERATION_STANDDOWN_DIRECTIVE
-    )
-
-
-@pytest.mark.asyncio
-async def test_implement_approved_plans_pre_mint_gate_admits_unsaturated(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """120: with the flag on but a non-saturated backlog, the gate admits — the
-    approved plan is implemented and no directive is authored."""
-    agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = True
-    agent.config.wip_primacy_enabled = False
-    agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
-    agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
-    agent.notifier.resolve_plan = AsyncMock()  # type: ignore[method-assign]
-    # A single approved plan → 1 live plan, well below the block threshold.
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=[_approved_plan("approved-1")],
-    )
-
-    await agent._implement_approved_plans()
-
-    agent._advance_slice_rollouts.assert_awaited_once()
-    agent.implement_plan.assert_awaited_once_with("approved-1")
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
-async def test_implement_approved_plans_pre_mint_gate_flag_off_is_byte_identical(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """120: with the flag off, a saturated backlog is ignored — the approved
-    plan is implemented and no directive is written, byte-identical to today."""
-    agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = False
-    agent.config.wip_primacy_enabled = False
-    agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
-    agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
-    agent.notifier.resolve_plan = AsyncMock()  # type: ignore[method-assign]
-    plans = [_pending_review_plan(f"p{i}") for i in range(4)]
-    plans.append(_approved_plan("approved-1"))
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=plans,
-    )
-
-    await agent._implement_approved_plans()
-
-    agent.implement_plan.assert_awaited_once_with("approved-1")
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
-@pytest.mark.asyncio
 async def test_implement_approved_plans_skips_blocked(make_agent) -> None:  # type: ignore[no-untyped-def]
     """131: a ``blocked`` plan is inert on the implement channel — the eligibility
     filter selects only ``approved``/``failed``, so the ``blocked`` plan is never
     attempted while the sibling ``approved`` plan is implemented as usual."""
     agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = False
     agent.config.wip_primacy_enabled = False
     agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
     agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
@@ -1780,39 +1151,9 @@ async def test_implement_approved_plans_skips_blocked(make_agent) -> None:  # ty
     agent.implement_plan.assert_awaited_once_with("approved-1")
 
 
-@pytest.mark.asyncio
-async def test_implement_approved_plans_wip_primacy_preempts_pre_mint_gate(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """120: the ``_wip_owns_slot`` short-circuit precedes the pre-mint gate here
-    too — owned WIP stands the channel down before the gate runs, so no directive
-    is written even under a saturated backlog. ``_advance_slice_rollouts`` still
-    runs first (it precedes the wip check), and nothing is implemented."""
-    from maestro.wip_primacy import TendOwnedPR
-
-    agent = make_agent()
-    agent.config.pre_mint_generation_gate_enabled = True
-    agent.config.wip_primacy_enabled = True
-    agent._current_task_focus = MagicMock(  # type: ignore[method-assign]
-        return_value=TendOwnedPR(pr_number=99, owned_blocker="CONFLICTING"),
-    )
-    agent._advance_slice_rollouts = AsyncMock()  # type: ignore[method-assign]
-    agent.implement_plan = AsyncMock()  # type: ignore[method-assign]
-    plans = [_pending_review_plan(f"p{i}") for i in range(4)]
-    plans.append(_approved_plan("approved-1"))
-    agent.memory.get_all_plans = MagicMock(  # type: ignore[method-assign]
-        return_value=plans,
-    )
-
-    await agent._implement_approved_plans()
-
-    agent._advance_slice_rollouts.assert_awaited_once()
-    agent.implement_plan.assert_not_awaited()
-    # The wip path writes no directive; the pre-mint gate (which would) never ran.
-    assert agent.consciousness.load_self_model().next_task_directive is None
-
-
 # ---------------------------------------------------------------------------
-# Proposal 118 — one-slice-open sequencing (_advance_slice_rollouts,
-# _slice_pr_settled) + implementation-time ordering gate
+# Proposal 118 — one-slice-open sequencing (_advance_slice_rollouts, settlement
+# via maestro.planning.slice_settlement) + implementation-time ordering gate
 # ---------------------------------------------------------------------------
 
 
@@ -1852,44 +1193,11 @@ def _seed_slice_plan(
     ))
 
 
-def _slice_obj(plan_id: str, *, pr_url: str | None):
-    from maestro.memory import EvolutionPlan
-
-    return EvolutionPlan(
-        plan_id=plan_id, title="s", category="capability",
-        rationale="r", proposed_changes=["c"], files_affected=[],
-        expected_impact="", pr_url=pr_url, parent_plan_id="prop",
-        phase_index=0, created_at="2025-01-01T00:00:00Z",
-    )
-
-
-def test_slice_pr_settled_variants(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """The settlement closure: no ``pr_url`` and an unparseable ``pr_url`` are
-    unsettled without touching the merge-truth door; a valid ``pr_url`` reads
-    through :meth:`is_pr_settled`."""
-    from maestro.pr_facts import MergeTruth
-
-    agent = make_agent()
-    agent.is_pr_settled = MagicMock(  # type: ignore[method-assign]
-        return_value=MergeTruth(
-            pr_number=7, settled=True, state="MERGED", branch_landed=True,
-            source="host_api", observed_at=0.0,
-        ),
-    )
-
-    assert agent._slice_pr_settled(_slice_obj("a", pr_url=None)) is False
-    assert agent._slice_pr_settled(_slice_obj("b", pr_url="not-a-url")) is False
-    agent.is_pr_settled.assert_not_called()
-    good = _slice_obj("c", pr_url="https://github.com/o/r/pull/7")
-    assert agent._slice_pr_settled(good) is True
-    agent.is_pr_settled.assert_called_once_with(7)
-
-
 @pytest.mark.asyncio
-async def test_advance_slice_rollouts_promotes_next_after_predecessor_settles(  # type: ignore[no-untyped-def]
+async def test_advance_slice_rollouts_promotes_next_after_predecessor_lands(  # type: ignore[no-untyped-def]
     make_agent,
 ) -> None:
-    """A held slice is promoted for review only once its predecessor settles."""
+    """A held slice is promoted for review only once its predecessor lands."""
     from maestro.pr_facts import MergeTruth
 
     agent = make_agent()
@@ -1905,27 +1213,29 @@ async def test_advance_slice_rollouts_promotes_next_after_predecessor_settles(  
 
     def _truth(pr_num: int) -> MergeTruth:
         return MergeTruth(
-            pr_number=pr_num, settled=settled.get(pr_num, False), state="OPEN",
-            branch_landed=False, source="host_api", observed_at=0.0,
+            pr_number=pr_num, settled=settled.get(pr_num, False),
+            state="MERGED" if settled.get(pr_num, False) else "OPEN",
+            branch_landed=settled.get(pr_num, False),
+            source="host_api", observed_at=0.0,
         )
 
     agent.is_pr_settled = MagicMock(side_effect=_truth)  # type: ignore[method-assign]
 
-    # Predecessor unsettled → nothing promoted; s1 stays dormant.
+    # Predecessor unlanded → nothing promoted; s1 stays dormant.
     await agent._advance_slice_rollouts()
     assert agent.memory.get_plan("s1").status == "sliced"
 
-    # Predecessor settles → s1 becomes pending_review.
+    # Predecessor lands (PR merged) → s1 becomes pending_review.
     settled[100] = True
     await agent._advance_slice_rollouts()
     assert agent.memory.get_plan("s1").status == "pending_review"
 
 
 @pytest.mark.asyncio
-async def test_advance_slice_rollouts_completes_when_all_slices_settle(  # type: ignore[no-untyped-def]
+async def test_advance_slice_rollouts_completes_when_all_slices_land(  # type: ignore[no-untyped-def]
     make_agent,
 ) -> None:
-    """Once every slice has settled the owning proposal advances to complete."""
+    """Once every slice has landed the owning proposal advances to complete."""
     from maestro.pr_facts import MergeTruth
 
     agent = make_agent()

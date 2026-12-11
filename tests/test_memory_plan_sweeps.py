@@ -5,7 +5,6 @@ split out of ``tests/test_memory.py``.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -166,8 +165,7 @@ def test_is_plan_restatement_custom_threshold() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Re-cited-source-branch guard — live_cited_source_task_ids +
-# is_source_task_recited
+# Re-cited-source-branch guard — is_source_task_recited
 # ---------------------------------------------------------------------------
 
 
@@ -190,7 +188,7 @@ def _plan_with_source(
     )
 
 
-def test_live_cited_source_task_ids_includes_pending_approved_and_implemented(
+def test_is_source_task_recited_includes_pending_approved_and_implemented(
     mem_fs: dict[str, str],
 ) -> None:
     """pending_review/approved/implemented citations count; nulls are excluded."""
@@ -201,10 +199,13 @@ def test_live_cited_source_task_ids_includes_pending_approved_and_implemented(
     # A live plan citing no branch contributes nothing.
     mem.save_evolution_plan(_plan_with_source("p-null", None, "pending_review"))
 
-    assert mem.live_cited_source_task_ids() == {"task-A", "task-B", "task-C"}
+    plans = mem._load_all_plans()
+    assert is_source_task_recited("task-A", plans) is True
+    assert is_source_task_recited("task-B", plans) is True
+    assert is_source_task_recited("task-C", plans) is True
 
 
-def test_live_cited_source_task_ids_excludes_terminal(
+def test_is_source_task_recited_excludes_terminal(
     mem_fs: dict[str, str],
 ) -> None:
     """rejected/failed/obsolete/merged citations are terminal, not 'live'.
@@ -218,18 +219,23 @@ def test_live_cited_source_task_ids_excludes_terminal(
     mem.save_evolution_plan(_plan_with_source("p-obs", "task-O", "obsolete"))
     mem.save_evolution_plan(_plan_with_source("p-merged", "task-M", "merged"))
 
-    assert mem.live_cited_source_task_ids() == set()
+    plans = mem._load_all_plans()
+    assert is_source_task_recited("task-R", plans) is False
+    assert is_source_task_recited("task-F", plans) is False
+    assert is_source_task_recited("task-O", plans) is False
+    assert is_source_task_recited("task-M", plans) is False
 
 
-def test_live_cited_source_task_ids_empty_when_no_citations(
+def test_is_source_task_recited_empty_when_no_citations(
     mem_fs: dict[str, str],
 ) -> None:
-    """A backlog whose live plans cite no branch yields an empty set."""
+    """A backlog whose live plans cite no branch recites nothing."""
     mem = _make_memory(mem_fs)
     mem.save_evolution_plan(_plan_with_source("p-pend", None, "pending_review"))
     mem.save_evolution_plan(_plan_with_source("p-impl", None, "implemented"))
 
-    assert mem.live_cited_source_task_ids() == set()
+    plans = mem._load_all_plans()
+    assert is_source_task_recited("task-A", plans) is False
 
 
 def test_is_source_task_recited_true_for_live_citation() -> None:
@@ -972,7 +978,6 @@ _RESTATE_RATIONALE_2 = (
 )
 
 
-
 def _restate_plan(plan_id: str, created_at: str, variant: int = 1) -> EvolutionPlan:
     if variant == 1:
         plan = _plan(plan_id, _RESTATE_TITLE, _RESTATE_RATIONALE)
@@ -1078,172 +1083,3 @@ def test_sweep_restatement_captures_one_ledger_row_per_retire(
     # The args carry both the target plan_id and the reason tag.
     assert row["args"][0] == "old"
     assert "restatement sweep" in row["args"][1].lower()
-
-
-# ---------------------------------------------------------------------------
-# Mechanical pending-plan expiry sweep — sweep_expired_pending_plans
-# ---------------------------------------------------------------------------
-
-
-def _aged_plan(
-    plan_id: str,
-    days_ago: float,
-    status: str = "pending_review",
-) -> EvolutionPlan:
-    """A plan whose ``created_at`` is *days_ago* before now (UTC ISO)."""
-    plan = _plan(plan_id, f"Plan {plan_id}", f"Rationale for {plan_id}", status)
-    plan.created_at = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat()
-    return plan
-
-
-def test_sweep_expired_retires_old_pending_keeps_young(
-    mem_fs: dict[str, str],
-) -> None:
-    """Only pending_review plans older than the horizon are obsoleted."""
-    mem = _make_memory(mem_fs)
-    mem.save_evolution_plan(_aged_plan("stale1", days_ago=30))
-    mem.save_evolution_plan(_aged_plan("stale2", days_ago=100))
-    mem.save_evolution_plan(_aged_plan("fresh", days_ago=5))
-
-    obsoleted = mem.sweep_expired_pending_plans(max_age_days=21)
-
-    assert set(obsoleted) == {"stale1", "stale2"}
-    assert {p.plan_id for p in mem.get_pending_plans()} == {"fresh"}
-    stale1 = mem.get_plan("stale1")
-    assert stale1 is not None
-    assert stale1.status == "obsolete"
-    assert stale1.obsolete_reason is not None
-    assert "expiry sweep" in stale1.obsolete_reason.lower()
-    # An expiry is never recorded as a human rejection.
-    assert stale1.rejection_reason is None
-
-
-def test_sweep_expired_ignores_non_pending_plans(
-    mem_fs: dict[str, str],
-) -> None:
-    """approved/implemented/rejected plans are never touched by the sweep."""
-    mem = _make_memory(mem_fs)
-    mem.save_evolution_plan(_aged_plan("approved", days_ago=100, status="approved"))
-    mem.save_evolution_plan(
-        _aged_plan("implemented", days_ago=100, status="implemented"),
-    )
-    mem.save_evolution_plan(_aged_plan("rejected", days_ago=100, status="rejected"))
-
-    obsoleted = mem.sweep_expired_pending_plans(max_age_days=21)
-
-    assert obsoleted == []
-    assert mem.get_plan("approved").status == "approved"  # type: ignore[union-attr]
-    assert mem.get_plan("implemented").status == "implemented"  # type: ignore[union-attr]
-    assert mem.get_plan("rejected").status == "rejected"  # type: ignore[union-attr]
-
-
-def test_sweep_expired_disabled_when_max_age_non_positive(
-    mem_fs: dict[str, str],
-) -> None:
-    """max_age_days <= 0 is a strict no-op: returns [], mutates nothing."""
-    mem = _make_memory(mem_fs)
-    mem.save_evolution_plan(_aged_plan("stale", days_ago=100))
-    plans_path = str(FAKE_DIR / "evolution_plans.jsonl")
-    before = mem_fs[plans_path]
-
-    assert mem.sweep_expired_pending_plans(max_age_days=0) == []
-    assert mem.sweep_expired_pending_plans(max_age_days=-5) == []
-
-    # Nothing fired: neither the plans file nor the ledger changed.
-    assert mem_fs[plans_path] == before
-    assert _LEVER_LEDGER not in mem_fs
-    assert mem.get_plan("stale").status == "pending_review"  # type: ignore[union-attr]
-
-
-def test_sweep_expired_skips_unparseable_created_at(
-    mem_fs: dict[str, str],
-) -> None:
-    """A plan with a missing/unparseable created_at is skipped, not crashed."""
-    mem = _make_memory(mem_fs)
-    missing = _plan("missing", "No timestamp", "Rationale")
-    missing.created_at = ""
-    mem.save_evolution_plan(missing)
-    garbage = _plan("garbage", "Bad timestamp", "Rationale")
-    garbage.created_at = "not-a-date"
-    mem.save_evolution_plan(garbage)
-    mem.save_evolution_plan(_aged_plan("stale", days_ago=100))
-
-    obsoleted = mem.sweep_expired_pending_plans(max_age_days=21)
-
-    # Only the parseable, aged plan is retired; the others survive untouched.
-    assert obsoleted == ["stale"]
-    assert mem.get_plan("missing").status == "pending_review"  # type: ignore[union-attr]
-    assert mem.get_plan("garbage").status == "pending_review"  # type: ignore[union-attr]
-
-
-def test_sweep_expired_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    """A second run over the drained backlog obsoletes nothing and writes nothing."""
-    mem = _make_memory(mem_fs)
-    mem.save_evolution_plan(_aged_plan("stale", days_ago=100))
-
-    first = mem.sweep_expired_pending_plans(max_age_days=21)
-    assert first == ["stale"]
-
-    plans_path = str(FAKE_DIR / "evolution_plans.jsonl")
-    after_first_plans = mem_fs[plans_path]
-    after_first_ledger = mem_fs[_LEVER_LEDGER]
-
-    second = mem.sweep_expired_pending_plans(max_age_days=21)
-    assert second == []
-    assert mem_fs[plans_path] == after_first_plans
-    assert mem_fs[_LEVER_LEDGER] == after_first_ledger
-
-
-def test_sweep_expired_captures_one_ledger_row_per_retire(
-    mem_fs: dict[str, str],
-) -> None:
-    """Each retire appends exactly one captured-return row (literal bool + reason)."""
-    mem = _make_memory(mem_fs)
-    mem.save_evolution_plan(_aged_plan("stale", days_ago=100))
-
-    obsoleted = mem.sweep_expired_pending_plans(max_age_days=21)
-    assert obsoleted == ["stale"]
-
-    rows = [
-        json.loads(line)
-        for line in mem_fs[_LEVER_LEDGER].strip().splitlines()
-    ]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["lever"] == "mark_plan_obsolete"
-    assert row["result"] is True
-    assert row["verified"] is True
-    assert row["args"][0] == "stale"
-    assert "expiry sweep" in row["args"][1].lower()
-
-
-def test_sweep_expired_normalizes_naive_created_at(
-    mem_fs: dict[str, str],
-) -> None:
-    """A tz-naive created_at is read as UTC — the naive fallback branch.
-
-    Exercises ``created = parsed if parsed.tzinfo else
-    parsed.replace(tzinfo=UTC)``: every helper-built plan stores an aware
-    ISO string, so only a deliberately naive timestamp reaches the ``else``.
-    Normalizing to UTC (rather than crashing on the aware/naive compare)
-    must retire the aged plan and keep the recent one.
-    """
-    mem = _make_memory(mem_fs)
-    old_naive = _plan("old-naive", "Naive old", "Rationale")
-    old_naive.created_at = (
-        (datetime.now(UTC) - timedelta(days=100)).replace(tzinfo=None).isoformat()
-    )
-    mem.save_evolution_plan(old_naive)
-    young_naive = _plan("young-naive", "Naive young", "Rationale")
-    young_naive.created_at = (
-        (datetime.now(UTC) - timedelta(days=5)).replace(tzinfo=None).isoformat()
-    )
-    mem.save_evolution_plan(young_naive)
-
-    obsoleted = mem.sweep_expired_pending_plans(max_age_days=21)
-
-    assert obsoleted == ["old-naive"]
-    assert mem.get_plan("old-naive").status == "obsolete"  # type: ignore[union-attr]
-    assert mem.get_plan("young-naive").status == "pending_review"  # type: ignore[union-attr]

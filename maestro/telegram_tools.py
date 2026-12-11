@@ -10,6 +10,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from maestro.inproc_mcp import create_inproc_mcp_server, tool
+from maestro.plan_review_message import PLAN_COSTUME_REFUSAL, mimics_plan_review_message
 
 if TYPE_CHECKING:
     from maestro.messaging import Message, MessageStore
@@ -90,6 +91,8 @@ async def _handle_send(notifier: Notifier, args: dict[str, Any]) -> dict[str, An
             "text": "Message must not be empty.",
             "is_error": True,
         }
+    if mimics_plan_review_message(text):
+        return {"type": "text", "text": PLAN_COSTUME_REFUSAL, "is_error": True}
     try:
         await notifier.notify(text)
     except Exception as exc:

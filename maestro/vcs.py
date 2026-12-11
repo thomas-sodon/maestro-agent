@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Protocol
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, Protocol
 
 from maestro import secret_scan
 from maestro.ci_diagnosis import (
@@ -31,6 +33,124 @@ logger = logging.getLogger("maestro")
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
+
+
+#: A full or abbreviated commit SHA ``commit_exists`` admits.
+#: Seven hex digits is git's default abbreviation; a shorter made-up prefix
+#: can resolve to a real commit in a large history by chance.
+_COMMIT_SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+
+#: Clock alias so tests can drive ``git_log_search``'s wall-time cap.
+_monotonic = time.monotonic
+
+#: Bounds of :meth:`VCSClient.git_log_search`.
+GIT_LOG_SEARCH_MAX_COUNT = 20
+GIT_LOG_SEARCH_MAX_NOUNS = 8
+GIT_LOG_SEARCH_MAX_PATHS = 16
+GIT_LOG_SEARCH_TIME_CAP_SECONDS = 30.0
+_NOUN_MIN_LEN = 3
+_NOUN_MAX_LEN = 120
+_LOG_SUBJECT_CAP = 200
+#: ISO-8601 date, optionally with a time and a zone; nothing git would parse
+#: as a relative phrase ("yesterday") or smuggle a second token through.
+_LOG_SEARCH_SINCE = re.compile(
+    r"\d{4}-\d{2}-\d{2}"
+    r"(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?",
+    re.ASCII,
+)
+_LOG_HIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+LogSearchOutcome = Literal["searched", "refused", "time_capped", "skipped"]
+
+
+@dataclass(frozen=True)
+class LogSearchHit:
+    """One commit whose diff changed the count of a searched noun."""
+
+    sha: str
+    committed_at: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class NounSearch:
+    """The outcome of searching one noun; ``hits`` is empty unless searched."""
+
+    noun: str
+    outcome: LogSearchOutcome
+    hits: tuple[LogSearchHit, ...]
+
+
+@dataclass(frozen=True)
+class GitLogSearch:
+    """Every noun's search, in input order."""
+
+    searches: tuple[NounSearch, ...]
+
+    @property
+    def complete(self) -> bool:
+        """True iff every noun was actually searched (vacuously True when empty)."""
+        return all(s.outcome == "searched" for s in self.searches)
+
+
+def _git_log_search_argv(
+    noun: str, *, since: str | None, paths: Sequence[str], rev: str,
+    max_count: int,
+) -> list[str]:
+    """The fixed pickaxe argv for one noun; no validation, no I/O."""
+    return [
+        "git", "--literal-pathspecs", "log", "--no-color", "--no-textconv",
+        "--no-ext-diff", f"--max-count={max_count}",
+        "--format=%H%x1f%cI%x1f%s",
+        *([f"--since={since}"] if since is not None else []),
+        f"-S{noun}", "--end-of-options", rev, "--", *paths,
+    ]
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(c) < 0x20 or c == "\x7f" for c in text)
+
+
+def _log_search_noun_ok(noun: str) -> bool:
+    return (
+        _NOUN_MIN_LEN <= len(noun) <= _NOUN_MAX_LEN
+        and bool(noun.strip())
+        and not _has_control(noun)
+    )
+
+
+def _log_search_call_ok(
+    since: str | None, paths: Sequence[str], rev: str,
+) -> bool:
+    if since is not None and not _LOG_SEARCH_SINCE.fullmatch(since):
+        return False
+    if (
+        not rev or rev.startswith("-") or _has_control(rev)
+        or any(c.isspace() for c in rev)
+    ):
+        return False
+    if len(paths) > GIT_LOG_SEARCH_MAX_PATHS:
+        return False
+    for path in paths:
+        posix = PurePosixPath(path)
+        if (
+            not path or posix.is_absolute() or ".." in posix.parts
+            or _has_control(path)
+        ):
+            return False
+    return True
+
+
+def _parse_log_search_hits(stdout: str) -> tuple[LogSearchHit, ...]:
+    hits: list[LogSearchHit] = []
+    for line in stdout.split("\n"):
+        if not line:
+            continue
+        fields = line.split("\x1f", 2)
+        if len(fields) < 3 or not _LOG_HIT_SHA.fullmatch(fields[0]):
+            continue
+        hits.append(LogSearchHit(fields[0], fields[1], fields[2][:_LOG_SUBJECT_CAP]))
+    return tuple(hits)
 
 
 class VCSError(Exception):
@@ -53,23 +173,28 @@ class DirtyWorkingTreeError(VCSError):
 # ---------------------------------------------------------------------------
 
 # Status-check names that are advisory, not CI quality gates, and must never
-# block the tend-phase main-merge / conflict path. An AI code-review verdict
-# (a ``review`` job running ``maestro_review`` in an operator's own workflow)
-# reports a red check for review *opinions*, not a broken build, so a
-# conflicting PR whose only red check is ``review`` must still reach conflict
-# resolution (#2440). The ``reply-coverage`` entry names the deterministic
-# reply-discipline audit (``maestro-review --require-comment-replies``), which
-# by design shows red whenever a reviewer finding still lacks a reply — a
-# signal, never a merge blocker — so it cannot gate the tend-phase merge path
-# either. Neither workflow ships in this repository's own CI.
+# block the tend-phase main-merge / conflict path. The AI code-review verdict
+# (the ``review`` job in ``.github/workflows/code-review.yml``) reports a red
+# check for review *opinions*, not a broken build, so a conflicting PR whose
+# only red check is ``review`` must still reach conflict resolution (#2440).
+# The ``replies`` entry names the deterministic reply-coverage gate, which shows
+# red by design whenever a reviewer finding still lacks a reply — the job of
+# that name runs after each push's review in ``code-review.yml`` and again on
+# every reply or review in ``code-review-replies.yml``. The loop answers that
+# red by routing the unreplied threads, never as a CI failure. The
+# ``reply-coverage`` name is kept as forward-cover for status rollups that
+# still carry a legacy ``reply-coverage`` run — PRs whose head predates the
+# two-part workflow, plus the surviving dispatch-only ``reply-coverage.yml``
+# workflow for ad-hoc audits — so one of those historical advisory reds cannot
+# gate the tend-phase merge path.
 #
 # Matching is exact-name membership (case-insensitively), never substring: a
 # substring match on the advisory ``review`` token would wrongly sweep any real
 # quality gate whose name merely contains it into the advisory set. The
-# maestro_review lint/type/test now runs inside the ``package-quality`` job, so
+# AI reviewer (Answerable) is an external tool gated in its own repository, so
 # no live quality gate shares a token with ``review`` — but exact membership is
 # the rule so a future ``*review*``-named gate cannot be silently muted.
-ADVISORY_CHECK_NAMES: frozenset[str] = frozenset({"review", "reply-coverage"})
+ADVISORY_CHECK_NAMES: frozenset[str] = frozenset({"review", "replies", "reply-coverage"})
 
 # Failure/success rollup vocabulary and the item-name reader live in the single
 # CI-classification owner :mod:`maestro.ci_diagnosis` (imported above). Advisory
@@ -83,7 +208,7 @@ def _is_advisory_check(item: dict[str, Any]) -> bool:
 
 
 #: Check runs a main-ref read also drops: post-merge jobs that are not quality
-#: gates (a ``deploy`` job only publishes a deployment record), so
+#: gates (``deploy.yml``'s ``deploy`` only publishes a deployment record), so
 #: their failure must not read main as red.
 REF_NON_GATE_CHECK_NAMES: frozenset[str] = frozenset({"deploy"})
 
@@ -159,6 +284,11 @@ def _redact_run_log(text: str) -> str:
     Pure.
     """
     return secret_scan.redact_credentials(text)
+
+
+def _is_not_a_pull_request(exc: Exception) -> bool:
+    """Whether a host read failed only because the number is not a PR (#4761)."""
+    return "Could not resolve to a PullRequest" in str(exc)
 
 
 def _is_label_related_failure(stderr: str) -> bool:
@@ -294,10 +424,13 @@ class VCSClient(Protocol):
         """
         ...
 
-    def checkout_new_branch(self, branch: str) -> None:
+    def checkout_new_branch(
+        self, branch: str, start_point: str | None = None,
+    ) -> None:
         """Create and switch to a new branch.
 
-        Raises :class:`VCSError` if the branch already exists or on failure.
+        ``start_point`` cuts it from that ref (without tracking it) instead of
+        HEAD. Raises :class:`VCSError` if the branch already exists or on failure.
         """
         ...
 
@@ -423,6 +556,31 @@ class VCSClient(Protocol):
         commit history that introduced the conflicting changes for a
         single file.  Output is truncated head-only at *max_chars*.
         Best-effort — returns an empty string on failure.
+        """
+        ...
+
+    def git_log_search(
+        self,
+        nouns: Sequence[str],
+        *,
+        since: str | None = None,
+        paths: Sequence[str] = (),
+        rev: str = "HEAD",
+        max_count: int = GIT_LOG_SEARCH_MAX_COUNT,
+        time_cap_seconds: float = GIT_LOG_SEARCH_TIME_CAP_SECONDS,
+    ) -> GitLogSearch:
+        """Search history for commits touching each noun (``git log -S``).
+
+        One fixed-argv ``git log -S<noun>`` runs per noun.  A noun that is
+        too short/long, blank, or carries a control character — and any noun
+        past :data:`GIT_LOG_SEARCH_MAX_NOUNS` — is ``refused`` without
+        running git; a bad *since*, *rev*, *paths*, *max_count* (outside
+        1..GIT_LOG_SEARCH_MAX_COUNT) or *time_cap_seconds* (non-finite or
+        not positive) refuses every noun.  The whole search is capped at
+        *time_cap_seconds*: a noun whose own call hit the deadline is
+        ``time_capped``, one reached after the budget was spent is
+        ``skipped``.  Any other git failure raises :class:`VCSError`.  Read
+        by the mint L1 evidence lens.
         """
         ...
 
@@ -587,6 +745,24 @@ class VCSClient(Protocol):
         """Resolve a ref to its full commit hash, or ``None`` if it does not exist.
 
         Best-effort — returns ``None`` on any failure (invalid ref, missing, etc.).
+        """
+        ...
+
+    def commit_exists(self, sha: str) -> bool:
+        """Return whether *sha* names a commit object in the local repository.
+
+        A value that is not 7-40 hex characters is refused (``False``) without
+        reaching git. Must succeed: an unexpected git exit raises
+        :class:`VCSError`.
+        """
+        ...
+
+    def show_path(self, sha: str, path: str) -> str | None:
+        """Return *path*'s content at commit *sha*, or ``None``.
+
+        ``None`` when the commit is absent, *path* is not confined (absolute or
+        carrying ``..``), or the path does not exist at that commit. A timeout
+        or OS error raises :class:`VCSError`.
         """
         ...
 
@@ -772,14 +948,12 @@ class CodeHost(Protocol):
         """
         ...
 
-    def get_issue_state(self, number: int) -> str | None:
-        """Return ``"open"`` / ``"closed"`` for issue-or-PR *number*.
-
-        GitHub shares one number space between issues and PRs, and the
-        ``issues/{n}`` endpoint answers for both. Best-effort — returns
-        ``None`` on failure or unrecognised output.
+    def is_pull_request(self, number: int) -> bool | None:
+        """Classify *number* on the host: ``True`` = a pull request, ``False`` =
+        an issue or nothing at that number, ``None`` = the host could not answer.
         """
         ...
+
 
     def get_pr_base_branch(self, pr_number: int) -> str:
         """Fetch the base (target) branch name of a pull request.
@@ -1057,29 +1231,6 @@ class CodeHost(Protocol):
         """
         ...
 
-    def repo_exists(self, owner: str, name: str) -> bool:
-        """Check whether ``{owner}/{name}`` exists on the code host.
-
-        Best-effort — returns ``False`` on 404, ``False`` with a warning
-        on other non-zero exits (fail-open: real collisions surface at
-        repo-create time in proposal 033).
-        """
-        ...
-
-    def create_public_repo(
-        self, name: str, description: str, *, owner: str = "",
-    ) -> str:
-        """Create a public repository under *owner* (or the resolved login).
-
-        Deliberately split from any working-copy push step: the publication
-        pipeline checkpoints between repo creation and push so a crash
-        cannot leave an orphan repo whose origin we forgot. Returns the
-        canonical clone URL (``https://github.com/<owner>/<name>``).
-
-        Raises :class:`VCSError` on failure.
-        """
-        ...
-
 
 # ---------------------------------------------------------------------------
 # Subprocess implementations
@@ -1088,7 +1239,6 @@ class CodeHost(Protocol):
 # ASCII SOH (Start of Heading) — cannot appear in commit messages
 # and is not treated as whitespace by Python's str.strip().
 _COMMIT_SEP = "\x01"
-
 
 
 class SubprocessVCS:
@@ -1111,17 +1261,30 @@ class SubprocessVCS:
         self,
         cmd: list[str],
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         check: bool = True,
+        decode_replace: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         """Run a git command, raising :class:`VCSError` on failure.
 
         When *check* is ``False`` a non-zero exit is returned as a normal
         :class:`~subprocess.CompletedProcess` (so the caller can inspect
         ``returncode``) instead of raising; a timeout or OS-level error still
-        raises :class:`VCSError`.
+        raises :class:`VCSError`. *decode_replace* decodes output as UTF-8
+        with replacement characters, for content that may be binary.
         """
         try:
+            if decode_replace:
+                return subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=check,
+                    timeout=self._timeout if timeout is None else timeout,
+                    cwd=self._cwd,
+                    encoding="utf-8",
+                    errors="replace",
+                )
             return subprocess.run(
                 cmd,
                 capture_output=True,
@@ -1158,8 +1321,15 @@ class SubprocessVCS:
             raise VCSError("HEAD is detached — not on any branch")
         return branch
 
-    def checkout_new_branch(self, branch: str) -> None:
-        self._run(["git", "checkout", "-b", branch])
+    def checkout_new_branch(
+        self, branch: str, start_point: str | None = None,
+    ) -> None:
+        if start_point is None:
+            self._run(["git", "checkout", "-b", branch])
+        else:
+            self._run(
+                ["git", "checkout", "--no-track", "-b", branch, start_point],
+            )
 
     def checkout(self, branch: str) -> None:
         self._run(["git", "checkout", branch])
@@ -1347,6 +1517,62 @@ class SubprocessVCS:
                 "Failed to get file log for %s", file_path, exc_info=True,
             )
             return ""
+
+    def git_log_search(
+        self,
+        nouns: Sequence[str],
+        *,
+        since: str | None = None,
+        paths: Sequence[str] = (),
+        rev: str = "HEAD",
+        max_count: int = GIT_LOG_SEARCH_MAX_COUNT,
+        time_cap_seconds: float = GIT_LOG_SEARCH_TIME_CAP_SECONDS,
+    ) -> GitLogSearch:
+        if (
+            # A bare str satisfies Sequence[str] but would iterate per char.
+            isinstance(nouns, str) or isinstance(paths, str)
+            or not 1 <= max_count <= GIT_LOG_SEARCH_MAX_COUNT
+            or not math.isfinite(time_cap_seconds) or time_cap_seconds <= 0
+            or not _log_search_call_ok(since, paths, rev)
+        ):
+            return GitLogSearch(
+                tuple(
+                    NounSearch(n, "refused", ())
+                    for n in ((nouns,) if isinstance(nouns, str) else nouns)
+                ),
+            )
+        searches: list[NounSearch] = []
+        start = _monotonic()
+        exhausted = False
+        for index, noun in enumerate(nouns):
+            # A bare "-S" would swallow "--end-of-options" as its pickaxe
+            # string, so an empty or malformed noun never reaches git.
+            if index >= GIT_LOG_SEARCH_MAX_NOUNS or not _log_search_noun_ok(noun):
+                searches.append(NounSearch(noun, "refused", ()))
+                continue
+            if not exhausted:
+                remaining = time_cap_seconds - (_monotonic() - start)
+                exhausted = remaining <= 0
+            if exhausted:
+                searches.append(NounSearch(noun, "skipped", ()))
+                continue
+            argv = _git_log_search_argv(
+                noun, since=since, paths=paths, rev=rev, max_count=max_count,
+            )
+            try:
+                result = self._run(
+                    argv, timeout=min(self._timeout, remaining),
+                    decode_replace=True,
+                )
+            except VCSError as exc:
+                if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                    searches.append(NounSearch(noun, "time_capped", ()))
+                    continue
+                raise
+            searches.append(
+                NounSearch(noun, "searched", _parse_log_search_hits(result.stdout)),
+            )
+        return GitLogSearch(tuple(searches))
 
     def fetch(
         self, remote: str = "origin", ref: str | None = None,
@@ -1579,6 +1805,48 @@ class SubprocessVCS:
         value = result.stdout.strip()
         return value or None
 
+    def commit_exists(self, sha: str) -> bool:
+        if not _COMMIT_SHA.fullmatch(sha):
+            return False
+        result = self._run(
+            # rev-parse --verify --quiet exits 1 for a missing or non-commit
+            # object; cat-file -e with the ^{commit} peel exits 128 for a
+            # missing one, indistinguishable from an infrastructure failure.
+            [
+                "git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+                f"{sha}^{{commit}}",
+            ],
+            timeout=self._quick_timeout,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        raise VCSError(
+            f"git rev-parse --verify {sha} exited {result.returncode}: "
+            f"{result.stderr.strip()}"
+        )
+
+    def show_path(self, sha: str, path: str) -> str | None:
+        posix = PurePosixPath(path)
+        if not path or posix.is_absolute() or ".." in posix.parts:
+            return None
+        if not self.commit_exists(sha):
+            return None
+        result = self._run(
+            # cat-file blob refuses a tree, so a directory path is None.
+            ["git", "cat-file", "blob", f"{sha}:{posix.as_posix()}"],
+            timeout=self._quick_timeout,
+            check=False,
+            # The path comes from model output: a binary or non-UTF-8 blob
+            # must not escape as an unclassified UnicodeDecodeError.
+            decode_replace=True,
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout
+
     def is_ancestor(self, candidate: str, descendant: str) -> bool:
         if not candidate or not descendant:
             return False
@@ -1793,42 +2061,6 @@ class SubprocessCodeHost:
             self._cached_owner = owner
         return owner
 
-    def repo_exists(self, owner: str, name: str) -> bool:
-        try:
-            self._run(
-                ["gh", "api", f"repos/{owner}/{name}", "--silent"],
-            )
-            return True
-        except VCSError as exc:
-            msg = str(exc)
-            if "exit status 1" in msg and (
-                "Not Found" in msg or "HTTP 404" in msg
-            ):
-                return False
-            logger.warning(
-                "repo_exists inconclusive for %s/%s", owner, name,
-                exc_info=True,
-            )
-            return False
-
-    def create_public_repo(
-        self, name: str, description: str, *, owner: str = "",
-    ) -> str:
-        resolved_owner = owner or self.resolve_owner()
-        if not resolved_owner:
-            raise VCSError(
-                "create_public_repo: owner not supplied and resolve_owner "
-                "returned empty",
-            )
-        cmd = [
-            "gh", "repo", "create",
-            f"{resolved_owner}/{name}",
-            "--public",
-            "--description", description,
-        ]
-        self._run(cmd, timeout=self._pr_creation_timeout)
-        return f"https://github.com/{resolved_owner}/{name}"
-
     @staticmethod
     def _validate_repo(repo: str | None) -> tuple[str, str]:
         """Validate and split a repo string into (owner, name).
@@ -2032,8 +2264,11 @@ class SubprocessCodeHost:
             ])
             data: dict[str, str | None] = json.loads(result.stdout)
             return data.get("mergedAt") is not None
-        except (VCSError, json.JSONDecodeError):
-            logger.warning("Failed to read PR mergedAt", exc_info=True)
+        except (VCSError, json.JSONDecodeError) as exc:
+            if _is_not_a_pull_request(exc):
+                logger.info("#%d is not a pull request; mergedAt unread", pr_number)
+            else:
+                logger.warning("Failed to read PR mergedAt", exc_info=True)
             return False
 
     def is_pr_closed(self, pr_number: int) -> bool:
@@ -2045,22 +2280,34 @@ class SubprocessCodeHost:
             ])
             data: dict[str, str] = json.loads(result.stdout)
             return data.get("state") == "CLOSED"
-        except (VCSError, json.JSONDecodeError):
-            logger.warning("Failed to check PR closed status", exc_info=True)
+        except (VCSError, json.JSONDecodeError) as exc:
+            if _is_not_a_pull_request(exc):
+                logger.info("#%d is not a pull request; closed status unread", pr_number)
+            else:
+                logger.warning("Failed to check PR closed status", exc_info=True)
             return False
 
-    def get_issue_state(self, number: int) -> str | None:
+    def is_pull_request(self, number: int) -> bool | None:
         try:
             owner, name = self._validate_repo(self._repo)
             result = self._run([
                 "gh", "api", f"repos/{owner}/{name}/issues/{number}",
-                "--jq", ".state",
+                "--jq", ".pull_request != null",
             ])
-        except VCSError:
-            logger.warning("Failed to fetch issue state", exc_info=True)
+        except VCSError as exc:
+            if re.search(r"HTTP (404|410)", str(exc)):
+                logger.info("Nothing at #%d on the host; not a pull request", number)
+                return False
+            logger.warning("Failed to classify #%d as PR or issue", number, exc_info=True)
             return None
-        state = result.stdout.strip()
-        return state if state in ("open", "closed") else None
+        answer = result.stdout.strip()
+        if answer == "true":
+            return True
+        if answer == "false":
+            return False
+        logger.warning("Unexpected PR classification for #%d: %r", number, answer)
+        return None
+
 
     def get_pr_base_branch(self, pr_number: int) -> str:
         try:
@@ -2265,7 +2512,7 @@ class SubprocessCodeHost:
             "gh", "issue", "list",
             "--repo", self._repo,
             "--state", state,
-            "--json", "number,title,labels,body,createdAt",
+            "--json", "number,title,labels,body,createdAt,author",
         ]
         if labels:
             for label in labels:

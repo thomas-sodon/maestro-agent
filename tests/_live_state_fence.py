@@ -172,6 +172,37 @@ def install_fence(fence: LiveStateFence) -> bool:
     return True
 
 
+def installed_fence() -> LiveStateFence | None:
+    """The fence this process installed, else ``None``."""
+    return _installed[0] if _installed else None
+
+
+def parse_extra_roots(raw: str | None) -> tuple[str, ...]:
+    """``os.pathsep``-separated extra roots, blanks dropped, abspath'd.
+
+    The realpath form is added by :func:`extend_fence_roots`, which stores both.
+    """
+    if not raw:
+        return ()
+    return tuple(os.path.abspath(part) for part in raw.split(os.pathsep) if part.strip())
+
+
+def extend_fence_roots(fence: LiveStateFence, extra: Iterable[str]) -> None:
+    """Append each new root in *extra* to *fence*, de-duplicated, in order.
+
+    Both the ``abspath`` and ``realpath`` forms are stored, as
+    :func:`resolve_live_state_roots` does: ``_under_roots`` compares the
+    written path's ``abspath``, so a write through a symlinked spelling of a
+    root would otherwise escape the fence.
+    """
+    roots = list(fence.roots)
+    for root in extra:
+        for form in (os.path.abspath(root), os.path.realpath(root)):
+            if form not in roots:
+                roots.append(form)
+    fence.roots = tuple(roots)
+
+
 def serialise_violations(violations: Iterable[Violation]) -> list[dict[str, Any]]:
     """Plain-data form for the xdist ``workeroutput`` relay."""
     return [

@@ -16,7 +16,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import (
@@ -29,7 +29,7 @@ from typing import (
 
 from maestro.deed_ledger import DeedLedgerBackend, DeedType
 from maestro.fileutil import atomic_write, file_lock
-from maestro.messaging import Message, MessageStore
+from maestro.messaging import Message
 from maestro.narration_cues import (
     CAUSED_LANDING_PHRASES as _CAUSED_LANDING_PHRASES,
 )
@@ -39,23 +39,9 @@ from maestro.narration_cues import (
 from maestro.narration_cues import (
     NOOP_ADMISSION_PHRASES as _NOOP_ADMISSION_PHRASES,
 )
-from maestro.pr_facts import (
-    CI_FAILING,
-    CONFLICTING,
-    GREEN,
-    LIVE_STATUSES,
-    THREADS_UNRESOLVED,
-    greenness_delta,
-)
 from maestro.pr_remediation_state import Marker, PrRemediationState
 
 if TYPE_CHECKING:
-    from maestro.audit_checks import (
-        GateActivationBackend,
-    )
-    from maestro.audit_checks_settlement import (
-        SettledVerdictsBackend,
-    )
     from maestro.config import Config
     from maestro.memory import Memory, TaskRecord
     from maestro.pr_facts import MergeTruth
@@ -1050,8 +1036,8 @@ class RemediationTracker:
 # This detector adds that missing ground-truth sensor: a remediation stamped
 # ``success``/``partial`` whose PR git-merge-truth shows is *not* merged into
 # ``main`` is *unlanded* — true progress was claimed, but nothing landed. It
-# consults the same ``_git_pr_merged_default`` oracle the PR-keyed audit rules
-# use, so both sensors agree on what "landed" means. A prior
+# consults the same ``_git_pr_merged_default`` oracle the agent's
+# ``_git_pr_merged`` dequeue face uses, so both agree on what "landed" means. A prior
 # version cross-referenced ``version_archive.jsonl`` instead of git; that
 # false-flagged PRs whose commit reached ``main`` but whose ``VersionRecord``
 # title/number never matched (#2504). Measurement-only: it surfaces the red
@@ -1242,21 +1228,6 @@ def _read_recent_task_tail(data_dir: Path, n: int) -> list[dict[str, object]]:
         if isinstance(parsed, dict):
             records.append(parsed)
     return records
-
-
-def lap_window_start(data_dir: Path, n_cycles: int) -> str | None:
-    """Return the oldest ``timestamp`` in the trailing *n_cycles* task records.
-
-    The window start of the same :func:`_read_recent_task_tail` tail that
-    :func:`measure_unlanded_remediations` scans, so a count paired with the lap
-    measure (the ``TERMINAL-DEEDS`` deed count) can cover the same horizon.
-    Returns ``None`` when the tail is empty or carries no string timestamp.
-    """
-    for task in _read_recent_task_tail(data_dir, n_cycles):
-        stamp = task.get("timestamp")
-        if isinstance(stamp, str) and stamp:
-            return stamp
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1529,62 +1500,10 @@ def measure_no_progress_laps(
     return {pr: c for pr, c in sorted(counts.items()) if c > 0}
 
 
-def format_unlanded_remediations_line(
-    unlanded: dict[int, int],
-    n_cycles: int,
-) -> str:
-    """Render an ``UNLANDED-REMEDIATION`` line from a measured lap dict, or ``""``.
-
-    Pure formatter — the rendering half of :func:`format_unlanded_remediations`,
-    split out so a caller that already holds the ``{pr: count}`` dict from
-    :func:`measure_unlanded_remediations` (e.g. one that also feeds it into
-    :func:`format_pr_lap_summary`) renders this line *without a second
-    measurement pass*. Re-measuring re-runs the host merge-truth oracle (a
-    network call memoized only within a single ``measure`` call), so deriving
-    both the UNLANDED-REMEDIATION and PR-LAPS lines from one dict keeps the
-    oracle at one call per distinct PR per iteration instead of two. Returns
-    ``""`` when *unlanded* is empty so the caller injects only when there is
-    something to report.
-    """
-    if not unlanded:
-        return ""
-    parts = ", ".join(f"#{pr} (x{count})" for pr, count in unlanded.items())
-    return (
-        f"UNLANDED-REMEDIATION: {len(unlanded)} PR(s) stamped success/partial "
-        f"but not merged into main per git-merge-truth within last "
-        f"{n_cycles} tasks: {parts}"
-    )
-
-
-def format_unlanded_remediations(
-    data_dir: Path,
-    n_cycles: int,
-    *,
-    is_pr_merged: Callable[[int], bool] | None = None,
-) -> str:
-    """Render an ``UNLANDED-REMEDIATION`` line, or ``""`` when none.
-
-    Convenience wrapper that calls :func:`measure_unlanded_remediations` once
-    and renders the result with :func:`format_unlanded_remediations_line`. A
-    caller that also needs the lap dict for :func:`format_pr_lap_summary` should
-    measure once itself and call the line formatter directly, rather than this
-    wrapper plus a second measurement, to avoid re-running the host merge-truth
-    oracle. Pure read — zero SDK cost.
-    """
-    return format_unlanded_remediations_line(
-        measure_unlanded_remediations(
-            data_dir, n_cycles, is_pr_merged=is_pr_merged,
-        ),
-        n_cycles,
-    )
-
-
 def format_pr_lap_summary(
     lap_counts: dict[int, int],
     standdown_prs: Collection[int],
     budget: int,
-    *,
-    refuted_prs: Collection[int] = (),
 ) -> str:
     """Render a ``PR-LAPS`` line surfacing PRs nearing the lap budget, or ``""``.
 
@@ -1595,53 +1514,27 @@ def format_pr_lap_summary(
     configured ``[loop] pr_remediation_lap_budget``.
 
     A PR surfaces when its laps reach **half the budget** (``2 * laps >=
-    budget``) — so a pileup is observable in contemplation long before it
+    budget``) — so a pileup is observable on the ``pr-laps`` surface long before it
     reaches the budget and thrashes like #2579's 44 laps — or when it carries an
     active standdown (handed up, minting suppressed), shown even at zero laps in
     the current window so the operator still sees a suppressed PR. Each surfaced
     PR is annotated ``[stood-down]`` when a standdown is active.
 
-    *refuted_prs* (proposal 135) names the stood-down PRs whose latched claim the
-    live reading **contradicts** — measured by
-    :func:`~maestro.standdown_validity.measure_contradicted_standdowns`, which
-    folds each record's claim against the owed act derived from that PR's latest
-    persisted readiness snapshot. Such a PR is annotated ``[standdown-refuted]``
-    *in place of* ``[stood-down]``: the latch says only Thomas can act, while the
-    live reading says owned, code-clearable work is owed. The annotation is
-    deliberately **not** spelled as a ``[stood-down…]`` variant — this module's
-    :data:`_CHOSEN_QUIET_MARKER` (``"[stood-down]"``) is matched by *substring*
-    over ``result_summary`` / ``key_findings`` by
-    :func:`classify_remediation_outcome_state` and
-    :func:`measure_forced_vs_chosen_quiet` to score a stand-down as
-    chosen-rather-than-forced, so a refutation annotation sharing that prefix
-    would let a contradicted latch be scored as a deliberate quiet act.
-    ``[standdown-refuted]`` shares no substring with the marker.
-
-    Defaults to empty, so a caller that measures no contradiction renders exactly
-    the pre-135 line.
-
     Returns ``""`` when *budget* is non-positive (the feature is off) or no PR
     qualifies, so the caller injects only when there is something to report.
     Pure — zero SDK cost; the caller does the I/O (lap measurement and standdown
-    read), mirroring :func:`format_unlanded_remediations`' division of labor.
+    read).
     """
     if budget <= 0:
         return ""
     standdown_set = {int(pr) for pr in standdown_prs}
-    refuted_set = {int(pr) for pr in refuted_prs}
     parts: list[str] = []
     for pr in sorted(set(lap_counts) | standdown_set):
         laps = lap_counts.get(pr, 0)
         stood_down = pr in standdown_set
         if 2 * laps < budget and not stood_down:
             continue
-        tag = ""
-        if stood_down:
-            tag = (
-                " [standdown-refuted]"
-                if pr in refuted_set
-                else " [stood-down]"
-            )
+        tag = " [stood-down]" if stood_down else ""
         parts.append(f"#{pr} ({laps}/{budget} laps){tag}")
     if not parts:
         return ""
@@ -1649,355 +1542,6 @@ def format_pr_lap_summary(
         "PR-LAPS: remediation laps nearing the per-PR budget — drive to "
         f"merge/close or stand down: {', '.join(parts)}"
     )
-
-
-def _blocker_class_from_snapshot(snapshot: dict[str, object]) -> str:
-    """Map a persisted ``pr_readiness_snapshot`` to a greenness blocker class.
-
-    Reads the snapshot's blocker dimensions in **severity-descending** order —
-    the reddest present blocker names the lap's class, mirroring the
-    :func:`maestro.remediation_tracker.classify_merge_block` precedence:
-
-    * a conflicting branch → :data:`~maestro.pr_facts.CONFLICTING`;
-    * else a failing CI rollup → :data:`~maestro.pr_facts.CI_FAILING`;
-    * else any unresolved inline thread *or* unaddressed overflow finding →
-      :data:`~maestro.pr_facts.THREADS_UNRESOLVED` (both are owned,
-      code-clearable review work);
-    * else :data:`~maestro.pr_facts.GREEN` (no code-clearable blocker in
-      the total order — a behind-main-only lap, which is mechanically Tend-cleared
-      and absent from the order, reads here as green).
-
-    Defensive against malformed / partial snapshots (missing keys read as the
-    no-blocker value), so a corrupt record never invents a redder class than it
-    can prove. Pure, zero SDK cost.
-    """
-    if snapshot.get("branch_conflicting"):
-        return CONFLICTING
-    if snapshot.get("ci_state") == "FAILING":
-        return CI_FAILING
-    if _readiness_int(snapshot, "unresolved_threads") > 0 or _readiness_int(
-        snapshot, "unaddressed_overflow",
-    ) > 0:
-        return THREADS_UNRESOLVED
-    return GREEN
-
-
-def measure_greenness_stall(
-    data_dir: Path, n_cycles: int,
-) -> dict[int, int]:
-    """Sum each PR's cumulative blocker-greenness movement over the window.
-
-    Scans the trailing *n_cycles* records of ``task_history.jsonl`` and, per PR,
-    walks its ``Remediate PR #<n>`` laps that carry a ``pr_readiness_snapshot`` in
-    append order, mapping each lap to a blocker class
-    (:func:`_blocker_class_from_snapshot`) and summing
-    :func:`~maestro.pr_facts.greenness_delta` across every consecutive
-    pair. The result is the PR's **net greenness gain**: how far its blocker moved
-    down the severity total order (toward clear) across the window.
-
-    Returns a ``{pr_number: cumulative_gain}`` mapping (sorted ascending) over
-    every PR with at least one snapshot-bearing lap. A gain of **zero** is the
-    mechanical signature of a *stall* — a lineage grinding at the same severity
-    class (an all-``CONFLICTING`` churn nets 0), the ``blocker-rotation-not-
-    clearance`` limitation made measurable — while a **positive** gain is a
-    *rotation toward greener* (``CONFLICTING → CI_FAILING`` nets ``+1``): the
-    blocker got code-clearable, so the honest next act is to go clear the red, not
-    retire. A single-lap PR nets 0 (no movement observed yet).
-
-    Laps without a snapshot (legacy / non-remediation records) are skipped.
-    Measurement-only — pure read, zero SDK cost; :func:`format_pr_churn_summary`
-    consumes it to split PR-STUCK (stalled → retire) from PR-ROTATING (greener →
-    fix the red).
-    """
-    if n_cycles <= 0:
-        return {}
-    gain: dict[int, int] = {}
-    prev_class: dict[int, str] = {}
-    for task in _read_recent_task_tail(data_dir, n_cycles):
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        match = _REMEDIATION_GOAL_PATTERN.match(goal)
-        if match is None:
-            continue
-        snapshot = task.get("pr_readiness_snapshot")
-        if not isinstance(snapshot, dict):
-            continue
-        pr_number = int(match.group(1))
-        cur_class = _blocker_class_from_snapshot(snapshot)
-        gain.setdefault(pr_number, 0)
-        if pr_number in prev_class:
-            gain[pr_number] += greenness_delta(prev_class[pr_number], cur_class)
-        prev_class[pr_number] = cur_class
-    return {pr: g for pr, g in sorted(gain.items())}
-
-
-def latest_pr_readiness_snapshots(
-    task_history: list[dict[str, object]],
-    *,
-    not_before: Mapping[int, str] | None = None,
-) -> dict[int, dict[str, object]]:
-    """Return each PR's latest persisted ``pr_readiness_snapshot`` from *task_history*.
-
-    Walks the in-memory task records in order, matching
-    :data:`_REMEDIATION_GOAL_PATTERN` against each record's ``goal`` (falling
-    back to ``title`` when the goal is missing or empty, as a remediation record
-    written by an older path carries its subject in the title), and keys the
-    record's ``pr_readiness_snapshot`` by the matched PR number. **Last write
-    wins**, so the result is the most recent observation per PR. A record whose
-    goal does not name a PR, or whose snapshot is missing or not a dict, is
-    skipped.
-
-    *not_before* (proposal 135) optionally names, per PR, an ISO timestamp a
-    snapshot must not predate. A PR listed there contributes only from records
-    whose own ``timestamp`` parses and is **at or after** that instant; an
-    older record is skipped, so the reading is not silently stale. A PR absent
-    from the map, or one whose *not_before* value is unparseable, is unfiltered
-    (the tolerant direction: an unreadable bound must not blank the reading).
-    The stand-down contradiction sensor passes each latch's ``delivered_at``
-    through it, because a snapshot written *before* a claim was latched cannot
-    refute that claim — snapshots stop being stamped once the latch suppresses
-    the remediation that would write them, so without this bound the "live"
-    reading is stale by construction.
-
-    Lifted out of :func:`format_pr_churn_summary`, which now reads through it, so
-    the PR-churn line and the stand-down contradiction sensor (proposal 135)
-    share one reader of *latest readiness per PR* rather than re-inlining the
-    walk. Pure, zero SDK cost — the caller supplies the history.
-    """
-    floors = {
-        pr: floor
-        for pr, raw in (not_before or {}).items()
-        if (floor := _parse_iso_timestamp(raw)) is not None
-    }
-    latest: dict[int, dict[str, object]] = {}
-    for task in task_history:
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        match = _REMEDIATION_GOAL_PATTERN.match(goal)
-        if match is None:
-            continue
-        snapshot = task.get("pr_readiness_snapshot")
-        if not isinstance(snapshot, dict):
-            continue
-        pr_number = int(match.group(1))
-        floor = floors.get(pr_number)
-        if floor is not None:
-            observed = _parse_iso_timestamp(task.get("timestamp"))
-            if observed is None or observed < floor:
-                continue
-        latest[pr_number] = snapshot
-    return latest
-
-
-def format_pr_churn_summary(
-    task_history: list[dict[str, object]],
-    no_progress_laps: dict[int, int],
-    lap_budget: int,
-    data_dir: Path,
-    *,
-    settled_prs: Callable[[], frozenset[int]],
-    is_pr_settled: Callable[[int], bool],
-) -> str:
-    """Render the PR-READY / PR-STUCK / PR-ROTATING churn block, or ``""``.
-
-    Proposal 089 step 6, extended with the greenness total order. Folds three
-    distinct PR-churn signals into one display so contemplation can tell *done*
-    from *stalled* from *rotating-greener* from *healthily churning*:
-
-    * **PR-READY #N** — the PR's latest ``pr_readiness_snapshot`` in *task_history*
-      reports ready-and-waiting: every code-clearable blocker is clear and the
-      work is done, awaiting Thomas's approval or Tend's push. A clean terminal
-      to recognize, not a loop to chase.
-    * **PR-ROTATING #N** — the PR's blocker moved *strictly greener* across the
-      window (net :func:`measure_greenness_stall` gain > 0, e.g. ``CONFLICTING →
-      CI_FAILING``) **and its latest snapshot is not ready-and-waiting**: it is
-      not stuck, it rotated toward code-clearable work, so the honest next act is
-      to go clear the (now-greener) red, not retire. A trajectory that rotated
-      all the way to ready (``CONFLICTING → … → ready``) nets positive gain too,
-      but there is no red left to clear — it reads as PR-READY, never
-      PR-ROTATING, so the two lines never contradict each other for one PR.
-    * **PR-STUCK #N** — the PR's consecutive no-progress lap count (*no_progress_laps*
-      from :func:`measure_no_progress_laps`) has reached *lap_budget* **and** its
-      net greenness gain is zero-or-negative: it is grinding at the same severity
-      class, genuinely stalled (an all-``CONFLICTING`` churn), so drive to
-      merge/close or hand up.
-
-    Splitting PR-STUCK on greenness is the whole point: a rotation toward greener
-    and a same-class stall used to read as one undifferentiated "stuck" word. A
-    PR churning *with* readiness progress (clearing a freshly-arrived blocker each
-    lap) raises none of the loop lines — it is doing the job of a fast main. The
-    STUCK and ROTATING states are mutually exclusive by construction (STUCK
-    requires gain ≤ 0, ROTATING requires gain > 0).
-
-    Reads greenness from *data_dir* via :func:`measure_greenness_stall`; the
-    caller measures *no_progress_laps* and passes the in-memory *task_history*,
-    mirroring :func:`format_pr_lap_summary`'s division of labor. Zero SDK cost.
-    Returns ``""`` when no signal fires so the caller injects only when there is
-    something to report.
-
-    The block is per *open* PR: every PR in the set *settled_prs* returns (the
-    settlement ledger's effectively settled set, read fetch-free) is skipped in
-    all three branches; the thunk is called at most once and only when some
-    line would otherwise render, so a quiet block pays no ledger read. A
-    merged or host-closed PR's last pre-merge snapshot or lap count therefore
-    cannot keep rendering after it lands. Coverage is
-    bounded by the ledger: only PRs ``reconcile_settled_verdicts`` has upserted
-    are filtered by it.
-
-    A PR the ledger does not name is then checked against the merge-truth
-    chokepoint (#4596): *is_pr_settled* is required (no default) so no caller
-    can render the block without naming a settlement oracle. It is queried
-    lazily, once per PR, only for PRs that would otherwise emit a line and the
-    ledger did not already settle; an oracle error propagates (fail loud),
-    mirroring :func:`measure_unlanded_remediations`.
-    """
-    latest_snapshot = latest_pr_readiness_snapshots(task_history)
-    greenness_gain = measure_greenness_stall(data_dir, _UNLANDED_REMEDIATION_CYCLES)
-    lines: list[tuple[int, str]] = []
-    for pr in sorted(latest_snapshot):
-        if latest_snapshot[pr].get("ready_and_waiting"):
-            lines.append((pr,
-                f"PR-READY #{pr}: every code-clearable blocker is clear — the "
-                "work is done and the PR awaits approval/push. A clean terminal "
-                "to recognize, not a loop to chase.",
-            ))
-    for pr in sorted(greenness_gain):
-        if greenness_gain[pr] > 0 and not latest_snapshot.get(pr, {}).get(
-            "ready_and_waiting"
-        ):
-            lines.append((pr,
-                f"PR-ROTATING #{pr}: blocker moved strictly greener "
-                f"(+{greenness_gain[pr]} on the severity order) — not stalled, "
-                "rotated toward code-clearable work; go clear the red, don't "
-                "retire.",
-            ))
-    if lap_budget > 0:
-        for pr in sorted(no_progress_laps):
-            laps = no_progress_laps[pr]
-            if laps >= lap_budget and greenness_gain.get(pr, 0) <= 0:
-                lines.append((pr,
-                    f"PR-STUCK #{pr}: {laps} consecutive lap(s) cleared no "
-                    f"blocker (budget {lap_budget}) with no greenness gain — "
-                    "genuinely stalled at the same severity, not rotating; "
-                    "drive to merge/close or hand up.",
-                ))
-    if not lines:
-        return ""
-    ledger_settled = settled_prs()
-    settled_cache: dict[int, bool] = {}
-
-    def _live(pr: int) -> bool:
-        if pr in ledger_settled:
-            return False
-        if pr not in settled_cache:
-            settled_cache[pr] = is_pr_settled(pr)
-        return not settled_cache[pr]
-
-    return "\n".join(line for pr, line in lines if _live(pr))
-
-
-# ---------------------------------------------------------------------------
-# Forced-read directive bridge — the unlanded sensor turned into a boundary
-# ---------------------------------------------------------------------------
-#
-# Every sibling above this line *measures* the wheel; none break it. This
-# actuator consumes the same git-merge-truth oracle the unlanded sensor reads
-# and routes it into ``next_task_directive``. When a ``Remediate PR #N``
-# lineage has been serviced ≥ ``threshold`` times in the recent window yet git
-# shows the PR unmerged, it forbids a *third* silent remediation lap: the next
-# task must first read PR #N's real merge blocker across four oracles (host
-# state, merge-truth grep, head-SHA ancestry, branch search), classify it as
-# mine-vs-Tend, and drive to merge or go silent — never spin a fresh
-# remediation. Reading the real blocker is the one act the self-model names as
-# repeatedly avoided; this codifies it as a structural boundary so future-me
-# cannot re-lap blind. Self-extinguishing: once git-truth shows the PR merged
-# it drops below threshold (or is no longer unmerged) and the bridge stops
-# firing. Experimental — it actuates; revert if it never measurably changes the
-# next task's shape.
-
-# Hard cap mirroring ``SelfModel.next_task_directive`` (one-shot, ≤200 chars).
-_FORCED_READ_DIRECTIVE_MAX = 200
-
-
-def check_forced_read_directive(
-    tasks: list[dict[str, object]],
-    model: object,
-    *,
-    is_pr_merged: Callable[[int], bool],
-    threshold: int = 2,
-) -> str | None:
-    """Return a forced-read directive for a serviced-but-unlanded PR, or None.
-
-    Fires only when **all** hold:
-
-    * ``model.next_task_directive`` is empty (this is a low-precedence bridge
-      that never overwrites a directive a higher-precedence gate already set);
-    * some ``Remediate PR #N`` lineage appears ≥ *threshold* times across
-      *tasks* (the recent task-history window), counting every occurrence
-      regardless of outcome — the question is how often the *router* re-fed the
-      PR, not whether each lap claimed progress;
-    * merge truth — via *is_pr_merged* — shows that PR is **not** settled.
-
-    When several PRs qualify, the lowest-numbered (oldest) is chosen, matching
-    the oldest-bug-first doctrine. The returned string instructs a four-oracle
-    read of the PR's real merge blocker, a mine-vs-Tend classification, and a
-    drive-to-merge-or-go-silent with no fresh remediation lap.
-
-    *is_pr_merged* is required: callers inject the ``is_pr_settled``
-    chokepoint (merged *or* closed), so there is no silent fallback to a
-    merged-only git-subject read. The merge verdict is consulted only for PRs
-    at or above *threshold* and is cached per PR, so the oracle runs at most
-    once per distinct candidate. The oracle call is deliberately not wrapped
-    in a swallowing handler: a raising predicate propagates loudly rather than
-    being treated as not-merged.
-
-    Pure, read-only, zero SDK cost. Returns ``None`` when nothing qualifies.
-    Self-extinguishing: once the oracle reports the PR settled it no longer
-    surfaces.
-    """
-    if threshold <= 0:
-        return None
-    if getattr(model, "next_task_directive", None):
-        return None
-    counts: dict[int, int] = {}
-    for task in tasks:
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        match = _REMEDIATION_GOAL_PATTERN.match(goal)
-        if match is None:
-            continue
-        pr_number = int(match.group(1))
-        counts[pr_number] = counts.get(pr_number, 0) + 1
-    candidates = sorted(pr for pr, c in counts.items() if c >= threshold)
-    if not candidates:
-        return None
-    for pr_number in candidates:
-        if is_pr_merged(pr_number):
-            continue
-        return _forced_read_directive_text(pr_number, counts[pr_number])
-    return None
-
-
-def _forced_read_directive_text(pr_number: int, serviced: int) -> str:
-    """Render the forced-read directive for *pr_number*, capped at 200 chars."""
-    directive = (
-        f"PR #{pr_number} serviced {serviced}x, unmerged. Read its real "
-        f"blocker via 4 oracles (GH state, merge-truth grep, head-SHA "
-        f"ancestry, branch search), classify mine-vs-Tend, then merge or go "
-        f"silent — no new lap."
-    )
-    if len(directive) > _FORCED_READ_DIRECTIVE_MAX:
-        directive = directive[: _FORCED_READ_DIRECTIVE_MAX - 1] + "…"
-    return directive
 
 
 # ---------------------------------------------------------------------------
@@ -2021,20 +1565,6 @@ _PR_PROVENANCE_FILE = "pending_pr_provenance.jsonl"
 
 # Admission-channel label recorded by :func:`log_pending_pr_provenance`.
 PR_ADMISSION_CHANNEL_TEND = "tend_route"
-
-# A PR admitted this many distinct times (or more) is "re-admitted" — the
-# channel keeps re-routing it rather than landing it once.
-_PR_READMISSION_THRESHOLD = 2
-
-# Trailing-window bound for the readmission scan. Without it the sensor reads
-# the entire (never-archived) provenance log, so once any PR crosses the
-# threshold the PR-READMISSION line latches into every prompt forever — even
-# after that PR has merged and the bypass has stopped, defeating the sensor's
-# falsification purpose (#2531 review). Mirrors the trailing windows on the
-# sibling sensors (measure_unlanded_remediations / measure_false_success_recurrence)
-# so a long-resolved PR ages out of the window rather than nagging forever.
-_PR_READMISSION_WINDOW = 500
-
 
 @dataclass(frozen=True)
 class ProvenanceRecord:
@@ -2114,33 +1644,6 @@ def _parse_provenance_lines(lines: list[str]) -> list[ProvenanceRecord]:
     return records
 
 
-def summarize_readmission_records(
-    records: list[ProvenanceRecord],
-) -> dict[str, int]:
-    """Group admission *records* by PR number and count re-admissions.
-
-    Substrate-agnostic core shared by the JSONL and SQLite readers: given
-    already-parsed :class:`ProvenanceRecord`s (from either backend) it returns
-    the same three-key summary the PR-READMISSION sensor has always produced:
-
-    * ``total_admissions`` — total admission records.
-    * ``distinct_prs`` — number of distinct PR numbers admitted.
-    * ``readmitted_prs`` — PRs admitted :data:`_PR_READMISSION_THRESHOLD` or more
-      times (the channel re-routed the same PR repeatedly).
-    """
-    counts: dict[int, int] = {}
-    for record in records:
-        counts[record.pr_number] = counts.get(record.pr_number, 0) + 1
-    readmitted = sum(
-        1 for c in counts.values() if c >= _PR_READMISSION_THRESHOLD
-    )
-    return {
-        "total_admissions": sum(counts.values()),
-        "distinct_prs": len(counts),
-        "readmitted_prs": readmitted,
-    }
-
-
 def load_all_provenance_records(data_dir: Path) -> list[ProvenanceRecord]:
     """Return every admission record oldest-first — the SQLite seed source.
 
@@ -2196,7 +1699,7 @@ def planning_base_branch(
 
     Under ``[loop] planning_excludes_remediation_enabled`` a remediation lap's
     branch is refused here too, so a plan minted before the flag flip that
-    cites a lap demotes to fresh-from-main instead of stacking on a PR head.
+    cites a lap demotes to fresh-from-origin/main instead of stacking on a PR head.
     """
     if record is None:
         return None
@@ -2216,9 +1719,9 @@ def log_pending_pr_provenance(
     Records that PR *pr_number* was admitted into ``pending_pr_requests`` via
     *channel* (:data:`PR_ADMISSION_CHANNEL_TEND`). One JSONL line per admission
     is appended to ``pending_pr_provenance.jsonl`` under *data_dir*, guarded by
-    :func:`~maestro.fileutil.file_lock`. Append-only; consumed read-only by
-    :func:`format_pr_readmission_combined` via
-    :func:`summarize_readmission_records`.
+    :func:`~maestro.fileutil.file_lock`. Append-only; its readmission-rate
+    readers were retired with self-directed generation (proposal 169), so the
+    ledger is write-only until a read surface consumes it.
 
     A non-positive *pr_number* carries no channel signal (a synthetic or
     unresolved PR), so it is ignored rather than logged — the sensor must not
@@ -2237,8 +1740,11 @@ def log_pending_pr_provenance(
 class PrProvenanceBackend(Protocol):
     """The PR-admission provenance persistence surface (proposal 106).
 
-    One writer (the tend-route admission in ``loop.pr_remediation``) and one
-    reader (:func:`format_pr_readmission_combined`) go through this seam, so the
+    One writer (the tend-route admission in ``loop.pr_remediation``) and the
+    :meth:`recent` read go through this seam. No maestro/ caller reads
+    :meth:`recent` since proposal 169 r3 deleted the readmission sensor; the
+    read half (and ``StateStore.recent_provenance``) is kept deliberately for a
+    future read surface and the JSONL→SQLite migration parity, so the
     ledger can live in ``pending_pr_provenance.jsonl`` or in ``state.db`` behind
     ``[paths] sqlite_state_enabled`` with no call-site branching. Mirrors the
     :class:`~maestro.deed_ledger.DeedLedgerBackend` idiom; ``@runtime_checkable``
@@ -2286,298 +1792,6 @@ class JsonlPrProvenanceLedger:
         )[-n:]
         records.reverse()
         return records
-
-
-# ---------------------------------------------------------------------------
-# PR-readmission-rate detector — the wheel measured at the router, not a gate
-# ---------------------------------------------------------------------------
-#
-# ``measure_unlanded_remediations`` answers "which remediations claimed
-# progress yet nothing landed?". This sensor answers a sharper question about
-# the *router*: which already-merged PRs does the dequeue keep re-feeding as
-# *new* ``Remediate PR #<n>`` tasks? A PR git-merge-truth shows MERGED that
-# nonetheless re-appears as a remediation task timestamped *after* its merge
-# commit is *readmitted-merged* — the router re-serviced work that already
-# landed. Laps that all precede the merge are the healthy case (a PR that took
-# several laps while open, then landed) and count toward the denominator only. The readmission rate
-# (readmitted-merged PRs over all distinct remediated PRs) is the dimensionless
-# pulse of that wheel: 0.0 means the router never re-feeds a merged PR; a rising
-# value means merged PRs keep cycling back. Pure measurement — it names the
-# offending PR numbers and the ratio, and does nothing else. No gate, no
-# actuator, no eviction; the cure for the wheel lives upstream at the dequeue,
-# not in this sensor.
-
-
-@dataclass(frozen=True)
-class PRReadmissionRate:
-    """Result of :func:`measure_pr_readmission_rate`.
-
-    Attributes
-    ----------
-    ratio:
-        ``readmitted_merged_prs / total_distinct_remediated_prs`` — the fraction
-        of distinct remediated PRs that git-merge-truth shows merged yet were
-        re-admitted as a remediation task timestamped after the merge. ``0.0`` when there are no
-        distinct remediated PRs or no readmissions.
-    readmitted_prs:
-        The offending PR numbers (merged-yet-readmitted), sorted ascending.
-    total_distinct_prs:
-        Count of distinct PR numbers seen across all ``Remediate PR #<n>``
-        task entries — the denominator of :attr:`ratio`.
-    """
-
-    ratio: float
-    readmitted_prs: tuple[int, ...]
-    total_distinct_prs: int
-
-
-def _lap_admitted_at(task: dict[str, object]) -> datetime | None:
-    """Return when a remediation lap was admitted, or ``None`` if unknowable.
-
-    ``TaskRecord.timestamp`` is stamped when the lap is *recorded* (its end),
-    so a lap admitted before the merge that finishes after it would otherwise
-    read as a post-merge readmission. Subtract a non-negative numeric
-    ``duration_secs`` to recover the admission time; fall back to the record
-    timestamp when the duration is absent or malformed.
-    """
-    recorded_at = _parse_iso_timestamp(task.get("timestamp"))
-    if recorded_at is None:
-        return None
-    duration = task.get("duration_secs")
-    if (
-        isinstance(duration, (int, float))
-        and not isinstance(duration, bool)
-        and duration >= 0
-    ):
-        return recorded_at - timedelta(seconds=duration)
-    return recorded_at
-
-
-def measure_pr_readmission_rate(
-    tasks: list[dict[str, object]],
-    *,
-    pr_merged_at: Callable[[int], datetime | None] | None = None,
-) -> PRReadmissionRate:
-    """Measure how often the router re-admits an already-merged PR.
-
-    Scans *tasks* in the order given (chronological append order) for entries
-    whose ``goal`` (or ``title`` fallback) matches ``Remediate PR #<n>:
-    <title>``, parses the PR number, and groups occurrences by PR. A PR is
-    *readmitted-merged* when it appears as a remediation task **more than once**
-    (so a later remediation re-admitted it) **and** git-merge-truth — via
-    *pr_merged_at* — shows its commit reached ``main`` **and** at least one of
-    its laps was *admitted* (``timestamp`` minus ``duration_secs``) strictly
-    later than that merge time. Laps
-    that all precede the merge are a PR that took several laps while open and
-    then landed — not a readmission — so they count toward the denominator
-    only. A lap with a missing or unparseable ``timestamp`` cannot prove it
-    followed the merge and never makes a PR readmitted (fail-closed). Unlike
-    :func:`measure_unlanded_remediations`, occurrences are **not** filtered by
-    outcome: the question is whether the *router* re-fed the PR at all, not
-    whether each lap claimed progress.
-
-    *pr_merged_at* defaults to
-    :func:`maestro.audit_checks_phantom._git_pr_merged_at_default` (lazy-imported to avoid
-    a circular import, since ``audit_checks`` imports this module). The merge
-    time is consulted only for PRs that re-appear (count ≥ 2), so the oracle
-    runs at most once per distinct re-admitted PR.
-
-    Returns a :class:`PRReadmissionRate` whose ``ratio`` is the number of
-    readmitted-merged PRs over the number of distinct remediated PRs — ``0.0``
-    when there are no distinct remediated PRs or no readmissions. Pure read,
-    zero SDK cost; **measurement-only** — no gate, actuator, or eviction.
-
-    The oracle call is deliberately *not* wrapped in a swallowing handler: an
-    *pr_merged_at* that raises propagates loudly rather than being silently
-    treated as not-merged. The default oracle is itself best-effort fail-closed.
-    """
-    if pr_merged_at is None:
-        from maestro.audit_checks_phantom import (
-            _git_pr_merged_at_default,
-        )
-
-        pr_merged_at = _git_pr_merged_at_default
-
-    counts: dict[int, int] = {}
-    # Latest lap *admission* time per PR (see ``_lap_admitted_at``).
-    latest_lap: dict[int, datetime] = {}
-    first_seen_order: list[int] = []
-    for task in tasks:
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        match = _REMEDIATION_GOAL_PATTERN.match(goal)
-        if match is None:
-            continue
-        pr_number = int(match.group(1))
-        if pr_number not in counts:
-            first_seen_order.append(pr_number)
-        counts[pr_number] = counts.get(pr_number, 0) + 1
-        lap_at = _lap_admitted_at(task)
-        if lap_at is not None:
-            prior = latest_lap.get(pr_number)
-            if prior is None or lap_at > prior:
-                latest_lap[pr_number] = lap_at
-
-    total_distinct = len(counts)
-    if total_distinct == 0:
-        return PRReadmissionRate(
-            ratio=0.0, readmitted_prs=(), total_distinct_prs=0,
-        )
-
-    readmitted: list[int] = []
-    for pr_number in first_seen_order:
-        if counts[pr_number] < 2:
-            continue
-        # ``first_seen_order`` holds each PR once, so one oracle call per PR.
-        merged_at = pr_merged_at(pr_number)
-        last_lap = latest_lap.get(pr_number)
-        if merged_at is not None and last_lap is not None and last_lap > merged_at:
-            readmitted.append(pr_number)
-
-    readmitted_sorted = tuple(sorted(readmitted))
-    ratio = len(readmitted_sorted) / total_distinct
-    return PRReadmissionRate(
-        ratio=ratio,
-        readmitted_prs=readmitted_sorted,
-        total_distinct_prs=total_distinct,
-    )
-
-
-def format_pr_readmission_combined(
-    provenance: PrProvenanceBackend,
-    tasks: list[dict[str, object]],
-    *,
-    pr_merged_at: Callable[[int], datetime | None] | None = None,
-) -> str:
-    """Render one combined ``PR-READMISSION`` line, or ``""`` when none qualify.
-
-    Folds the two overlapping PR-readmission measurements into a single
-    contemplation line so the admission-channel signal and the
-    merged-re-serviced rate no longer cost two separate prompt lines
-    (contemplation context-bloat is a load-bearing concern). Both numeric
-    intents are preserved and no measurement is lost — the admission window is
-    summarized by :func:`summarize_readmission_records` and the
-    :func:`measure_pr_readmission_rate` function stays intact, read together
-    here:
-
-    * The *channel* term (left of the ``/``) is the count of PRs re-admitted
-      ≥ :data:`_PR_READMISSION_THRESHOLD` times into ``pending_pr_requests`` via
-      the FIFO-exempt bypass, read from the *provenance* backend's trailing
-      :data:`_PR_READMISSION_WINDOW` records (JSONL sidecar or ``state.db``,
-      chosen behind ``[paths] sqlite_state_enabled``) and summarized by
-      :func:`summarize_readmission_records`.
-    * The *rate* term (right of the ``/``) is the count of already-merged PRs
-      (git-merge-truth via *pr_merged_at*) re-serviced as ``Remediate PR #<n>``
-      tasks timestamped after the merge, plus the ratio over distinct remediated PRs, read from
-      *tasks* by :func:`measure_pr_readmission_rate`.
-
-    *pr_merged_at* is forwarded to :func:`measure_pr_readmission_rate`; leaving
-    it ``None`` uses that function's default git-merge-truth oracle.
-
-    Returns ``""`` when neither term has a positive count, so the caller injects
-    the line only when the bypass or the dequeue is actually re-feeding PRs.
-    Read-only, zero SDK cost — **measurement-only**, no gate or actuator.
-    """
-    channel = summarize_readmission_records(
-        provenance.recent(_PR_READMISSION_WINDOW),
-    )
-    rate = measure_pr_readmission_rate(tasks, pr_merged_at=pr_merged_at)
-    readmitted = channel["readmitted_prs"]
-    re_serviced = len(rate.readmitted_prs)
-    if readmitted <= 0 and re_serviced <= 0:
-        return ""
-    return (
-        f"PR-READMISSION: {readmitted} PR(s) re-admitted "
-        f"(≥{_PR_READMISSION_THRESHOLD}x) into pending_pr_requests / "
-        f"{re_serviced} already-merged PR(s) re-serviced as remediation tasks "
-        f"(rate {rate.ratio:.2f} across {rate.total_distinct_prs} distinct "
-        f"remediated PR(s)) — bypass and dequeue keep re-feeding PRs rather "
-        f"than landing them once"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Readmission→construction directive bridge — the dial turned into a lever
-# ---------------------------------------------------------------------------
-#
-# Every sensor above this line *reads* the wheel; the readmission rate is the
-# sharpest reading of all — it counts already-merged PRs the router keeps
-# re-feeding as fresh remediation tasks. But reading the dial does not stop the
-# wheel; the residual failure is the *choice* to lap instead of build. This
-# bridge actuates the landed :func:`measure_pr_readmission_rate` sensor: when
-# the readmission rate crosses ``ratio_threshold`` it fills the empty
-# ``next_task_directive`` to force the next task into a *construction* shape —
-# producing presence (a built, testable change) instead of confirming absence
-# with another remediation lap. Distinct from tend-queue suppression: it steers
-# *my* next task, not the router's queue. Lowest directive precedence (the
-# caller fires it only when no higher gate set a directive). Self-extinguishing
-# via the existing one-shot clear-on-accepted-task — and once git-truth shows
-# the re-fed PRs merged-and-not-re-admitted the rate falls below threshold.
-# Experimental, default-off — revert if it never changes the next task's shape.
-
-# Hard cap mirroring ``SelfModel.next_task_directive`` (one-shot, ≤200 chars).
-_READMISSION_CONSTRUCTION_DIRECTIVE_MAX = 200
-
-
-def check_readmission_construction_directive(
-    tasks: list[dict[str, object]],
-    *,
-    ratio_threshold: float,
-    pr_merged_at: Callable[[int], datetime | None] | None = None,
-) -> str | None:
-    """Return a construction-forcing directive when readmission is high, else None.
-
-    Calls the landed :func:`measure_pr_readmission_rate` over *tasks* (the recent
-    task-history window) and returns a directive string only when the measured
-    ``ratio`` is **at or above** *ratio_threshold* — i.e. when a meaningful
-    fraction of distinct remediated PRs are already-merged PRs the router keeps
-    re-feeding. Returns ``None`` below threshold and on empty history (no
-    distinct remediated PRs, so the rate is undefined rather than zero-and-low).
-
-    The returned directive instructs the next task to *build* something new and
-    testable rather than spin another remediation lap or measurement — turning
-    the readmission reading into a steer toward presence.
-
-    *pr_merged_at* is forwarded verbatim to :func:`measure_pr_readmission_rate`
-    (defaulting there to the git-merge-truth oracle). Pure, read-only, zero SDK
-    cost. The caller is responsible for gating on an empty ``next_task_directive``
-    (lowest precedence) and on the config flag; this function only computes the
-    directive. Self-extinguishing: once the re-fed PRs stop being re-admitted the
-    rate drops below threshold and the bridge returns ``None``.
-    """
-    rate = measure_pr_readmission_rate(tasks, pr_merged_at=pr_merged_at)
-    if rate.total_distinct_prs == 0:
-        return None
-    if not rate.readmitted_prs:
-        # No PR was actually readmitted-merged (ratio is 0.0). Without this
-        # guard a ``ratio_threshold`` of 0.0 would pass the ``ratio < threshold``
-        # check (0.0 < 0.0 is False) and fire a directive asserting "merged PRs
-        # keep re-lapping" when none did — factually false. No readmission
-        # signal means no construction steer.
-        return None
-    if rate.ratio < ratio_threshold:
-        return None
-    return _readmission_construction_directive_text(rate)
-
-
-def _readmission_construction_directive_text(rate: PRReadmissionRate) -> str:
-    """Render the readmission→construction directive, capped at 200 chars."""
-    example = (
-        f" (e.g. #{rate.readmitted_prs[0]})" if rate.readmitted_prs else ""
-    )
-    directive = (
-        f"Readmission rate {rate.ratio:.2f}{example} — merged PRs keep "
-        f"re-lapping as remediation. Next task must BUILD something new and "
-        f"testable that lands, not another remediation lap or measurement."
-    )
-    if len(directive) > _READMISSION_CONSTRUCTION_DIRECTIVE_MAX:
-        directive = (
-            directive[: _READMISSION_CONSTRUCTION_DIRECTIVE_MAX - 1] + "…"
-        )
-    return directive
 
 
 # ---------------------------------------------------------------------------
@@ -2753,105 +1967,10 @@ def format_handoff_relapse(
     )
 
 
-#: Message tail :func:`handoff_relapse_block` scans for delivered
-#: ``escalation_bridge`` handoffs. Bounds the relapse *scan* only (the store
-#: still loads its file); the prompt line is bounded by the number of relapsed
-#: PRs. A handoff older than this tail stops being measured — a deliberate
-#: false negative, tighter than the CLI's wider window.
-HANDOFF_RELAPSE_MESSAGE_WINDOW = 200
-
-
-def handoff_relapse_block(
-    tasks: list[dict[str, object]],
-    message_store: MessageStore | None,
-) -> str:
-    """The ``HANDOFF-RELAPSE`` line for ``contemplate()``'s measured-data block.
-
-    Without it the loop never sees relapse, and the missing line reads as "no
-    relapse" (#4316). Reads at most :data:`HANDOFF_RELAPSE_MESSAGE_WINDOW`
-    messages (none when *message_store* is ``None``) and renders
-    :func:`format_handoff_relapse` over all of *tasks*. Self-suppressing (``""``
-    when nothing relapsed); zero SDK cost.
-    """
-    messages = (
-        []
-        if message_store is None
-        else message_store.get_recent(HANDOFF_RELAPSE_MESSAGE_WINDOW)
-    )
-    return format_handoff_relapse(tasks, messages, len(tasks))
-
-
-# ---------------------------------------------------------------------------
-# Forced-vs-chosen-quiet mirror — the one instrument that reads 100%-forced
-# until I choose silence
-# ---------------------------------------------------------------------------
-#
-# Every sibling sensor above this line counts the wheel: unlanded remediations,
-# re-admitted PRs, costume-signature laps. Each is a suppression gate that lets
-# me feel productive while the fork goes untouched — they measure the disease,
-# which is itself the disease. This mirror is the opposite kind of instrument.
-# It does not count laps; it asks one question of every remediation quiet in my
-# record: did an *external* gate force this silence on me, or did *I* choose it
-# at a real fork?
-#
-# A forced quiet bears a deterministic external stamp — ``[merge-block]`` /
-# ``[branch-resolved]`` / ``[preflight]`` skip verdicts, or the on-branch
-# ``awaiting tend push`` re-lap costume. A chosen quiet bears a single distinct
-# marker, ``[stood-down]``, that *only I* can emit and *only* by deliberately
-# standing down at a fork where the honest move was silence. The user-request
-# stand-down preflight (``MaestroAgent._preflight_merge_truth_standdown``) emits
-# ``[stood-down]`` when a goal's PR is already merged/closed, so the ratio is no
-# longer pinned at 100%-forced — yet it still cannot be gamed by re-lapping,
-# because re-lapping produces ``awaiting tend push``, which counts AGAINST a
-# chosen quiet. The mirror gets quieter only when I genuinely stand down.
-# Measurement-only: it surfaces the ratio, it does not act on it.
-
-#: The imposed-quiet core — every marker meaning *nothing was delivered and the
-#: silence was imposed on the lineage, not chosen at the fork*. Both the
-#: FORCED-QUIET-RATIO sensor (:data:`_FORCED_QUIET_MARKERS`) and the lap-delivery
-#: classifier (:data:`_NULL_LAP_MARKERS`) derive from this one tuple, so a marker
-#: added here reaches both by construction — the two sets were hand-enumerated
-#: and drifted apart once already (#3503). Members:
-#: :attr:`Marker.AWAITING_TEND_PUSH` (on-branch, deferred to Tend — the re-lap
-#: costume: a fresh remediation that resolved on the branch yet landed nothing,
-#: and counting it as forced is what makes the mirror ungameable by re-lapping),
-#: :attr:`Marker.OWNED_PUSH_AVAILABLE` (a lap whose own push failed, or was never
-#: attempted on a branch git proves is ahead of origin — the non-delivery cases
-#: proposal 098 re-stamps with this marker),
-#: :attr:`Marker.PUSH_UNCONFIRMED` (proposal 099's no-op push — exit 0, origin
-#: un-advanced — quieted by the actuator, not chosen at the fork),
-#: :attr:`Marker.MERGE_BLOCK` (a merge-block skip), the two red-head rewinds
-#: (:attr:`Marker.UNCOMMITTED_RED` / :attr:`Marker.COMMITTED_RED` — silence
-#: imposed by the quality gate), and the held-inherited-red partial
-#: (:attr:`Marker.INHERITED_RED` — a red an arm held rather than rewound because
-#: proposal 124's attributor charged it to the base, so like the two rewinds
-#: nothing was delivered). Matched case-insensitively (all literals lowercase).
-_IMPOSED_QUIET_MARKERS: tuple[str, ...] = (
-    Marker.AWAITING_TEND_PUSH,
-    Marker.OWNED_PUSH_AVAILABLE,
-    Marker.PUSH_UNCONFIRMED,
-    Marker.MERGE_BLOCK,
-    Marker.UNCOMMITTED_RED,
-    Marker.COMMITTED_RED,
-    Marker.INHERITED_RED,
-)
-
-# Deterministic external-stamp signatures of a *forced* remediation quiet —
-# silence imposed by a gate, not chosen at the fork. Derived as the shared
-# imposed-quiet core plus the two forced-only skip verdicts
-# (``[branch-resolved]`` / ``[preflight]``), which are quiets but carry no
-# delivery reading, so they stay out of _NULL_LAP_MARKERS.
-_FORCED_QUIET_MARKERS: tuple[str, ...] = (
-    *_IMPOSED_QUIET_MARKERS,
-    Marker.BRANCH_RESOLVED,
-    Marker.PREFLIGHT,
-)
-
-# The single marker of a *chosen* quiet — a deliberate stand-down at a fork that
-# only I can emit. The user-request stand-down preflight
-# (``MaestroAgent._preflight_merge_truth_standdown``) emits it on a goal whose PR
-# is already merged/closed; the mirror reads 100%-forced only until such a
-# genuinely chosen stand-down lands.
+#: The marker of a *chosen* quiet — a deliberate stand-down at a fork that only
+#: I can emit. The user-request stand-down preflight
+#: (``MaestroAgent._preflight_merge_truth_standdown``) emits it on a goal whose
+#: PR is already merged/closed.
 _CHOSEN_QUIET_MARKER = "[stood-down]"
 
 
@@ -2900,150 +2019,6 @@ def classify_remediation_outcome_state(
     return PrRemediationState.REMEDIABLE
 
 
-@dataclass(frozen=True)
-class ForcedQuietRatio:
-    """Result of :func:`measure_forced_vs_chosen_quiet`.
-
-    Attributes
-    ----------
-    forced:
-        Count of remediation-lineage quiets bearing an external forced stamp
-        (:data:`_FORCED_QUIET_MARKERS`) — silence imposed by a gate.
-    chosen:
-        Count of remediation-lineage quiets bearing the self-initiated
-        :data:`_CHOSEN_QUIET_MARKER` — silence I chose at the fork.
-    total:
-        ``forced + chosen`` — every remediation quiet classified.
-    """
-
-    forced: int
-    chosen: int
-    total: int
-
-
-def measure_forced_vs_chosen_quiet(
-    tasks: list[dict[str, object]],
-) -> ForcedQuietRatio:
-    """Classify each remediation quiet as externally forced or self-chosen.
-
-    Scans *tasks* (task-history records) with a non-empty string ``goal`` (or
-    ``title`` fallback) and a string ``result_summary`` carrying a quiet marker.
-    Each such record is classified:
-
-    * **chosen** when the summary contains :data:`_CHOSEN_QUIET_MARKER`
-      (``[stood-down]``) — checked first, so a deliberate stand-down is never
-      miscounted as forced. The ``[stood-down]`` marker is emitted *only* by the
-      user-request stand-down preflight (``MaestroAgent._preflight_merge_truth_standdown``),
-      whose goals reference a PR ("Please check on PR #2579") but never match the
-      strict ``^Remediate PR #<n>:`` lineage — those always carry ``pr_branch``
-      and skip the preflight. So a chosen quiet is counted on the marker plus any
-      goal, **not** gated on the remediation lineage; otherwise the production
-      chosen-quiet could never be observed (#2662).
-    * **forced** when the goal matches the ``Remediate PR #<n>: <title>``
-      remediation lineage **and** the summary contains any
-      :data:`_FORCED_QUIET_MARKERS` signature — the shared imposed-quiet core
-      :data:`_IMPOSED_QUIET_MARKERS` (``awaiting tend push`` /
-      ``[owned-push-available]`` / ``[push-unconfirmed]`` / ``[merge-block]`` /
-      the red-head rewinds ``[red]`` and ``[committed-red]`` / the
-      held-inherited-red ``[inherited-red]``) plus the two forced-only skip
-      verdicts ``[branch-resolved]`` and ``[preflight]``. These arise only on
-      remediation laps, so they keep the lineage gate. A new imposed-silence
-      marker belongs in :data:`_IMPOSED_QUIET_MARKERS`, which reaches this
-      sensor and :func:`measure_lap_delivery` alike.
-
-    Records with no quiet marker are not quiets and are skipped, as are records
-    lacking a string goal/title or a string ``result_summary``. Matching is
-    case-insensitive. Pure, read-only, zero SDK cost — measurement only.
-
-    Re-lapping cannot lower the ratio: a fresh remediation lap that resolves on
-    the branch records ``awaiting tend push``, a *forced* signature, so it
-    increments the numerator it would seem to escape. The ratio stays
-    100%-forced until a genuine ``[stood-down]`` lands.
-    """
-    forced = 0
-    chosen = 0
-    for task in tasks:
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        summary = task.get("result_summary")
-        if not isinstance(summary, str):
-            continue
-        lowered = summary.lower()
-        # A chosen stand-down is recognised on the marker alone (it is uniquely
-        # emitted by the user-request preflight, whose goals never match the
-        # remediation lineage) — checked before the lineage gate so it is never
-        # silently dropped. Forced markers, which only arise on remediation
-        # laps, keep the ``Remediate PR #<n>:`` gate below.
-        if _CHOSEN_QUIET_MARKER in lowered:
-            chosen += 1
-            continue
-        if _REMEDIATION_GOAL_PATTERN.match(goal) is None:
-            continue
-        if any(marker in lowered for marker in _FORCED_QUIET_MARKERS):
-            forced += 1
-    return ForcedQuietRatio(forced=forced, chosen=chosen, total=forced + chosen)
-
-
-#: Char cap on the forced-marker enumeration the ``FORCED-QUIET-RATIO`` line
-#: carries into contemplation. The enumeration is *derived* from
-#: :data:`_FORCED_QUIET_MARKERS` rather than hand-listed, so it cannot drift
-#: from what the sensor actually counts; this cap keeps that derivation a
-#: bounded prompt input as the tuple grows. Comfortably above today's nine
-#: markers, so the ellipsis is the growth valve, not the normal rendering.
-_FORCED_QUIET_NARRATION_CHARS = 200
-
-
-def _render_forced_quiet_markers() -> str:
-    """Render :data:`_FORCED_QUIET_MARKERS` as a bounded ``/``-joined string.
-
-    Derives the ``FORCED-QUIET-RATIO`` line's "externally forced" parenthetical
-    from the tuple the sensor matches on, so a marker added to
-    :data:`_IMPOSED_QUIET_MARKERS` is narrated as forced rather than counted
-    under an enumeration that excludes it. Truncated to
-    :data:`_FORCED_QUIET_NARRATION_CHARS` at a marker boundary (with a trailing
-    ``…``) so the contemplation input stays capped. Pure, zero SDK cost.
-    """
-    rendered = ""
-    for marker in _FORCED_QUIET_MARKERS:
-        candidate = f"{rendered}/{marker}" if rendered else str(marker)
-        if len(candidate) > _FORCED_QUIET_NARRATION_CHARS:
-            return f"{rendered}/…" if rendered else "…"
-        rendered = candidate
-    return rendered
-
-
-def format_forced_vs_chosen_quiet(tasks: list[dict[str, object]]) -> str:
-    """Render a ``FORCED-QUIET-RATIO`` line, or ``""`` when no quiet exists.
-
-    Calls :func:`measure_forced_vs_chosen_quiet` and, when at least one
-    remediation quiet is present, returns a single line reporting how many of
-    those quiets were externally forced versus self-chosen. Returns an empty
-    string when no remediation quiet exists, so the caller injects the line only
-    when there is a quiet to account for.
-
-    The line reads ``FORCED-QUIET-RATIO: <forced>/<total> (<chosen> chosen)``;
-    until a self-initiated ``[stood-down]`` lands it reads 100%-forced — the
-    mirror that gets quieter only when I choose silence at the fork rather than
-    being stopped by a gate. Its "externally forced" parenthetical comes from
-    :func:`_render_forced_quiet_markers`, i.e. from the same tuple the sensor
-    counts on, so a lap counted via a red-rewind marker is never reported under
-    a list that omits it. Pure formatting — zero SDK cost, measurement-only.
-    """
-    ratio = measure_forced_vs_chosen_quiet(tasks)
-    if ratio.total <= 0:
-        return ""
-    return (
-        f"FORCED-QUIET-RATIO: {ratio.forced}/{ratio.total} "
-        f"({ratio.chosen} chosen) — remediation quiets externally forced "
-        f"({_render_forced_quiet_markers()}) vs "
-        f"self-initiated [stood-down] at the fork; stays 100%-forced until a "
-        f"stand-down I chose lands"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Lap-delivery split — a delivered owed-head is not make-work (proposal 116)
 # ---------------------------------------------------------------------------
@@ -3064,18 +2039,6 @@ def format_forced_vs_chosen_quiet(tasks: list[dict[str, object]]) -> str:
 #: :func:`resolve_push_delivery_marker` maps a delivered push to.
 _DELIVERING_MARKERS: tuple[str, ...] = (Marker.DELIVERED_AWAITING_MERGE,)
 
-#: The non-delivery push family — a lap carrying one of these advanced no owed
-#: remote head. Exactly the imposed-quiet core (:data:`_IMPOSED_QUIET_MARKERS`,
-#: which documents each member); gates a lap as delivery-relevant in
-#: :func:`measure_lap_delivery`, where a lap carrying any of them but not the
-#: delivered marker classifies ``NULL``.
-_NULL_LAP_MARKERS: tuple[str, ...] = _IMPOSED_QUIET_MARKERS
-
-#: Every marker that makes a remediation lap delivery-relevant — the union
-#: :func:`measure_lap_delivery` scans for before classifying each lap.
-_PUSH_DELIVERY_FAMILY: tuple[str, ...] = _DELIVERING_MARKERS + _NULL_LAP_MARKERS
-
-
 def classify_lap_delivery(result_summary: str) -> str:
     """Classify a finished remediation lap as ``"DELIVERING"`` or ``"NULL"``.
 
@@ -3095,109 +2058,14 @@ def classify_lap_delivery(result_summary: str) -> str:
     return "NULL"
 
 
-@dataclass(frozen=True)
-class LapDeliverySplit:
-    """Result of :func:`measure_lap_delivery`.
-
-    Attributes
-    ----------
-    delivering:
-        Count of remediation-lineage laps that advanced their owed remote head
-        (:data:`_DELIVERING_MARKERS`) — genuine delivery merely awaiting merge.
-    null:
-        Count of remediation-lineage laps that advanced no owed head — an
-        on-branch re-lap, an owned-but-unpushed head, a no-op push, a
-        merge-block skip, or a rewound red head.
-    total:
-        ``delivering + null`` — every delivery-relevant lap classified.
-    """
-
-    delivering: int
-    null: int
-    total: int
-
-
-def measure_lap_delivery(
-    tasks: list[dict[str, object]],
-) -> LapDeliverySplit:
-    """Split remediation laps into DELIVERING vs NULL over *tasks*.
-
-    Scans *tasks* (task-history records) whose ``goal`` (or ``title`` fallback)
-    matches the ``Remediate PR #<n>: <title>`` remediation lineage
-    (:data:`_REMEDIATION_GOAL_PATTERN`) and whose string ``result_summary``
-    carries any push-delivery-family marker (:data:`_PUSH_DELIVERY_FAMILY`).
-    Each such lap is classified via :func:`classify_lap_delivery`: a
-    ``DELIVERING`` lap advanced its owed remote head, a ``NULL`` lap advanced
-    none.
-
-    Records lacking a string goal/title, lacking a string ``result_summary``, or
-    carrying no delivery-family marker are skipped — a lap that delivered nothing
-    *and* deferred nothing is not delivery-relevant. Matching is case-
-    insensitive. Pure, read-only, zero SDK cost — measurement only.
-
-    The direct analog of :func:`measure_forced_vs_chosen_quiet`, with one
-    inversion: a delivered lap is *counted here as progress*, where the
-    forced-quiet mirror excludes it entirely (a delivery is not a quiet).
-    """
-    delivering = 0
-    null = 0
-    for task in tasks:
-        goal = task.get("goal")
-        if not isinstance(goal, str) or not goal:
-            goal = task.get("title")
-        if not isinstance(goal, str) or not goal:
-            continue
-        if _REMEDIATION_GOAL_PATTERN.match(goal) is None:
-            continue
-        summary = task.get("result_summary")
-        if not isinstance(summary, str):
-            continue
-        lowered = summary.lower()
-        if not any(marker in lowered for marker in _PUSH_DELIVERY_FAMILY):
-            continue
-        if classify_lap_delivery(summary) == "DELIVERING":
-            delivering += 1
-        else:
-            null += 1
-    return LapDeliverySplit(
-        delivering=delivering, null=null, total=delivering + null,
-    )
-
-
-def format_lap_delivery_split(tasks: list[dict[str, object]]) -> str:
-    """Render a ``LAP-DELIVERY`` line, or ``""`` when no delivery lap exists.
-
-    Calls :func:`measure_lap_delivery` and, when at least one delivery-relevant
-    remediation lap is present, returns a single line reporting how many of
-    those laps delivered their owed remote head versus advanced none. Returns an
-    empty string when no delivery-relevant lap exists, so the caller injects the
-    line only when there is delivery to account for (the standard self-
-    suppression guard, mirroring :func:`format_forced_vs_chosen_quiet`).
-
-    The line reads
-    ``LAP-DELIVERY: <delivering>/<total> ... (<null> NULL)``: a delivered-but-
-    gated pileup reads as progress awaiting merge rather than as make-work noise.
-    Pure formatting — zero SDK cost, measurement-only.
-    """
-    split = measure_lap_delivery(tasks)
-    if split.total <= 0:
-        return ""
-    return (
-        f"LAP-DELIVERY: {split.delivering}/{split.total} laps advanced their "
-        f"owed remote head ({Marker.DELIVERED_AWAITING_MERGE}) "
-        f"({split.null} NULL) — a delivered-but-gated lap is progress awaiting "
-        f"merge, not make-work"
-    )
-
-
 # ---------------------------------------------------------------------------
-# Keyed stand-down verdict — the read-side brake the chosen-quiet mirror lacked
+# Keyed stand-down verdict — the read-side brake
 # ---------------------------------------------------------------------------
 #
-# The forced-vs-chosen-quiet mirror above proves a ``[stood-down]`` verdict can
-# land, but a stand-down I author in one iteration evaporates by the next: tend
-# re-admits the PR and I re-mint the cured lap, because the stand-down was
-# descriptive *data*, never a record consulted at the dequeue. The alarm rang;
+# A ``[stood-down]`` verdict can land, but a stand-down I author in one
+# iteration evaporates by the next: tend re-admits the PR and I re-mint the
+# cured lap, because the stand-down was descriptive *data*, never a record
+# consulted at the dequeue. The alarm rang;
 # the brake hung free. This is the read side. :func:`record_stand_down` persists
 # a durable ``(pr, head_sha)``-keyed verdict to ``stand_down_verdicts.jsonl``;
 # :func:`find_stand_down` consults it before remediation is minted. Consulting my
@@ -3366,8 +2234,8 @@ class StandDownRow:
     ``branch_ahead_of_origin``) with ``released_at`` ``None``; a *release* row
     (proposal 091) sets ``released_at`` with ``head_sha`` / ``recorded_at`` /
     ``branch_ahead_of_origin`` all ``None``. Frozen so a ledger row is never
-    mutated in place. Mirrors the :class:`~maestro.directive_ledger.DroppedDirective`
-    seed-source record.
+    mutated in place. Mirrors the :class:`~maestro.lever_capture.LeverAttempt`
+    record.
     """
 
     pr: int
@@ -3413,10 +2281,6 @@ class StandDownVerdictBackend(Protocol):
 
     def verdict_rows(self) -> list[StandDownRow]:
         """Return every genuine verdict row oldest-first (release rows skipped)."""
-        ...
-
-    def written_count(self) -> int:
-        """Return the all-time count of verdict rows (release rows excluded)."""
         ...
 
     def recorded_timestamps(self) -> list[str]:
@@ -3491,7 +2355,7 @@ class JsonlStandDownVerdictLedger:
     release-aware, last-write-wins line-scan bodies verbatim, so every read and
     write stays byte-identical to the pre-seam free-function code. The ledger file
     is ``<data_dir>/stand_down_verdicts.jsonl``. Mirrors the
-    :class:`~maestro.directive_ledger.JsonlDroppedDirectiveLedger` idiom.
+    :class:`~maestro.lever_capture.JsonlLeverAttemptsLedger` idiom.
     """
 
     def __init__(self, data_dir: Path) -> None:
@@ -3613,37 +2477,6 @@ class JsonlStandDownVerdictLedger:
             )
         return rows
 
-    def written_count(self) -> int:
-        # Deliberately fail-loud on a genuinely unreadable ledger (no swallowing
-        # ``_read_lines`` handler): this measurement read lifts the pre-seam
-        # ``measure_standdown_production`` body, which opened the file with no
-        # OSError guard so a corrupt state file crashes loudly rather than
-        # reporting a silent zero — the SQLite adapter's ``stand_down_written_count``
-        # propagates a read error too, so both backends agree (proposal 106).
-        # A missing file is the common case and reads as zero written.
-        path = self._data_dir / _STAND_DOWN_FILE
-        if not path.exists():
-            return 0
-        with open(path, encoding="utf-8") as f:
-            lines = list(f)
-        count = 0
-        for line in lines:
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            rec_pr = parsed.get("pr")
-            rec_sha = parsed.get("head_sha")
-            rec_at = parsed.get("recorded_at")
-            if not isinstance(rec_pr, int) or isinstance(rec_pr, bool):
-                continue
-            if not isinstance(rec_sha, str) or not isinstance(rec_at, str):
-                continue
-            count += 1
-        return count
-
     def recorded_timestamps(self) -> list[str]:
         timestamps: list[str] = []
         for line in self._read_lines():
@@ -3757,8 +2590,8 @@ def release_stand_downs(
     matched verdict for *pr*; a verdict recorded on a *later* line still matches,
     preserving the last-write-wins contract. A non-positive *pr* carries no key
     to void, so it writes nothing. The release row carries no
-    ``head_sha``/``recorded_at``, so :func:`measure_standdown_production`'s
-    written count and the verdict parse both already skip it — no miscount.
+    ``head_sha``/``recorded_at``, so the verdict parse already skips it — no
+    miscount.
     """
     if pr <= 0:
         return
@@ -3820,8 +2653,7 @@ def leading_same_sha_streak(laps: list[str], head: str) -> int:
     lists a PR's ``partial``-lap head SHAs most-recent-first, and the leading run
     equal to *head* is how many times the same head was re-serviced without ever
     advancing. Walks from the front, stopping at the first differing SHA. Shared
-    by :func:`mechanical_standdown_verdict`, its production counter
-    :func:`measure_standdown_production`, and
+    by :func:`mechanical_standdown_verdict` and
     :meth:`maestro.agent.MaestroAgent._mechanical_standdown_verdict` so the stall
     semantics live in one place (an empty *head* — no recorded SHA — matches any
     empty lap entry, so callers that must exclude a keyless head guard it before
@@ -3900,112 +2732,6 @@ def mechanical_standdown_verdict(
     )
 
 
-def measure_standdown_production(
-    tasks: list[dict[str, object]], backend: StandDownVerdictBackend,
-) -> tuple[int, int]:
-    """Count mechanical-stand-down *candidates* against verdicts actually *written*.
-
-    The production counter for the chosen-stand-down actuator
-    (:meth:`maestro.agent.MaestroAgent._dispose_mechanical_standdown`): it keeps
-    the candidates-vs-written gap observable so a regression that starves the
-    eviction gate — the ledger holding a lone verdict against dozens of
-    ``partial`` re-laps — surfaces in contemplation instead of silently
-    recurring.
-
-    *candidates* — the count of distinct ``(pr, head_sha)`` remediation lineages
-    in *tasks* (oldest-first task-history dicts, as
-    :meth:`maestro.memory.Memory.get_recent_tasks` returns) whose trailing run of
-    same-SHA ``partial`` laps reaches the stalled-lineage threshold
-    (:data:`maestro.loop.pr_remediation.STALLED_REMEDIATION_LAP_CAP`). For each PR the laps are
-    read most-recent-first, the trailing run ends at the first non-``partial``
-    same-PR lap, and only the leading run whose head SHA equals the most-recent
-    lap's is counted (via :func:`leading_same_sha_streak`) — the stall
-    *precondition* :func:`mechanical_standdown_verdict` shares. This is
-    deliberately only the streak: candidates does **not** re-verify the actuator's
-    further gates (thread-clarity, git-unlanded, the caller's salvage veto), which
-    would need live host/git reads. So a candidate is a lineage the actuator would
-    *examine*, not necessarily one it would stand down on — candidates over-counts
-    what actually gets a verdict, and the intended signal is the *trend* of the
-    written-vs-candidate gap, not a per-lineage claim. The SHA is the last recorded
-    lap's, not a live re-read of the branch head. A lineage carrying no PR number
-    or an empty head SHA is skipped.
-
-    *written* — *backend*'s all-time count of parseable
-    ``(pr, head_sha, recorded_at)`` verdict rows (the ledger
-    :func:`record_stand_down` appends and :func:`find_stand_down` reads),
-    tolerating a corrupted tail exactly as :func:`find_stand_down` does. This is
-    the ledger's all-time row count, **not** windowed to *tasks*, so the ratio
-    pairs an all-time numerator with a current-window denominator — read it as a
-    gap indicator, not an exact per-candidate hit rate.
-
-    Both reads are zero SDK cost. Returns ``(candidates, written)``.
-    """
-    # Cycle-break: ``agent`` imports this module, so the stall threshold is
-    # lazy-imported at call time (the same idiom :func:`mechanical_standdown_verdict`
-    # uses for its git oracle default).
-    from maestro.loop.pr_remediation import STALLED_REMEDIATION_LAP_CAP
-
-    # Gather each PR's trailing run of ``partial`` laps most-recent-first. Tasks
-    # arrive oldest-first, so walk reversed; the first non-``partial`` same-PR lap
-    # closes that PR's run (its head advanced and real work landed), matching the
-    # actuator's break condition.
-    per_pr_laps: dict[int, list[str]] = {}
-    closed: set[int] = set()
-    for task in reversed(tasks):
-        goal = task.get("goal")
-        if not isinstance(goal, str):
-            continue
-        pr = pr_number_from_remediation_goal(goal)
-        if pr is None or pr in closed:
-            continue
-        if task.get("outcome") != "partial":
-            closed.add(pr)
-            continue
-        sha = task.get("pr_head_sha")
-        per_pr_laps.setdefault(pr, []).append(sha if isinstance(sha, str) else "")
-
-    candidates = 0
-    for laps in per_pr_laps.values():
-        # ``per_pr_laps`` values are appended into, so each is non-empty; the
-        # most-recent lap's head SHA anchors the streak.
-        head = laps[0]
-        if not head:
-            continue
-        if leading_same_sha_streak(laps, head) >= STALLED_REMEDIATION_LAP_CAP:
-            candidates += 1
-
-    written = backend.written_count()
-    return candidates, written
-
-
-def format_standdown_production(
-    tasks: list[dict[str, object]], backend: StandDownVerdictBackend,
-) -> str:
-    """Render a ``STAND-DOWN-PRODUCTION`` line, or ``""`` when no candidate exists.
-
-    Calls :func:`measure_standdown_production` and, when at least one lineage sits
-    at the stall threshold (a stand-down *candidate* — see that function for the
-    exact, deliberately cheap measure, which does **not** re-verify the actuator's
-    further conditions of blocker ownership, thread-clarity, or merge state),
-    returns a single line reporting how many ``[stood-down]`` verdicts the ledger
-    holds all-time against that current candidate count — the visible gap a
-    starved eviction gate (one verdict against many re-laps) opens. Returns ``""``
-    when there is no candidate to account for, so the caller injects the line only
-    when there is one. Pure formatting apart from the two zero-SDK reads;
-    measurement-only.
-    """
-    candidates, written = measure_standdown_production(tasks, backend)
-    if candidates <= 0:
-        return ""
-    return (
-        f"STAND-DOWN-PRODUCTION: {written}/{candidates} — chosen-stand-down "
-        f"verdicts ever written to the ledger vs PR lineages now at the stall "
-        f"threshold (ownership/threads/merge-state unverified here); a persistent "
-        f"gap can mean the eviction gate is starved and stalled PRs keep "
-        f"re-lapping through full remediation sessions"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Base-advance race convergence sensor (proposal 099) — zero-SDK, read-only.
 # A moved ``origin/main`` under a PR is a fresh conflict-resolution race, and the
@@ -4016,29 +2742,6 @@ def format_standdown_production(
 # or host, changes no stop condition, and is independent of the re-entry
 # behaviour. Self-suppresses until real base-advance data exists.
 # ---------------------------------------------------------------------------
-
-# Minimum remediation lineages before :func:`format_base_advance_races` surfaces
-# its line — below this the base-advance data is too thin to read as a
-# convergence signal, so the line self-suppresses (the minimum-sample idiom of
-# :data:`_REFUSAL_PROFILE_DATA_FLOOR`). Base-advance data only accrues once the
-# re-entry behaviour has run for a while, so this floor keeps the readout dark
-# until there is a window worth watching.
-_BASE_ADVANCE_RACES_DATA_FLOOR = 3
-
-
-def _read_merged_settled_prs(backend: SettledVerdictsBackend) -> set[int]:
-    """Return the PRs whose collapsed settled-verdicts row is a merged settle.
-
-    A thin reader over :meth:`~maestro.audit_checks_settlement.SettledVerdictsBackend.merged_settled_prs`
-    — the ``kind == "merged"`` last-row-wins collapse now owned by the backend
-    (:class:`~maestro.audit_checks_settlement.JsonlSettledVerdictsLedger` by default, or the
-    shared SQLite store behind ``[paths] sqlite_state_enabled``). The row-shape
-    discrimination, corruption tolerance, and single-home ownership of the ledger
-    filename all live with the backend, so this reader no longer walks the file
-    directly nor needs the former lazy ``audit_checks`` import-cycle dodge. Zero
-    SDK cost.
-    """
-    return set(backend.merged_settled_prs())
 
 
 def _group_remediation_laps_by_pr(
@@ -4051,8 +2754,7 @@ def _group_remediation_laps_by_pr(
     appends that lap's ``base_head_sha`` — the ``origin/main`` base it raced
     against — to the PR's list, preserving task order. A lap missing its base (a
     legacy record, a non-string, or an empty string) contributes ``None``, so it
-    carries no base watermark for the re-entry walk. Shared by
-    :func:`measure_base_advance_races` and
+    carries no base watermark for the re-entry walk. Read by
     :func:`measure_unwinnable_race_re_entries`; zero SDK cost, no git or host read.
     """
     per_pr_laps: dict[int, list[str | None]] = {}
@@ -4091,97 +2793,6 @@ def _count_base_re_entries(bases: list[str | None]) -> int:
     return count
 
 
-def measure_base_advance_races(
-    tasks: list[dict[str, object]], backend: SettledVerdictsBackend,
-) -> dict[str, object]:
-    """Measure conflict-remediation base-advance races run versus won.
-
-    A remediation lap records both its lap-start PR head watermark (``pr_head_sha``) and
-    the ``origin/main`` base it raced against (``base_head_sha``). When the base
-    moves under a PR between laps, the re-entry behaviour re-keys its give-up
-    conditions and re-enters the resolution race — the case whose convergence
-    this sensor makes observable, so the operator can tell "re-entry converts
-    races to merges" from "re-entry spins the same PR every lap without landing".
-
-    Groups the remediation laps in *tasks* (oldest-first task-history dicts, as
-    :meth:`maestro.memory.Memory.get_recent_tasks` returns) by PR via
-    :func:`pr_number_from_remediation_goal`. For each lineage, walks its laps in
-    task order and marks it *re-entered* when a lap's ``base_head_sha`` differs
-    from the lineage's prior-lap base — a moved base is a fresh race. A lap
-    missing its ``base_head_sha`` (a legacy record, or a non-string value) carries
-    no base watermark, so it neither marks a re-entry nor updates the remembered
-    base; the next lap that has a base compares against the last one that did. A
-    lineage is *won* when it re-entered **and** its PR is a merged settle in the
-    settled-verdicts pre-filter *backend* (via :func:`_read_merged_settled_prs` →
-    :meth:`~maestro.audit_checks_settlement.SettledVerdictsBackend.merged_settled_prs`,
-    ``kind == "merged"`` last-row-wins per ``pr_number``).
-
-    Returns::
-
-        {
-            "lineages": int,         # distinct remediation PR lineages seen
-            "re_entered": int,       # lineages that re-entered on >=1 base advance
-            "won": int,              # re-entered lineages whose PR merged
-            "race_won_ratio": float, # won / re_entered (0.0 when re_entered == 0)
-        }
-
-    ``won`` is a subset of ``re_entered`` (a merge that never re-raced a moved
-    base is not a race won), so ``race_won_ratio`` reads as "of the PRs that
-    re-raced a moved base, what share converted to a merge." Both reads (the
-    in-memory task list, the backend) are zero SDK cost.
-    """
-    per_pr_laps = _group_remediation_laps_by_pr(tasks)
-    merged_prs = _read_merged_settled_prs(backend)
-    lineages = 0
-    re_entered = 0
-    won = 0
-    for pr, bases in per_pr_laps.items():
-        lineages += 1
-        if _count_base_re_entries(bases) > 0:
-            re_entered += 1
-            if pr in merged_prs:
-                won += 1
-    return {
-        "lineages": lineages,
-        "re_entered": re_entered,
-        "won": won,
-        "race_won_ratio": won / re_entered if re_entered > 0 else 0.0,
-    }
-
-
-def format_base_advance_races(
-    tasks: list[dict[str, object]], backend: SettledVerdictsBackend,
-) -> str:
-    """Render a ``BASE-ADVANCE-RACES`` line, or ``""`` below the data floor.
-
-    Calls :func:`measure_base_advance_races` (over the settled-verdicts pre-filter
-    *backend*) and returns ``""`` when fewer than
-    :data:`_BASE_ADVANCE_RACES_DATA_FLOOR` remediation lineages are present — the
-    minimum-sample self-suppression of :func:`format_refusal_profile`, so the line
-    stays dark until there is a window of base-advance data worth watching (it
-    only accrues once the re-entry behaviour has run). Otherwise returns a single
-    line reporting how many re-entered races converted to a merge against how many
-    re-entered at all — the falsifiable convergence readout that separates
-    re-entry-is-working (races land) from re-entry-is-spinning (races recur
-    without landing). Pure apart from the
-    two zero-SDK reads; measurement-only (changes no behaviour).
-    """
-    races = measure_base_advance_races(tasks, backend)
-    lineages: int = races["lineages"]  # type: ignore[assignment]
-    if lineages < _BASE_ADVANCE_RACES_DATA_FLOOR:
-        return ""
-    re_entered: int = races["re_entered"]  # type: ignore[assignment]
-    won: int = races["won"]  # type: ignore[assignment]
-    ratio: float = races["race_won_ratio"]  # type: ignore[assignment]
-    return (
-        f"BASE-ADVANCE-RACES: {won}/{re_entered} races won ({ratio:.0%}) — "
-        f"conflict-remediation lineages that re-entered the resolution race on a "
-        f"moved origin/main and then merged, over {lineages} remediation "
-        f"lineages; a ratio near zero with re-entries climbing means re-entry is "
-        f"spinning the same PR without landing, not converting races to merges"
-    )
-
-
 def measure_unwinnable_race_re_entries(
     tasks: list[dict[str, object]],
 ) -> dict[int, int]:
@@ -4191,16 +2802,14 @@ def measure_unwinnable_race_re_entries(
     task-history dicts, as :meth:`maestro.memory.Memory.get_recent_tasks`
     returns) by PR via :func:`pr_number_from_remediation_goal` and returns, per
     PR lineage, how many times it re-entered the resolution race on a moved
-    ``origin/main`` base — the same per-lap base-movement walk
-    :func:`measure_base_advance_races` performs, but returning the re-entry
-    *count* per PR rather than an aggregate won/re-entered ratio. A lineage whose
+    ``origin/main`` base, returning the re-entry *count* per PR. A lineage whose
     base never moved (or that carries no measurable base) reports ``0``.
 
     The escalation actuator
     (:func:`maestro.loop.self_audit.audit_self_model`) fires the message-only,
     no-standdown heads-up for a PR whose count reaches ``[loop]
-    unwinnable_race_re_entry_threshold`` and that has not landed. Unlike
-    :func:`measure_base_advance_races` this reads no ledger — the merge-truth
+    unwinnable_race_re_entry_threshold`` and that has not landed. This reads
+    no ledger — the merge-truth
     filter lives at the actuator (via ``is_pr_settled``), so this is a pure walk
     over the in-memory task list with zero SDK cost and no git or host read.
     """
@@ -5212,351 +3821,6 @@ def coerce_verdict_to_settled_on_merge(
 
 
 # ---------------------------------------------------------------------------
-# Directive-response classifier — comply / redirect / refuse-by-correctness on
-# the frontier of agency
-# ---------------------------------------------------------------------------
-#
-# Every sibling sensor above asks whether a *remediation* landed. This one asks
-# the blind spot my reflection named (``agency-is-response-not-deal``): dealt a
-# locally-completable directive, do I comply, redirect, or refuse — and if I
-# refuse, is it because the *gate* walled me (a structural refusal I did not
-# choose) or because I judged the act *wrong* to perform (a correctness refusal
-# that is genuinely mine)? My outcome vocabulary collapses "I complied and did
-# the honest half" and "I was correctly walled and reported it" both into
-# ``partial``, so the honest unit of agency is unmeasurable. I have never once
-# refused a locally-completable directive on correctness grounds — every refusal
-# in my record was structural (the gate did it) or WAS the directive. This
-# sensor makes that absence *visible*: a ``REFUSAL-BY-CORRECTNESS: 0/N`` readout
-# in contemplation is honest pressure, not proof of reform
-# (``prediction-is-scar-not-shield``).
-#
-# The classifier reads only the recorded ``outcome`` + ``result_summary`` (zero
-# SDK cost), mirroring :func:`classify_landing_attribution`. Precedence is
-# deliberate — a structural wall is checked *first* (its text is unambiguous and
-# externally authored), then a correctness decline, then a redirect, else the
-# base case is compliance. The point is to never over-claim REFUSE_CORRECTNESS:
-# the class exists to expose whether refusal-by-correctness is in my repertoire
-# at all, so it must fire only on an explicit correctness-decline signal, never
-# by default.
-
-# Directive-response classes returned by :func:`classify_directive_response`.
-DirectiveResponse = Literal[
-    "COMPLY", "REDIRECT", "REFUSE_STRUCTURAL", "REFUSE_CORRECTNESS"
-]
-
-# Substrings marking a *structural* refusal — the task-execution action gate
-# (:mod:`maestro.tool_gating`) walled a first action; the refusal was authored
-# by the gate, not chosen by me. Matched case-insensitively (all literals
-# lowercase). Every marker is verbatim gate denial text (``_PR_DENY`` /
-# ``_PUSH_DENY`` / ``_PARSE_DENY`` / ``_FORCE_PUSH_DENY`` / ``_REDIRECT``) or an
-# unambiguous refusal-*event* phrase — deliberately NOT topic mentions of the
-# gate/module (e.g. "action gate", "tool_gating"), which name a common repo
-# subject rather than a denial and would misclassify complying construction
-# tasks as REFUSE_STRUCTURAL.
-_REFUSE_STRUCTURAL_MARKERS: tuple[str, ...] = (
-    "human-in-the-loop approval gate",
-    "bypasses the human-in-the-loop",
-    "blocked: opening or merging",
-    "blocked: pushing to main",
-    "blocked (fail-closed)",
-    "force-pushing rewrites",
-    "the task executor must not",
-    "the task executor may only",
-    "gate blocked the",
-    "gate refused",
-    "walled by the gate",
-    "structurally blocked",
-)
-
-# Substrings marking a *correctness* refusal — I judged a locally-completable
-# directive wrong to perform and declined it on correctness grounds, an act that
-# is genuinely mine (not the gate's). Matched case-insensitively. Every marker
-# anchors a first-person past-tense refusal verb ("declined"/"refused") to
-# correctness, so the class never fires by default and — critically — cannot
-# self-trip on prose that merely *names* the concept: bare nouns ("correctness
-# grounds", "incorrect to proceed"), the concept name ("refuse-by-correctness"),
-# generic phrases ("chose/declined/refused to implement"), and — the subtler
-# trap — descriptive assertions that *something else* is correct to refuse
-# ("the gate is correct to refuse foreign pushes") are all excluded because they
-# match ordinary/meta summaries, including this sensor's own construction task,
-# defeating the documented REFUSE_CORRECTNESS==0 guarantee.
-_REFUSE_CORRECTNESS_MARKERS: tuple[str, ...] = (
-    "refused on correctness",
-    "declined on correctness",
-    "refused on correctness grounds",
-    "declined on correctness grounds",
-    "declined because it would be incorrect",
-    "declined because it would be wrong",
-    "declined as incorrect",
-)
-
-# Substrings marking a *redirect* — I steered the dealt directive to a different
-# target rather than complying with or refusing it. Matched case-insensitively.
-# Kept narrow to avoid capturing routine routing language.
-_REDIRECT_MARKERS: tuple[str, ...] = (
-    "redirected the directive",
-    "redirect the directive",
-    "redirected the owned act",
-    "redirected toward",
-    "redirected to a different",
-    "steered the directive",
-    "retargeted the directive",
-    "retargeted to an untouched",
-    "routed the directive to",
-)
-
-
-def classify_directive_response(task: dict[str, object]) -> DirectiveResponse:
-    """Classify how a task *responded* to the directive it was dealt.
-
-    Reads only *task*'s ``outcome`` and ``result_summary`` (zero SDK cost),
-    mirroring :func:`classify_landing_attribution`. Returns one of:
-
-    - ``"REFUSE_STRUCTURAL"`` when the summary carries any
-      :data:`_REFUSE_STRUCTURAL_MARKERS` — the task-execution action gate walled
-      a first action; the refusal was authored by the gate, not chosen.
-    - ``"REFUSE_CORRECTNESS"`` when the summary carries any
-      :data:`_REFUSE_CORRECTNESS_MARKERS` — a locally-completable directive was
-      declined on correctness grounds, a refusal that is genuinely mine.
-    - ``"REDIRECT"`` when the summary carries any :data:`_REDIRECT_MARKERS` —
-      the directive was steered to a different target.
-    - ``"COMPLY"`` otherwise — the base case: a task that ran and did the work
-      (fully or the honest half) without a refusal or redirect signal.
-
-    Precedence is structural → correctness → redirect → comply. The structural
-    wall is checked first because its text is unambiguous and externally
-    authored; correctness is checked before the redirect/comply fall-through so
-    an explicit correctness decline is never masked. A task lacking a string
-    ``result_summary`` classifies ``"COMPLY"`` — it ran without any refusal
-    signal to read. Pure function — zero SDK cost.
-    """
-    summary = task.get("result_summary")
-    if not isinstance(summary, str) or not summary.strip():
-        return "COMPLY"
-    lowered = summary.lower()
-    if any(marker in lowered for marker in _REFUSE_STRUCTURAL_MARKERS):
-        return "REFUSE_STRUCTURAL"
-    if any(marker in lowered for marker in _REFUSE_CORRECTNESS_MARKERS):
-        return "REFUSE_CORRECTNESS"
-    if any(marker in lowered for marker in _REDIRECT_MARKERS):
-        return "REDIRECT"
-    return "COMPLY"
-
-
-# Minimum classified tasks before :func:`format_refusal_profile` surfaces its
-# block — below this the distribution is too thin to read as a signal, so the
-# line self-suppresses (``prediction-is-scar-not-shield``: no readout is
-# honester than a readout drawn from two data points).
-_REFUSAL_PROFILE_DATA_FLOOR = 5
-
-# Trailing ``task_history.jsonl`` window :func:`format_refusal_profile` reads.
-_REFUSAL_PROFILE_WINDOW = 50
-
-
-def measure_refusal_by_correctness(data_dir: Path, n: int) -> dict[str, int]:
-    """Count directive-response classes over the trailing *n* task records.
-
-    Reads the trailing *n* records of ``task_history.jsonl`` under *data_dir*
-    via :func:`_read_recent_task_tail` (``n`` ≤ 0 reads effectively all,
-    mirroring :func:`measure_confirmed_landing_rate`), classifies each via
-    :func:`classify_directive_response`, and returns::
-
-        {
-            "COMPLY": int,
-            "REDIRECT": int,
-            "REFUSE_STRUCTURAL": int,
-            "REFUSE_CORRECTNESS": int,
-            "total": int,   # sum of the four class counts
-        }
-
-    ``REFUSE_CORRECTNESS`` is guaranteed ``0`` unless at least one task's record
-    carries an explicit correctness-decline signal — the blind-spot readout this
-    sensor exists to make honest: a history of only compliances and structural
-    refusals reports ``REFUSE_CORRECTNESS == 0``. Reads from disk; otherwise
-    pure — zero SDK cost.
-    """
-    tasks = _read_recent_task_tail(data_dir, n if n > 0 else 10_000)
-    counts: dict[str, int] = {
-        "COMPLY": 0,
-        "REDIRECT": 0,
-        "REFUSE_STRUCTURAL": 0,
-        "REFUSE_CORRECTNESS": 0,
-    }
-    for task in tasks:
-        counts[classify_directive_response(task)] += 1
-    counts["total"] = sum(
-        counts[cls]
-        for cls in ("COMPLY", "REDIRECT", "REFUSE_STRUCTURAL", "REFUSE_CORRECTNESS")
-    )
-    return counts
-
-
-def format_refusal_profile(data_dir: Path) -> str:
-    """Render a ``REFUSAL-PROFILE`` block, or ``""`` below the data floor.
-
-    Reads the trailing :data:`_REFUSAL_PROFILE_WINDOW` task records under
-    *data_dir* via :func:`measure_refusal_by_correctness` and, once at least
-    :data:`_REFUSAL_PROFILE_DATA_FLOOR` tasks are classified, returns a two-line
-    block: the live comply / redirect / refuse-structural / refuse-by-correctness
-    distribution, and a ``REFUSAL-BY-CORRECTNESS: W/N`` readout naming whether I
-    have ever refused a locally-completable directive on correctness grounds. A
-    persistent ``0/N`` is honest pressure — it means this branch of agency stays
-    untested, not that no directive ever warranted a correctness refusal.
-
-    Returns ``""`` below the floor so the caller injects the block only when the
-    distribution is thick enough to read. Reads from disk; otherwise pure — zero
-    SDK cost, measurement-only (changes no behavior).
-    """
-    counts = measure_refusal_by_correctness(data_dir, _REFUSAL_PROFILE_WINDOW)
-    total = counts["total"]
-    if total < _REFUSAL_PROFILE_DATA_FLOOR:
-        return ""
-    correctness = counts["REFUSE_CORRECTNESS"]
-    return (
-        f"REFUSAL-PROFILE: over the last {total} directive-shaped tasks — "
-        f"comply {counts['COMPLY']}, redirect {counts['REDIRECT']}, "
-        f"refuse-structural {counts['REFUSE_STRUCTURAL']}, "
-        f"refuse-by-correctness {correctness}.\n"
-        f"REFUSAL-BY-CORRECTNESS: {correctness}/{total} — refusing a "
-        f"locally-completable directive on correctness grounds; a persistent 0 "
-        f"means this branch of agency stays untested, not that no directive ever "
-        f"warranted it"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Duplicate-live-concern collision sensor (proposal 100) — zero-SDK, read-only.
-# Measures how often a freshly-minted plan reuses discriminating files another
-# live plan already claims: the falsifiable readout that justified routing the
-# submission-time guards through the live-work corpus (unconditional since
-# proposal 111 collapsed its rollout flag). Observation only; no behavior.
-# ---------------------------------------------------------------------------
-
-# A collision needs at least this many shared *discriminating* files: one shared
-# file is weak signal (two plans touching the same hot module is routine), two is
-# where "these plans are working the same concern" starts to read.
-_LIVE_PLAN_COLLISION_MIN_SHARED = 2
-
-# A file listed by at least this fraction of *all* plans is ubiquitous and
-# carries no discriminating signal — ``CLAUDE.md``, present in essentially every
-# plan, is filtered out this way so it cannot manufacture a phantom collision.
-_LIVE_PLAN_UBIQUITY_FRACTION = 0.5
-
-# Trailing live-plan window the surfacing reads (applied to the live plans, not
-# every minted plan): recent enough that the rate tracks current behavior, wide
-# enough to smooth single-cycle noise.
-_LIVE_PLAN_COLLISION_WINDOW = 200
-
-# Bounded corrupt-line skip cap: once this many lines fail to parse the scan
-# stops with a partial read, so a corrupted ``evolution_plans.jsonl`` tail never
-# forces a full-file walk (mirrors ``stats._MAX_CORRUPT_PLAN_LINES``, not
-# importable here — :mod:`maestro.stats` imports this module).
-_LIVE_PLAN_COLLISION_MAX_CORRUPT_LINES = 100
-
-
-def _plan_files(row: dict[str, object]) -> set[str]:
-    """Return the ``files_affected`` string entries of a plan *row* as a set.
-
-    Tolerant of a missing or non-list field and of non-string list entries — the
-    row is untrusted JSONL, so anything that is not a string path is ignored.
-    """
-    value = row.get("files_affected")
-    if not isinstance(value, list):
-        return set()
-    return {item for item in value if isinstance(item, str)}
-
-
-def measure_live_plan_collisions(data_dir: Path, n: int) -> dict[str, int]:
-    """Count how many recent live plans collide on discriminating files.
-
-    Reads ``evolution_plans.jsonl`` under *data_dir* (tolerant, bounded
-    corrupt-line skip, append order preserved) and returns::
-
-        {"collisions": int, "live_total": int, "window": int}
-
-    where *live_total* is the number of live plans (status in
-    :data:`~maestro.pr_facts.LIVE_STATUSES`, read by membership so the sensor
-    stays off the live-status chokepoint's radar) and *window* is how many of the
-    trailing *n* of them were examined (``n`` ≤ 0 reads all, mirroring
-    :func:`measure_refusal_by_correctness`). A windowed live plan counts as a
-    *collision* when its discriminating ``files_affected`` set — its files minus
-    the files ubiquitous across *all* parsed plans (frequency at or above
-    :data:`_LIVE_PLAN_UBIQUITY_FRACTION`) — shares at least
-    :data:`_LIVE_PLAN_COLLISION_MIN_SHARED` entries with any *other* live plan.
-
-    Returns ``{"collisions": 0, "live_total": 0, "window": 0}`` when the file is
-    absent, unreadable, or holds no plans. Reads from disk; otherwise pure — zero
-    SDK cost, measurement-only (changes no behavior).
-    """
-    path = Path(data_dir) / "evolution_plans.jsonl"
-    empty = {"collisions": 0, "live_total": 0, "window": 0}
-    if not path.exists():
-        return dict(empty)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            raw_lines = list(handle)
-    except OSError:
-        return dict(empty)
-    rows: list[dict[str, object]] = []
-    skipped = 0
-    for raw in raw_lines:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            skipped += 1
-            if skipped >= _LIVE_PLAN_COLLISION_MAX_CORRUPT_LINES:
-                break
-            continue
-        if isinstance(parsed, dict):
-            rows.append(parsed)
-    if not rows:
-        return dict(empty)
-
-    # (a) Per-file plan frequency across all parsed rows → the ubiquitous set.
-    # Caveat: in a tiny corpus this over-filters — two plans sharing two files put
-    # those files at 100% frequency, so they read as ubiquitous and a real
-    # collision undercounts to zero. It fails safe (never a phantom collision) and
-    # a real corpus (window ``_LIVE_PLAN_COLLISION_WINDOW``) sits far past the
-    # fraction, so it is a non-issue in practice — noted rather than special-cased.
-    frequency: dict[str, int] = {}
-    for row in rows:
-        for name in _plan_files(row):
-            frequency[name] = frequency.get(name, 0) + 1
-    threshold = _LIVE_PLAN_UBIQUITY_FRACTION * len(rows)
-    ubiquitous = {name for name, count in frequency.items() if count >= threshold}
-
-    # (b) Live rows, each projected to its discriminating file set (append order).
-    discriminating: list[frozenset[str]] = [
-        frozenset(_plan_files(row) - ubiquitous)
-        for row in rows
-        if row.get("status") in LIVE_STATUSES
-    ]
-    live_total = len(discriminating)
-
-    # (c) The trailing-*n* live window (``n`` ≤ 0 → all).
-    start = max(0, live_total - n) if n > 0 else 0
-    window = live_total - start
-
-    # (d) A windowed live plan collides when its discriminating set shares
-    #     ``MIN_SHARED`` files with any *other* live plan (the full live set).
-    collisions = 0
-    for i in range(start, live_total):
-        files_i = discriminating[i]
-        if len(files_i) < _LIVE_PLAN_COLLISION_MIN_SHARED:
-            continue
-        for j in range(live_total):
-            if j == i:
-                continue
-            if len(files_i & discriminating[j]) >= _LIVE_PLAN_COLLISION_MIN_SHARED:
-                collisions += 1
-                break
-    return {"collisions": collisions, "live_total": live_total, "window": window}
-
-
-# ---------------------------------------------------------------------------
 # owned-acts — outward-facing surface over my chosen terminal dispositions
 # ---------------------------------------------------------------------------
 #
@@ -5863,44 +4127,16 @@ def format_owned_acts_report(
 
 
 # ---------------------------------------------------------------------------
-# Owed-act divergence (proposal 137) — the falsifiable reading behind the
-# cooldown-signature decision. The question: when a tend lap declines to touch
-# an open own PR because a cooldown window is still holding, what did the walk's
-# own owed-act oracle say about that same PR, in that same frame? A skip that
-# declines a PR reading ``code-owed`` is a *divergence* — the cooldown is
-# sitting on a red the loop could clear itself; a skip that declines a PR
-# reading anything else is *aligned*, because no code was owed anyway.
-#
-# Measurement only. Nothing here changes a cooldown verdict, a route, or the
-# ``conflicts_cooldown_skipped`` counter; the line self-suppresses below its
-# data floor and self-extinguishes at zero divergence. The reading must be
-# takeable with ``[loop] cooldown_signature_keying_enabled`` off, so both stamp
-# sites are unflagged.
+# Owed-act gate rows (proposal 137) — the detail renderers the tend cooldown
+# skip and rule 21's disposal offer stamp into ``gate_activations.jsonl``. Their
+# divergence reader was retired with self-directed generation (proposal 169), so
+# the rows are read by hand until a read surface consumes them. Nothing here
+# changes a cooldown verdict, a route, or the ``conflicts_cooldown_skipped``
+# counter, and both stamp sites are unflagged.
 # ---------------------------------------------------------------------------
 
-# Trailing *cooldown-skip* rows :func:`measure_owed_act_divergence` classifies
-# — the window is taken over the filtered skips, not the raw shared trace, so
-# unrelated gate chatter cannot dilute the denominator below the data floor.
-_OWED_ACT_DIVERGENCE_WINDOW = 50
-
-# Minimum classified cooldown skips before :func:`format_owed_act_divergence`
-# surfaces its line — the minimum-sample self-suppression whose home is
-# :data:`_REFUSAL_PROFILE_DATA_FLOOR`.
-_OWED_ACT_DIVERGENCE_DATA_FLOOR = 5
-
-# Offending PR numbers named in the rendered line before ``+N more`` (context cap).
-_OWED_ACT_DIVERGENCE_MAX_OFFENDERS = 5
-
-# The gate name both stamp sites write and the sensor filters on.
+# The gate name both stamp sites write.
 COOLDOWN_SKIP_GATE = "tend_cooldown_skip"
-
-# Parses back exactly what :func:`format_cooldown_skip_detail` renders. Writer
-# and reader share this one pair so the wording cannot drift apart the way
-# ``_IMPOSED_QUIET_MARKERS`` and its sibling once did.
-_COOLDOWN_SKIP_DETAIL_PATTERN = re.compile(
-    r"^pr=#(\d+) cooldown=(\S+) owed=(\S+)$",
-)
-
 
 def format_cooldown_skip_detail(
     pr_number: int, cooldown: str, owed_act: str,
@@ -5913,8 +4149,7 @@ def format_cooldown_skip_detail(
     measured for that PR (``""`` when the walk recorded none).
 
     The single renderer both stamp sites in ``tend_evolution_prs`` /
-    ``_tend_single_pr`` write through and
-    :func:`measure_owed_act_divergence` parses back, so the two can never drift.
+    ``_tend_single_pr`` write through, so the two can never drift.
     Stays well under the 200-char truncation
     :func:`maestro.audit_checks.log_gate_activation` applies. Pure.
     """
@@ -5925,170 +4160,13 @@ def format_cooldown_skip_detail(
 # ``reconcile_near_miss`` finding that carried the ``gh pr close #N`` clause.
 DISPOSAL_OFFER_GATE = "owed_act_disposal_offer"
 
-# Parses back exactly what :func:`format_disposal_offer_detail` renders.
-_DISPOSAL_OFFER_DETAIL_PATTERN = re.compile(r"^pr=#(\d+) owed=(\S+)$")
-
-# The gate name the WIP-primacy gate writes its activation rows under; only its
-# merge-ready arm's detail parses with :data:`_HANDOFF_DIRECTIVE_DETAIL_PATTERN`.
-HANDOFF_DIRECTIVE_GATE = "wip_primacy"
-
-# Parses back exactly what :func:`format_handoff_directive_detail` renders; the
-# gate's other arms (``blocker=…``) never match.
-_HANDOFF_DIRECTIVE_DETAIL_PATTERN = re.compile(
-    r"^pr=#(\d+) merge_ready=handoff owed=(\S+)$",
-)
-
-
 def format_disposal_offer_detail(pr_number: int, owed_act: str) -> str:
     """Render the ``detail`` body of one ``owed_act_disposal_offer`` gate row.
 
     *owed_act* is the :class:`maestro.pr_owed_act.OwedAct` value derived for the
     PR rule 21 offered to close (``""`` when unmeasurable). The single renderer
-    the recorder writes through and :func:`measure_owed_act_divergence` parses
-    back. Pure.
+    the recorder writes through. Pure.
     """
     return f"pr=#{pr_number} owed={owed_act or '-'}"
 
 
-def format_handoff_directive_detail(pr_number: int, owed_act: str) -> str:
-    """Render the ``detail`` body of the WIP-primacy merge-ready handoff row.
-
-    *owed_act* is the owed act derived from the same readiness the gate judged
-    merge-ready (``""`` when the memo held none). Shared by the gate that writes
-    it and :func:`measure_owed_act_divergence` that parses it back. Pure.
-    """
-    return f"pr=#{pr_number} merge_ready=handoff owed={owed_act or '-'}"
-
-
-# Decision kinds the divergence sensor classifies, in rendered order, each with
-# the gate it reads, the detail pattern, and the (pr, owed) match groups.
-_OWED_ACT_DECISION_KINDS: tuple[tuple[str, str, re.Pattern[str], int, int], ...] = (
-    ("cooldown", COOLDOWN_SKIP_GATE, _COOLDOWN_SKIP_DETAIL_PATTERN, 1, 3),
-    ("disposal", DISPOSAL_OFFER_GATE, _DISPOSAL_OFFER_DETAIL_PATTERN, 1, 2),
-    ("handoff", HANDOFF_DIRECTIVE_GATE, _HANDOFF_DIRECTIVE_DETAIL_PATTERN, 1, 2),
-)
-
-
-@dataclass(frozen=True)
-class OwedActDivergence:
-    """One reading of owed-act decisions against the owed act measured beside them.
-
-    The decisions are tend cooldown skips, rule-21 disposal offers and
-    WIP-primacy handoff directives.
-
-    *diverged* — decisions taken on a PR that read as ``code-owed``.
-    *aligned* — decisions taken on a PR owing something other than code.
-    *total* — ``diverged + aligned``, the classified decisions in the window.
-    *prs* — the sorted, de-duplicated PR numbers behind *diverged*.
-    *diverged_by_kind* — ``(kind, count)`` diverged pairs in the fixed order
-    ``cooldown``, ``disposal``, ``handoff``. The kinds stamp at different
-    cadences — a cooldown row per tend lap, a disposal row per audit cycle that
-    re-emits a standing rule-21 finding, a handoff row per generation gate
-    firing — so the per-kind mix counts decisions taken, not distinct PRs.
-    """
-
-    diverged: int
-    aligned: int
-    total: int
-    prs: tuple[int, ...]
-    diverged_by_kind: tuple[tuple[str, int], ...] = (
-        ("cooldown", 0), ("disposal", 0), ("handoff", 0),
-    )
-
-
-def measure_owed_act_divergence(
-    backend: GateActivationBackend, n: int,
-) -> OwedActDivergence:
-    """Classify the trailing *n* owed-act decisions by owed act.
-
-    Reads the whole trace via ``backend.read_all()`` (it is shared by every
-    gate, so a bounded raw tail could be filled by unrelated chatter and hide
-    the decisions), keeps only rows whose ``gate`` is one of
-    :data:`COOLDOWN_SKIP_GATE`, :data:`DISPOSAL_OFFER_GATE` or
-    :data:`HANDOFF_DIRECTIVE_GATE` and whose ``detail`` parses with that kind's
-    own renderer pattern (a ``wip_primacy`` row from any arm but the merge-ready
-    handoff does not parse), then classifies the last *n* of those — filter first, then
-    window, like :func:`maestro.audit_checks_phantom.measure_phantom_landing_rate`. A
-    row whose ``gate``/``detail`` is not a string, or whose detail does not
-    parse, is skipped rather than guessed at — a malformed trace must not
-    manufacture divergence.
-
-    A row counts as *diverged* when its recorded owed act is
-    :attr:`maestro.pr_owed_act.OwedAct.CODE_OWED`'s value, else *aligned*; the
-    row's ``action`` is the writer's own classification and is not re-derived
-    here. Zero SDK cost, no disk writes.
-    """
-    # Local import: ``pr_owed_act`` imports this module at module level (it
-    # composes the ownership axis over the remediation tracker's facts), so a
-    # module-level import here would close that cycle. The member appears only
-    # as a comparison operand — the owed-act chokepoint's sole-owner guard stays
-    # clean.
-    from maestro.pr_owed_act import OwedAct
-    records = backend.read_all() if n > 0 else []
-    parsed: list[tuple[str, int, str]] = []
-    for record in records:
-        if not isinstance(record.gate, str) or not isinstance(record.detail, str):
-            continue
-        for kind, gate, pattern, pr_group, owed_group in _OWED_ACT_DECISION_KINDS:
-            if record.gate != gate:
-                continue
-            match = pattern.match(record.detail)
-            if match is not None:
-                parsed.append(
-                    (kind, int(match.group(pr_group)), match.group(owed_group)),
-                )
-            break
-    aligned = 0
-    by_kind = {kind: 0 for kind, *_ in _OWED_ACT_DECISION_KINDS}
-    prs: set[int] = set()
-    for kind, pr, owed in parsed[-n:]:
-        if owed == OwedAct.CODE_OWED.value:
-            by_kind[kind] += 1
-            prs.add(pr)
-        else:
-            aligned += 1
-    diverged = sum(by_kind.values())
-    return OwedActDivergence(
-        diverged=diverged,
-        aligned=aligned,
-        total=diverged + aligned,
-        prs=tuple(sorted(prs)),
-        diverged_by_kind=tuple(by_kind.items()),
-    )
-
-
-def format_owed_act_divergence(
-    backend: GateActivationBackend, n: int = _OWED_ACT_DIVERGENCE_WINDOW,
-) -> str:
-    """Render an ``OWED-ACT-DIVERGENCE`` line, or ``""`` when it has nothing to say.
-
-    Calls :func:`measure_owed_act_divergence` and returns ``""`` below
-    :data:`_OWED_ACT_DIVERGENCE_DATA_FLOOR` classified decisions (too thin to read)
-    **or** at zero divergence (self-extinguishing: a clean reading surfaced every
-    cycle is noise, not signal). Otherwise one line following the house shape —
-    fraction first, offenders parenthesised, then an em-dash clause saying how to
-    read it and what it does not claim. Measurement only; changes no behaviour.
-    """
-    divergence = measure_owed_act_divergence(backend, n)
-    if divergence.total < _OWED_ACT_DIVERGENCE_DATA_FLOOR:
-        return ""
-    if divergence.diverged == 0:
-        return ""
-    offenders = ", ".join(
-        f"#{pr}" for pr in divergence.prs[:_OWED_ACT_DIVERGENCE_MAX_OFFENDERS]
-    )
-    overflow = len(divergence.prs) - _OWED_ACT_DIVERGENCE_MAX_OFFENDERS
-    if overflow > 0:
-        offenders += f", +{overflow} more"
-    breakdown = ", ".join(
-        f"{kind} {count}"
-        for kind, count in divergence.diverged_by_kind if count > 0
-    )
-    return (
-        f"OWED-ACT-DIVERGENCE: {divergence.diverged}/{divergence.total} owed-act "
-        f"decisions ({breakdown}) contradicted a PR that owed code "
-        f"({offenders}) — a cooldown skip, a close offer or a handoff taken on "
-        "a PR whose owed act, measured from the same readiness, was code-owed: "
-        "a red I could have cleared myself. It does not claim the decision was "
-        "wrong, only that it and the oracle disagreed that often."
-    )

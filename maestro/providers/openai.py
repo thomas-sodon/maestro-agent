@@ -392,6 +392,8 @@ class OpenAIProvider:
         structured_output=True,
         usage_metering=True,
         streaming=False,
+        # Loads no filesystem settings at all.
+        setting_sources=False,
     )
 
     def __init__(self, client: Any | None = None) -> None:

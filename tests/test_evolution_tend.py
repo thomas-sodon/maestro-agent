@@ -564,6 +564,127 @@ async def test_changes_requested_is_skipped(mem_fs: dict[str, str]) -> None:
     ]
     # No merge attempted while reviewer blocks the PR.
     vcs.merge_from.assert_not_called()
+    # Criterion 1 / 3: the owed act is still measured for the skipped PR, but
+    # the branch is never caught up to origin/main (no merge-from above).
+    assert 1 in result.owed_acts_observed
+
+
+@pytest.mark.asyncio
+async def test_changes_requested_pr_routes_bug_comments(
+    mem_fs: dict[str, str],
+) -> None:
+    """Criterion 2: a non-stale CHANGES_REQUESTED PR still routes its
+    unresolved review threads to ``bug_comments_routed`` — the skip is deferred
+    until after the comment scan, so a PR the walk stops tending is not left
+    with an unrouted 🐛 finding."""
+    from tests.test_tend_bug_comments import _thread
+
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    vcs.rev_parse.return_value = "h"
+    vcs.commits_ahead_behind.return_value = (0, 0)
+    vcs.list_remote_branches.return_value = []
+    # Behind origin/main and cleanly mergeable: without the deferred skip the
+    # walk would fall through to ``_tend_single_pr`` and its catch-up
+    # ``merge_from("origin/main")``, so ``merge_from.assert_not_called()`` below
+    # is a real guard on the CHANGES_REQUESTED merge-tending skip (criterion 3)
+    # — not vacuously true because the branch is already current.
+    _ground_vcs(vcs, behind=1, merge_clean=True)
+    engine = _make_engine(mem_fs, vcs=vcs)
+    engine._memory.save_evolution_plan(_plan())
+    engine._host.get_open_evolution_pr_states.return_value = {  # type: ignore[attr-defined]
+        "maestro/evolve/ep1": _pr_state(
+            merge_state_status="BEHIND", review_decision="CHANGES_REQUESTED",
+        ),
+    }
+    engine._host.get_pr_review_threads_strict.return_value = [  # type: ignore[attr-defined]
+        _thread(comment_id=11, path="maestro/agent.py"),
+    ]
+
+    result = await engine.tend_evolution_prs(settled_oracle=merge_oracle())
+
+    # Still skipped / recorded as a changes-requested PR (criterion 3).
+    assert result.skipped_for_review == 1
+    assert len(result.changes_requested_prs) == 1
+    # Criterion 2: the unresolved thread was routed despite the skip.
+    assert len(result.bug_comments_routed) == 1
+    assert result.bug_comments_routed[0][0] == 1
+    # Criterion 1: the owed act was measured for the skipped PR.
+    assert 1 in result.owed_acts_observed
+    # Criterion 3: the behind-and-clean branch was never caught up to
+    # origin/main — the deferred skip short-circuits ahead of _tend_single_pr.
+    vcs.merge_from.assert_not_called()
+    assert result.merged_updated == 0
+
+
+@pytest.mark.asyncio
+async def test_stood_down_changes_requested_released_on_refuting_owed_act(
+    mem_fs: dict[str, str],
+) -> None:
+    """Criterion 4: a stood-down CHANGES_REQUESTED PR whose live owed act
+    refutes the handoff-ready latch is released by ``prune_refuted_standdowns``
+    after a tend lap — the owed act is now measured even though the PR is
+    skipped, so the refutation release path has its input."""
+    from maestro.escalation_bridge import (
+        JsonEscalationLedger,
+        UnlandedCureHandoff,
+        deliver_handoff,
+        has_standdown,
+        prune_refuted_standdowns,
+    )
+    from maestro.pr_owed_act import OwedAct
+    from maestro.standdown_validity import StanddownClaim
+    from tests.test_tend_bug_comments import _thread
+
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    vcs.rev_parse.return_value = "h"
+    vcs.commits_ahead_behind.return_value = (0, 0)
+    vcs.list_remote_branches.return_value = []
+    engine = _make_engine(mem_fs, vcs=vcs)
+    engine._memory.save_evolution_plan(_plan())
+    engine._host.get_open_evolution_pr_states.return_value = {  # type: ignore[attr-defined]
+        "maestro/evolve/ep1": _pr_state(
+            merge_state_status="BEHIND", review_decision="CHANGES_REQUESTED",
+        ),
+    }
+    # A red CI rollup drives the live owed act to CODE_OWED, which refutes a
+    # HANDOFF_READY latch.
+    engine._host.get_pr_check_conclusion.return_value = "failure"  # type: ignore[attr-defined]
+    engine._host.get_pr_review_threads_strict.return_value = [  # type: ignore[attr-defined]
+        _thread(comment_id=11, path="maestro/agent.py"),
+    ]
+
+    # Seed a handoff-ready stand-down for PR #1.
+    backend = JsonEscalationLedger(FAKE_DIR)
+    assert deliver_handoff(
+        FAKE_DIR,
+        UnlandedCureHandoff(pr_number=1, head_sha="", stamp_count=1),
+        backend=backend,
+        now="2026-06-12T00:00:00+00:00",
+        claim=StanddownClaim.HANDOFF_READY,
+    )
+    assert has_standdown(backend, 1) is True
+
+    result = await engine.tend_evolution_prs(settled_oracle=merge_oracle())
+
+    # The skipped PR was still measured as CODE_OWED.
+    assert result.owed_acts_observed.get(1) == OwedAct.CODE_OWED.value
+
+    def _live_owed_act(pr: int) -> OwedAct | None:
+        raw = result.owed_acts_observed.get(pr)
+        return OwedAct(raw) if raw else None
+
+    outcome = prune_refuted_standdowns(
+        backend,
+        _live_owed_act,
+        data_dir=FAKE_DIR,
+        blockers=result.owned_blockers_observed,
+        release_cap=1,
+    )
+
+    assert outcome.released == [1]
+    assert has_standdown(backend, 1) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1475,7 +1596,7 @@ async def test_orphan_merged_pr_defers_flip_not_reflagged(
         _plan(
             plan_id="ep_merged",
             status="implemented",
-            pr_url="https://github.com/thomas-sodon/maestro-agent/pull/2550",
+            pr_url="https://github.com/thomas-sodon/maestro/pull/2550",
         ),
     )
     # PR merged → gone from the open-PR set, but the chokepoint reports landed.
@@ -1495,7 +1616,7 @@ async def test_orphan_merged_pr_defers_flip_not_reflagged(
     # Deferred, not flipped: the plan stays 'implemented'+pr_url so
     # check_merged_plans (the side-effect owner) still processes it next cycle.
     assert loaded.status == "implemented"
-    assert loaded.pr_url == "https://github.com/thomas-sodon/maestro-agent/pull/2550"
+    assert loaded.pr_url == "https://github.com/thomas-sodon/maestro/pull/2550"
     # No false repair credited, and no re-implementation warning emitted for
     # already-landed work.
     assert result.orphans_repaired == 0
@@ -1538,7 +1659,7 @@ async def test_orphan_deferred_merge_still_reaches_check_merged_plans(
         _plan(
             plan_id="ep_deferred",
             status="implemented",
-            pr_url="https://github.com/thomas-sodon/maestro-agent/pull/2560",
+            pr_url="https://github.com/thomas-sodon/maestro/pull/2560",
         ),
     )
     engine._host.get_open_evolution_pr_states.return_value = {}  # type: ignore[attr-defined]
@@ -1580,7 +1701,7 @@ async def test_orphan_implemented_pr_not_merged_only_logs_no_credit(
         _plan(
             plan_id="ep_open",
             status="implemented",
-            pr_url="https://github.com/thomas-sodon/maestro-agent/pull/2551",
+            pr_url="https://github.com/thomas-sodon/maestro/pull/2551",
         ),
     )
     engine._host.get_open_evolution_pr_states.return_value = {}  # type: ignore[attr-defined]

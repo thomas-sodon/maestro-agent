@@ -10,16 +10,22 @@ edit cannot silently undo them. It reads the real source files, so it touches no
 dead as the surrounding logic evolved and that no production path ever called:
 
 * ``blocker_greenness.is_strictly_greener`` — a thin wrapper over
-  ``greenness_delta``, which is the function the live PR-churn sensor calls
-  directly; and
+  ``greenness_delta`` (itself later removed, below); and
 * ``owned_branches.push_already_discharged`` — a head-at-remote probe with no
   production caller, whose only routing consumer (the ``PushDeliveryRoute.HANDOFF``
   branch of ``resolve_push_delivery_marker``) was itself unreachable and removed
   in the same change.
 
-Both carried dedicated test files that were deleted with them, so a future edit
+A later change deleted a third:
+
+* ``pr_facts.greenness_delta`` — the signed blocker-severity-delta function, dead
+  once commit ``572ee84cf`` (169 r3) deleted the PR-churn sensor that was its last
+  caller. Its ``_severity`` / ``_SEVERITY`` / ``_MAX_SEVERITY`` algebra and the
+  five severity-class constants went with it.
+
+Each carried dedicated test files that were deleted with them, so a future edit
 could silently reintroduce a definition with no test noticing; the removed-def
-scan pins that neither ``def`` reappears in shipping code.
+scan pins that none of these ``def``\\ s reappears in shipping code.
 
 **Relocated staleness fact.** Proposal 106 also folded ``maestro/pr_staleness.py``
 into ``maestro/pr_facts.py``, moving the grounded ``PrStaleness`` fact and its
@@ -28,13 +34,12 @@ that the retired module stays gone and that each symbol is defined in exactly on
 place — ``pr_facts.py`` — so the module cannot silently reappear and the fact
 cannot end up with two drifting copies.
 
-**Relocated severity algebra.** Proposal 106 also folded
-``maestro/blocker_greenness.py`` into ``maestro/pr_facts.py``, moving the
-blocker-severity total order and its pure ``greenness_delta`` function to that
-shared home. The single-home scan pins that the retired module stays gone and
-that ``greenness_delta`` is defined in exactly one place — ``pr_facts.py`` — so
-the module cannot silently reappear and the function cannot end up with two
-drifting copies.
+**Retired severity algebra.** Proposal 106 first folded
+``maestro/blocker_greenness.py`` into ``maestro/pr_facts.py``; a later change then
+deleted the blocker-severity algebra outright (its ``greenness_delta`` function —
+see the removed-def scan above — along with the ``_severity`` map and severity
+constants), once the PR-churn sensor that was its last caller was removed. The
+absence scan pins that the retired ``blocker_greenness.py`` module stays gone.
 
 **Relocated merge-truth fact.** Proposal 106 also folded
 ``maestro/world_state.py`` into ``maestro/pr_facts.py``, moving the frozen
@@ -99,6 +104,7 @@ _MAESTRO_ROOT = Path(__file__).resolve().parent.parent / "maestro"
 _REMOVED_DEFS = (
     re.compile(r"\bdef\s+is_strictly_greener\b"),
     re.compile(r"\bdef\s+push_already_discharged\b"),
+    re.compile(r"\bdef\s+greenness_delta\b"),
 )
 
 
@@ -136,11 +142,9 @@ def test_removed_pr_fact_functions_stay_absent() -> None:
     assert sources, f"Expected Python sources under {_MAESTRO_ROOT}"
     offenders = _scan_for_removed_defs(sources)
     assert offenders == {}, (
-        "Proposal 106 removed these dead PR-fact functions; a shipping module "
-        f"reintroduced one: {offenders}. Delete the redefinition — the live "
-        "siblings (greenness_delta, and the two wired owned-branch oracles "
-        "compute_owned_writable_branches / verify_push_advanced_remote_head) "
-        "cover every real caller."
+        "These dead PR-fact functions were removed; a shipping module "
+        f"reintroduced one: {offenders}. Delete the redefinition — these symbols "
+        "are dead, with no production caller left."
     )
 
 
@@ -153,15 +157,21 @@ def test_scan_flags_a_seeded_redefinition() -> None:
     ``async def`` boundary as well as the clean-source path.
     """
     seeded = {
-        "blocker_greenness.py": "def is_strictly_greener(a, b):\n    return True\n",
+        "blocker_greenness.py": (
+            "def is_strictly_greener(a, b):\n    return True\n\n"
+            "def greenness_delta(before, after):\n    return 0\n"
+        ),
         "owned_branches.py": (
             "async def push_already_discharged(branch):\n    return False\n"
         ),
-        "clean.py": "def greenness_delta(before, after):\n    return 0\n",
+        "clean.py": "def some_live_helper(a, b):\n    return 0\n",
     }
     offenders = _scan_for_removed_defs(seeded)
     assert offenders == {
-        "blocker_greenness.py": [r"\bdef\s+is_strictly_greener\b"],
+        "blocker_greenness.py": [
+            r"\bdef\s+is_strictly_greener\b",
+            r"\bdef\s+greenness_delta\b",
+        ],
         "owned_branches.py": [r"\bdef\s+push_already_discharged\b"],
     }
 
@@ -252,71 +262,20 @@ def test_definition_sites_distinguishes_single_and_multiple_homes() -> None:
     }
 
 
-# --- Relocated severity algebra: single home in ``pr_facts.py`` (proposal 106) ---
+# --- Retired severity algebra: module gone, function removed (proposal 106) ---
 
 #: The module proposal 106 retired, as a path relative to ``maestro/``. It must
 #: no longer exist after its contents folded into ``pr_facts.py``.
 _RETIRED_GREENNESS_MODULE = "blocker_greenness.py"
-
-#: The single module that must define the relocated severity algebra.
-_GREENNESS_HOME = "pr_facts.py"
-
-#: The severity-algebra definition and the ``def`` pattern that finds it. The
-#: trailing ``\b`` keeps a longer name that merely starts with it
-#: (``greenness_delta_v2``) from false-matching.
-_GREENNESS_DEFS = {
-    "def greenness_delta": re.compile(r"\bdef\s+greenness_delta\b"),
-}
 
 
 def test_retired_blocker_greenness_module_is_absent() -> None:
     """``maestro/blocker_greenness.py`` stays deleted after the fold into pr_facts."""
     assert not (_MAESTRO_ROOT / _RETIRED_GREENNESS_MODULE).exists(), (
         "Proposal 106 folded blocker_greenness.py into pr_facts.py; the retired "
-        "module reappeared. Delete it — the blocker-severity total order and its "
-        "greenness_delta function live in pr_facts.py."
+        "module reappeared. Delete it — the blocker-severity algebra it once held "
+        "has since been removed outright (see the removed-def scan)."
     )
-
-
-def test_greenness_algebra_defined_only_in_pr_facts() -> None:
-    """``greenness_delta`` is defined only in pr_facts.py."""
-    sources = {
-        p.relative_to(_MAESTRO_ROOT).as_posix(): p.read_text(encoding="utf-8")
-        for p in _iter_py_files()
-    }
-    # Vacuous-pass guard: an empty scan would let the single-home assertions pass
-    # without validating anything (mirrors the sibling golden tests).
-    assert sources, f"Expected Python sources under {_MAESTRO_ROOT}"
-    for label, pattern in _GREENNESS_DEFS.items():
-        sites = _definition_sites(sources, pattern)
-        assert sites == {_GREENNESS_HOME}, (
-            f"Proposal 106 homes the severity algebra in {_GREENNESS_HOME}; "
-            f"{label!r} is defined in {sorted(sites)} instead of only there. "
-            "Collapse the duplicate — the function must have exactly one home."
-        )
-
-
-def test_greenness_definition_sites_distinguishes_single_and_multiple_homes() -> None:
-    """Negative control: the scan flags a second home and the clean single home.
-
-    Without this, a broken pattern (matching nothing) would make the single-home
-    assertion pass vacuously. Hands in-memory sources to the pure scan, so it
-    touches no filesystem, and exercises the ``def`` pattern across a match, a
-    second match, and a non-matching source.
-    """
-    seeded = {
-        "pr_facts.py": "def greenness_delta(before, after):\n    return 0\n",
-        # A drifting second copy the single-home test must reject.
-        "blocker_greenness.py": "def greenness_delta(before, after):\n    return 0\n",
-        # A source mentioning the function only by reference must not count as a home.
-        "remediation_tracker.py": (
-            "from maestro.pr_facts import greenness_delta  # noqa\n"
-        ),
-    }
-    assert _definition_sites(seeded, _GREENNESS_DEFS["def greenness_delta"]) == {
-        "pr_facts.py",
-        "blocker_greenness.py",
-    }
 
 
 # --- Relocated merge-truth fact: single home in ``pr_facts.py`` (proposal 106) ---

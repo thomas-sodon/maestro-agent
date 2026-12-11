@@ -610,35 +610,59 @@ async def test_poll_offset_persists_across_restart(_claim: AsyncMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stale_approve_does_not_edit_message_to_approved() -> None:
-    """When on_approve raises (plan not in pending_review), the Telegram message
-    must NOT be edited to 'Approved via Telegram'."""
+async def test_stale_approve_does_not_edit_message_to_approved(
+    mem_fs: dict[str, str],
+) -> None:
+    """A stale approve on an already-decided plan edits to the 'Already
+    resolved' banner and logs no exception."""
+    from pathlib import Path
+
+    from maestro.memory import EvolutionPlan, Memory, compute_plan_content_hash
+    from maestro.plan_decision import telegram_plan_handlers
+
+    memory = Memory(Path("/fake/tg_stale"))
+    memory.save_evolution_plan(EvolutionPlan(
+        plan_id="already_approved_plan", title="Decide",
+        category="capability", rationale="test", proposed_changes=["Change A"],
+        files_affected=[], expected_impact="",
+        created_at="2025-01-01T00:00:00Z",
+        status="approved",
+    ))
+    saved = memory.get_plan("already_approved_plan")
+    assert saved is not None
+    hash_prefix = compute_plan_content_hash(saved)[:16]
+
+    on_approve, on_reject = telegram_plan_handlers(memory)
+
     bot = MagicMock()
     bot.answer_callback_query = AsyncMock()
     bot.edit_message_text = AsyncMock()
 
     notifier = _make_notifier(bot)
 
-    async def stale_on_approve(plan_id: str, *, rendered_hash: str | None) -> str:
-        raise ValueError(f"plan {plan_id} not in pending_review")
-
-    async def stale_on_reject(plan_id: str, *, rendered_hash: str | None) -> str:
-        raise ValueError(f"plan {plan_id} not in pending_review")
-
     cq = MagicMock()
     cq.id = "cq_stale"
-    cq.data = "approve:already_approved_plan"
+    cq.data = f"approve:already_approved_plan:{hash_prefix}"
     cq.message = MagicMock()
     cq.message.text = "Some plan text"
     cq.message.message_id = 99
 
-    await notifier._handle_callback(cq, stale_on_approve, stale_on_reject)
+    with patch("maestro.notifications.telegram.logger") as mock_logger:
+        await notifier._handle_callback(cq, on_approve, on_reject)
 
-    for call in bot.edit_message_text.call_args_list:
-        text = call.kwargs.get("text", "") or ""
-        assert "Approved via Telegram" not in text, (
-            f"Stale approve must not edit message to 'Approved via Telegram', got: {text!r}"
-        )
+    mock_logger.exception.assert_not_called()
+    for call in mock_logger.warning.call_args_list:
+        assert call.kwargs.get("exc_info") is not True
+
+    edited = "".join(
+        call.kwargs.get("text", "") or "" for call in bot.edit_message_text.call_args_list
+    )
+    assert "Already resolved" in edited
+    assert "Approved via Telegram" not in edited
+
+    plan = memory.get_plan("already_approved_plan")
+    assert plan is not None
+    assert plan.status == "approved"
 
 
 @pytest.mark.asyncio
@@ -892,7 +916,7 @@ async def test_poll_loop_calls_claim_before_polling() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Proposal 032 — publication approval callbacks
+# Retired publication callbacks (proposal 169 step 6)
 # ---------------------------------------------------------------------------
 
 
@@ -912,59 +936,8 @@ def _make_pub_callback_update(
 
 
 @pytest.mark.asyncio
-async def test_pub_approve_routes_to_publication_callback() -> None:
-    bot = MagicMock()
-    bot.answer_callback_query = AsyncMock()
-    bot.edit_message_text = AsyncMock()
-    notifier = _make_notifier(bot)
-
-    plan_approve = AsyncMock(return_value="approved")
-    plan_reject = AsyncMock(return_value="rejected")
-    pub_approve = AsyncMock(return_value="approved")
-    pub_reject = AsyncMock(return_value="rejected")
-    notifier._on_publication_approve = pub_approve
-    notifier._on_publication_reject = pub_reject
-
-    cq = _make_pub_callback_update(1, "pub_approve", "prop-42").callback_query
-
-    await notifier._handle_callback(cq, plan_approve, plan_reject)
-
-    pub_approve.assert_awaited_once_with("prop-42")
-    plan_approve.assert_not_called()
-    plan_reject.assert_not_called()
-    # Message edited to Approved via Telegram.
-    assert bot.edit_message_text.await_count == 1
-    edit_text = bot.edit_message_text.await_args.kwargs["text"]
-    assert "Approved via Telegram" in edit_text
-
-
-@pytest.mark.asyncio
-async def test_pub_reject_routes_to_publication_callback() -> None:
-    bot = MagicMock()
-    bot.answer_callback_query = AsyncMock()
-    bot.edit_message_text = AsyncMock()
-    notifier = _make_notifier(bot)
-
-    plan_approve = AsyncMock(return_value="approved")
-    plan_reject = AsyncMock(return_value="rejected")
-    pub_approve = AsyncMock(return_value="approved")
-    pub_reject = AsyncMock(return_value="rejected")
-    notifier._on_publication_approve = pub_approve
-    notifier._on_publication_reject = pub_reject
-
-    cq = _make_pub_callback_update(1, "pub_reject", "prop-99").callback_query
-    await notifier._handle_callback(cq, plan_approve, plan_reject)
-
-    pub_reject.assert_awaited_once_with("prop-99")
-    plan_approve.assert_not_called()
-    plan_reject.assert_not_called()
-    edit_text = bot.edit_message_text.await_args.kwargs["text"]
-    assert "Rejected via Telegram" in edit_text
-
-
-@pytest.mark.asyncio
 async def test_legacy_approve_still_routes_to_plan_callback() -> None:
-    """A ``pub_*`` handler registration must not hijack legacy ``approve:`` presses."""
+    """A legacy ``approve:`` press routes to the plan callback."""
     bot = MagicMock()
     bot.answer_callback_query = AsyncMock()
     bot.edit_message_text = AsyncMock()
@@ -972,26 +945,22 @@ async def test_legacy_approve_still_routes_to_plan_callback() -> None:
 
     plan_approve = AsyncMock(return_value="approved")
     plan_reject = AsyncMock(return_value="rejected")
-    pub_approve = AsyncMock(return_value="pub-approved")
-    notifier._on_publication_approve = pub_approve
 
     cq = _make_callback_update(1, "approve", "plan-123").callback_query
     await notifier._handle_callback(cq, plan_approve, plan_reject)
 
     plan_approve.assert_awaited_once_with("plan-123", rendered_hash=None)
-    pub_approve.assert_not_called()
+    plan_reject.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_pub_callback_without_handler_logs_warning() -> None:
-    """``pub_approve:`` press with no registered handler logs and ignores."""
+async def test_retired_pub_callback_is_an_unknown_prefix() -> None:
+    """A stale ``pub_approve:`` button press logs the unknown-prefix warning."""
     import logging
     bot = MagicMock()
     bot.answer_callback_query = AsyncMock()
     bot.edit_message_text = AsyncMock()
     notifier = _make_notifier(bot)
-    # No publication callbacks wired.
-    assert notifier._on_publication_approve is None
 
     plan_approve = AsyncMock(return_value="approved")
     plan_reject = AsyncMock(return_value="rejected")
@@ -1006,10 +975,11 @@ async def test_pub_callback_without_handler_logs_warning() -> None:
         await notifier._handle_callback(cq, plan_approve, plan_reject)
 
     plan_approve.assert_not_called()
+    plan_reject.assert_not_called()
+    bot.answer_callback_query.assert_not_called()
     bot.edit_message_text.assert_not_called()
-    # At least one warning mentioning the missing handler.
     assert any(
-        "no handler registered" in str(c.args[0])
+        "unknown action prefix" in str(c.args[0])
         for c in mock_warn.call_args_list
     )
 
@@ -1049,7 +1019,7 @@ async def test_unknown_prefix_logs_warning_and_noop() -> None:
 
 @pytest.mark.asyncio
 async def test_start_approval_polling_positional_backwards_compatible() -> None:
-    """Legacy 3-positional signature still works after 032's keyword args."""
+    """The 3-positional signature registers the inbound message handler."""
     bot = MagicMock()
     bot.send_message = AsyncMock()
     bot.get_updates = AsyncMock(return_value=[])
@@ -1063,83 +1033,8 @@ async def test_start_approval_polling_positional_backwards_compatible() -> None:
     await notifier.start_approval_polling(on_approve, on_reject, on_message)
     try:
         assert notifier._polling is True
-        # Publication callbacks are None because they weren't passed.
-        assert notifier._on_publication_approve is None
-        assert notifier._on_publication_reject is None
         assert notifier._on_message is on_message
     finally:
         await notifier.stop_approval_polling()
 
 
-@pytest.mark.asyncio
-async def test_notify_publication_for_review_empty_message_skipped() -> None:
-    bot = MagicMock()
-    bot.send_message = AsyncMock()
-    notifier = _make_notifier(bot)
-
-    await notifier.notify_publication_for_review("p-empty", "   ")
-
-    bot.send_message.assert_not_called()
-    assert "p-empty" not in notifier._publication_messages
-
-
-@pytest.mark.asyncio
-async def test_notify_publication_for_review_send_error_propagates() -> None:
-    bot = MagicMock()
-    bot.send_message = AsyncMock(side_effect=RuntimeError("boom"))
-    notifier = _make_notifier(bot)
-
-    with pytest.raises(RuntimeError, match="boom"):
-        await notifier.notify_publication_for_review("p-fail", "hello")
-
-    # Message id not stored when send failed.
-    assert "p-fail" not in notifier._publication_messages
-
-
-@pytest.mark.asyncio
-async def test_resolve_publication_unknown_id_noop() -> None:
-    """resolve_publication for an unknown id must not touch Telegram."""
-    bot = MagicMock()
-    bot.edit_message_text = AsyncMock()
-    notifier = _make_notifier(bot)
-
-    await notifier.resolve_publication("never-sent", "Approved")
-
-    bot.edit_message_text.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_resolve_publication_edit_error_swallowed() -> None:
-    """A failure to edit the message is logged but does not raise."""
-    bot = MagicMock()
-    bot.edit_message_text = AsyncMock(side_effect=RuntimeError("edit boom"))
-    notifier = _make_notifier(bot)
-    notifier._publication_messages["p-resolve"] = 42
-
-    await notifier.resolve_publication("p-resolve", "Approved")
-
-    bot.edit_message_text.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_notify_publication_for_review_uses_pub_prefixes() -> None:
-    """Button callback_data must carry the ``pub_*`` prefixes, not ``approve:``."""
-    bot = MagicMock()
-    send_result = MagicMock()
-    send_result.message_id = 501
-    bot.send_message = AsyncMock(return_value=send_result)
-    notifier = _make_notifier(bot)
-
-    await notifier.notify_publication_for_review(
-        "prop-77", "Publication proposal ready",
-    )
-
-    bot.send_message.assert_awaited_once()
-    kwargs = bot.send_message.await_args.kwargs
-    markup = kwargs["reply_markup"]
-    # Extract callback_data strings from the inline keyboard.
-    rows = markup.inline_keyboard
-    buttons = [btn for row in rows for btn in row]
-    datas = {btn.callback_data for btn in buttons}
-    assert datas == {"pub_approve:prop-77", "pub_reject:prop-77"}
-    assert notifier._publication_messages["prop-77"] == 501

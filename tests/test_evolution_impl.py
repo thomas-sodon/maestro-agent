@@ -43,6 +43,7 @@ from maestro.vcs import (
     evolution_branch,
 )
 from tests.conftest import MockQueryResult, arm_entry_clean_tree
+from tests.support.single_use import patch_evolution_calls
 
 FAKE_DIR = Path("/fake/evoimpl")
 
@@ -61,6 +62,11 @@ def _make(
         # A bare ``MagicMock`` reads as a dirty tree, which ``create_pr``'s
         # pre-push guard refuses (#4067); default it clean unless pinned.
         vcs.porcelain_status.return_value = ""
+    if vcs is not None and not isinstance(
+        vcs.commits_ahead_behind.return_value, tuple,
+    ):
+        # ``create_pr``'s birth-staleness probe unpacks this; default up to date.
+        vcs.commits_ahead_behind.return_value = (0, 0)
     m = Memory(FAKE_DIR)
     c = Consciousness(FAKE_DIR)
     j = Journal(FAKE_DIR)
@@ -102,7 +108,7 @@ async def test_implement_success(mem_fs: dict[str, str]) -> None:
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -112,7 +118,9 @@ async def test_implement_success(mem_fs: dict[str, str]) -> None:
     # any positioning could discard) and once by the commit tail.
     assert vcs.get_current_branch.call_count == 2
     vcs.porcelain_status.assert_called_once()
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
     vcs.has_changes.assert_called_once()
     vcs.stage_all.assert_called_once()
     vcs.commit.assert_called_once()
@@ -135,7 +143,7 @@ async def _grab_implement_prompt(
         require_claude_md_update=require_claude_md_update,
     )
     plan = _approved_plan()
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
     return str(mock_q.call_args.kwargs["prompt"])
@@ -167,11 +175,21 @@ async def test_implement_no_changes_raises(mem_fs: dict[str, str]) -> None:
     vcs = MagicMock()
     vcs.get_current_branch.return_value = "main"
     arm_entry_clean_tree(vcs, later=False)
+    vcs.rev_parse.return_value = "base000"
+    vcs.get_head_hash.return_value = "base000"
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
-        mock_q.return_value = MockQueryResult(response="implemented")
+    def _noop_session(*_a: Any, **_k: Any) -> MockQueryResult:
+        # A real no-op session: HEAD sits on the plan's branch at the base,
+        # and ``merge-base --is-ancestor X X`` is true in git.
+        vcs.get_current_branch.return_value = evolution_branch(plan.plan_id)
+        vcs.is_ancestor.return_value = True
+        return MockQueryResult(response="implemented")
+
+    with patch_evolution_calls() as mock_q, \
+            patch.object(e, "_observe_baseline"):
+        mock_q.side_effect = _noop_session
 
         with pytest.raises(RuntimeError, match="no file changes"):
             await e.implement(plan)
@@ -179,6 +197,119 @@ async def test_implement_no_changes_raises(mem_fs: dict[str, str]) -> None:
     # Cleanup should have been attempted
     vcs.checkout.assert_called()
     vcs.delete_branch.assert_called()
+    vcs.is_ancestor.assert_not_called()
+
+
+def _session_commit_vcs(*, ancestor: bool = True) -> MagicMock:
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs, later=False)
+    vcs.rev_parse.return_value = "base000"
+    vcs.get_head_hash.return_value = "base000"
+    vcs.is_ancestor.return_value = ancestor
+    return vcs
+
+
+async def _run_session_commit(
+    mem_fs: dict[str, str],
+    vcs: MagicMock,
+    *,
+    head_after: str | None = "sess111",
+    branch_after: str | None = None,
+    plan: EvolutionPlan | None = None,
+) -> str:
+    e, _m = _make(mem_fs, vcs=vcs)
+    plan = plan if plan is not None else _approved_plan()
+    on_branch = (
+        branch_after if branch_after is not None
+        else evolution_branch(plan.plan_id)
+    )
+
+    def _session_commits(*_a: Any, **_k: Any) -> MockQueryResult:
+        vcs.get_head_hash.return_value = head_after
+        vcs.get_current_branch.return_value = on_branch
+        return MockQueryResult(response="implemented")
+
+    with patch_evolution_calls() as mock_q, \
+            patch.object(e, "_observe_baseline"):
+        mock_q.side_effect = _session_commits
+        return await e.implement(plan)
+
+
+@pytest.mark.asyncio
+async def test_implement_accepts_session_authored_commit(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = _session_commit_vcs()
+    result = await _run_session_commit(mem_fs, vcs)
+    assert result == "base000"
+    vcs.commit.assert_not_called()
+    vcs.delete_branch.assert_not_called()
+    vcs.is_ancestor.assert_any_call("base000", "sess111")
+
+
+@pytest.mark.asyncio
+async def test_implement_session_commit_plus_leftover_edits_commits_on_top(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = _session_commit_vcs()
+    vcs.has_changes.return_value = True
+    plan = _approved_plan()
+    result = await _run_session_commit(mem_fs, vcs, plan=plan)
+    assert result == "base000"
+    assert vcs.commit.call_count == 1
+    message = vcs.commit.call_args.args[0]
+    assert message == f"maestro: {plan.title}\n\n{plan.rationale}"
+    vcs.is_ancestor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_implement_head_moved_off_base_lineage_still_raises(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = _session_commit_vcs(ancestor=False)
+    with pytest.raises(RuntimeError, match="no file changes"):
+        await _run_session_commit(mem_fs, vcs)
+    vcs.delete_branch.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_implement_unreadable_head_after_query_raises(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = _session_commit_vcs()
+    with pytest.raises(RuntimeError, match="no file changes"):
+        await _run_session_commit(mem_fs, vcs, head_after=None)
+
+
+@pytest.mark.asyncio
+async def test_implement_session_commit_off_plan_branch_still_raises(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = _session_commit_vcs()
+    with pytest.raises(RuntimeError, match="no file changes"):
+        await _run_session_commit(mem_fs, vcs, branch_after="main")
+    vcs.is_ancestor.assert_not_called()
+    vcs.delete_branch.assert_called()
+
+
+def test_session_advanced_head_refuses_detached_head(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = MagicMock()
+    vcs.get_current_branch.side_effect = VCSError("HEAD is detached")
+    e, _m = _make(mem_fs, vcs=vcs)
+    assert e._session_advanced_head("base000", "maestro/evolve/x") is False
+    vcs.get_head_hash.assert_not_called()
+
+
+def test_session_advanced_head_refuses_empty_base(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = MagicMock()
+    e, _m = _make(mem_fs, vcs=vcs)
+    assert e._session_advanced_head("", "maestro/evolve/x") is False
+    vcs.get_head_hash.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -189,7 +320,7 @@ async def test_implement_failure_cleans_up(mem_fs: dict[str, str]) -> None:
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.side_effect = RuntimeError("query failed")
 
         with pytest.raises(RuntimeError, match="query failed"):
@@ -213,7 +344,7 @@ async def test_implement_cleanup_tolerates_failures(mem_fs: dict[str, str]) -> N
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.side_effect = RuntimeError("boom")
 
         with pytest.raises(RuntimeError, match="boom"):
@@ -239,7 +370,7 @@ async def test_implement_refuses_dirty_main_before_cutting_a_branch(
     plan = _approved_plan()
 
     with caplog.at_level(logging.ERROR, logger="maestro"), \
-            patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+            patch_evolution_calls() as mock_q:
         with pytest.raises(
             DirtyWorkingTreeError, match="uncommitted changes",
         ) as excinfo:
@@ -347,11 +478,13 @@ async def test_implement_proceeds_on_a_clean_main(mem_fs: dict[str, str]) -> Non
     arm_entry_clean_tree(vcs)
     e, _m = _make(mem_fs, vcs=vcs)
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(_approved_plan())
 
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
     vcs.commit.assert_called_once()
 
 
@@ -376,7 +509,7 @@ async def test_implement_positions_head_on_main_before_checkout_new_branch(
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -411,7 +544,7 @@ async def test_implement_source_task_fallback_repositions_on_main(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -582,7 +715,8 @@ async def test_create_pr_reconciles_stale_orphan_evolve_branch(
     )
     # Origin was refreshed before the presence check reads remote refs, so the
     # check reflects live state rather than a stale last-fetch cache (#2813 r2).
-    vcs.fetch.assert_called_once()
+    # (plus the post-push birth-staleness probe's fetch).
+    assert vcs.fetch.call_count == 2
     # The orphan was deleted, scoped to the colliding evolve branch.
     vcs.delete_remote_branch.assert_called_once_with(branch)
     # Push attempted twice: initial (rejected) then post-delete retry, both
@@ -772,7 +906,7 @@ async def test_implement_recovers_when_already_on_target_branch(mem_fs: dict[str
     e, _m = _make(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -806,7 +940,7 @@ async def test_implement_uses_task_branch_when_source_task_id_set(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -816,7 +950,9 @@ async def test_implement_uses_task_branch_when_source_task_id_set(
     # Order: checkout(task_branch) before checkout_new_branch(evolution_branch)
     checkout_calls = [c.args[0] for c in vcs.checkout.call_args_list]
     assert "maestro/task/t1" in checkout_calls
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -838,14 +974,16 @@ async def test_implement_bases_fresh_from_main_when_reuse_disabled(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
     vcs.merge_from.assert_not_called()
     checkout_calls = [c.args[0] for c in vcs.checkout.call_args_list]
     assert "maestro/task/t1" not in checkout_calls
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
 
 
 @pytest.mark.asyncio
@@ -863,7 +1001,7 @@ async def test_implement_falls_back_when_task_branch_missing(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level("WARNING", logger="maestro"):
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
@@ -871,7 +1009,9 @@ async def test_implement_falls_back_when_task_branch_missing(
     # No merge attempted — branch was missing.
     vcs.merge_from.assert_not_called()
     # Evolution branch still created from current HEAD (main).
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point=None,
+    )
     assert any("task branch missing" in rec.message for rec in caplog.records)
 
 
@@ -892,13 +1032,15 @@ async def test_implement_falls_back_on_merge_conflict_from_main(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level("WARNING", logger="maestro"):
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
     vcs.abort_merge.assert_called_once()
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
     assert any(
         "merge conflict with origin/main" in rec.message
         for rec in caplog.records
@@ -920,7 +1062,7 @@ async def test_implement_no_refinement_changes_does_not_double_commit(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="no refinement needed")
         await e.implement(plan)  # must NOT raise
 
@@ -942,7 +1084,7 @@ async def test_implement_retry_reresolves_task_branch(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1", failure_count=1, status="failed")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
         # Re-arm for the second attempt: its entry precondition reads a clean
@@ -979,13 +1121,15 @@ async def test_implement_falls_back_when_vcs_error_during_rebase(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level("WARNING", logger="maestro"):
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
     vcs.abort_merge.assert_called_once()
-    vcs.checkout_new_branch.assert_called_once_with("maestro/evolve/abc123")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
     assert any(
         "vcs error during task branch rebase" in rec.message
         for rec in caplog.records
@@ -1010,7 +1154,7 @@ async def test_implement_stale_evolution_branch_retry_on_source_task_path(
     _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
     plan = _approved_plan(source_task_id="t1")
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -1340,7 +1484,7 @@ async def test_implement_failure_calls_discard_changes(mem_fs: dict[str, str]) -
 
     vcs.checkout.side_effect = track_checkout
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.side_effect = RuntimeError("query failed")
         with pytest.raises(RuntimeError, match="query failed"):
             await e.implement(plan)
@@ -1475,7 +1619,7 @@ async def test_implement_passes_mcp_servers(mem_fs: dict[str, str]) -> None:
     )
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -1509,7 +1653,7 @@ async def test_implement_forwards_disallowed_tools(mem_fs: dict[str, str]) -> No
     )
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -1540,7 +1684,7 @@ async def test_implement_disallowed_tools_none_when_serena_off(
     )
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -1584,8 +1728,8 @@ async def test_self_review_lgtm_first_round(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),  # implement query
             MockQueryResult(response="LGTM"),          # self-review round 1
@@ -1617,7 +1761,7 @@ async def test_self_review_forwards_disallowed_tools(
     e._config = Config(self_review_max_rounds=2, serena_mcp_enabled=True)
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base123")
 
@@ -1640,7 +1784,7 @@ async def test_self_review_commits_edits_on_lgtm_round(
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(
             response="Fixed the missing guard.\n\nLGTM",
         )
@@ -1664,7 +1808,7 @@ async def test_self_review_lgtm_clean_tree_does_not_commit(
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         result = await e.self_review(plan, base_hash="base123")
 
@@ -1687,8 +1831,8 @@ async def test_self_review_fix_then_lgtm(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),           # implement
             MockQueryResult(response="Found issues, fixed"),   # review round 1
@@ -1724,8 +1868,8 @@ async def test_self_review_max_rounds_exhausted(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),           # implement
             MockQueryResult(response="Issues found, fixed"),   # review round 1
@@ -1760,8 +1904,8 @@ async def test_self_review_grinds_past_max_rounds(
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),         # implement
             MockQueryResult(response="Fixed round 1"),       # review round 1
@@ -1801,8 +1945,8 @@ async def test_self_review_stall_returns_false_immediately(
     e.run_quality_gates = MagicMock()  # type: ignore[method-assign]
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(response="Issues found but could not fix"),
@@ -1840,8 +1984,8 @@ async def test_self_review_ceiling_backstop_returns_false(
     e._config = Config(self_review_max_rounds=1, gate_convergence_ceiling=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),       # implement
             MockQueryResult(response="Fixed but issues remain 1"),  # round 1
@@ -1896,7 +2040,7 @@ async def test_self_review_verify_grace_buys_a_round_flag_on(
     )
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.side_effect = [
             MockQueryResult(response="Reviewed — nothing to change (round 1)"),
             MockQueryResult(response="Reviewed — nothing to change (round 2)"),
@@ -1954,7 +2098,7 @@ async def test_self_review_verify_grace_red_gate_stays_stuck_flag_on(
     )
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.side_effect = [
             MockQueryResult(response="Found a problem, could not fix it"),
         ]
@@ -1997,7 +2141,7 @@ async def test_self_review_self_committed_fix_is_progress_flag_on(
     e.run_quality_gates = MagicMock()  # type: ignore[method-assign]
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.side_effect = [
             MockQueryResult(response="Fixed and committed it myself"),
             MockQueryResult(response="LGTM"),
@@ -2046,7 +2190,7 @@ async def test_self_review_self_committed_fix_ignored_flag_off(
     e.run_quality_gates = MagicMock()  # type: ignore[method-assign]
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.side_effect = [
             MockQueryResult(response="Fixed and committed it myself"),
         ]
@@ -2099,7 +2243,7 @@ async def test_self_review_terminal_offloaded_to_thread(
 
     with (
         patch("maestro.evolution.asyncio.to_thread", tracking_to_thread),
-        patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls(module="maestro.evolution_quality") as mock_q,
     ):
         mock_q.side_effect = [
             MockQueryResult(response="Reviewed — nothing to change (round 1)"),
@@ -2132,8 +2276,8 @@ async def test_self_review_exhausted_suppresses_warning(
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),          # implement
             MockQueryResult(response="Issues found, fixed"),  # review round 1
@@ -2159,7 +2303,7 @@ async def test_self_review_skipped_when_zero(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=0)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -2180,8 +2324,8 @@ async def test_self_review_diff_passed_to_prompt(mem_fs: dict[str, str]) -> None
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=1)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),  # implement
             MockQueryResult(response="LGTM"),          # review
@@ -2217,8 +2361,8 @@ async def test_self_review_diff_truncated_once_with_accurate_marker(
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=1)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),  # implement
             MockQueryResult(response="LGTM"),          # review round 1
@@ -2261,7 +2405,7 @@ async def test_self_review_skips_when_diff_empty(mem_fs: dict[str, str]) -> None
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         base_hash = await e.implement(plan)
         await e.self_review(plan, base_hash)
@@ -2286,8 +2430,8 @@ async def test_self_review_no_changes_no_commit(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=1)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(response="Found issues but could not fix"),
@@ -2372,8 +2516,8 @@ async def test_self_review_rejects_substring_lgtm(mem_fs: dict[str, str]) -> Non
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(
@@ -2406,8 +2550,8 @@ async def test_self_review_accepts_lgtm_on_last_line(mem_fs: dict[str, str]) -> 
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=2)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(
@@ -2443,8 +2587,8 @@ async def test_self_review_truncates_large_diff(mem_fs: dict[str, str]) -> None:
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=1)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(response="LGTM"),
@@ -2477,8 +2621,8 @@ async def test_self_review_accepts_lgtm_with_trailing_punctuation(
     e, _m = _make_with_review(mem_fs, vcs=vcs, max_rounds=1)
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
-         patch("maestro.evolution_quality.query", mock_q):
+    with patch_evolution_calls() as mock_q, \
+         patch_evolution_calls(mock_q, module="maestro.evolution_quality"):
         mock_q.side_effect = [
             MockQueryResult(response="implemented"),
             MockQueryResult(response="lgtm!"),
@@ -2547,7 +2691,7 @@ async def test_implement_bare_query_carries_action_gate(
     e, _m = _make(mem_fs, vcs=vcs, host=MagicMock())
     plan = _approved_plan()
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(plan)
 
@@ -2569,7 +2713,7 @@ async def test_self_review_bare_query_carries_action_gate(
     e, _m = _make_with_review(mem_fs, vcs=vcs)
     plan = _approved_plan()
 
-    with patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(plan, base_hash="base123")
 
@@ -2598,7 +2742,7 @@ async def test_auto_fix_bare_query_carries_action_gate(
 
     with (
         patch("maestro.evolution.subprocess.run") as mock_sub,
-        patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls(module="maestro.evolution_quality") as mock_q,
     ):
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff", stderr="",
@@ -2634,7 +2778,7 @@ async def test_auto_fix_prompt_steers_verify_through_container_lease(
 
     with (
         patch("maestro.evolution.subprocess.run") as mock_sub,
-        patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls(module="maestro.evolution_quality") as mock_q,
     ):
         mock_sub.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="diff", stderr="",
@@ -2832,7 +2976,7 @@ async def test_implement_baselines_the_base_it_stands_on(
         return_value=_baseline_result("maestro/x.py:1:name-defined"),
     )
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="implemented")
         await e.implement(_approved_plan())
 
@@ -3053,7 +3197,6 @@ async def test_over_cap_failed_plan_releases_retry_slot(
     with (
         patch.object(agent, "_advance_slice_rollouts", new_callable=AsyncMock),
         patch.object(agent, "_wip_owns_slot", return_value=False),
-        patch.object(agent, "_pre_mint_generation_verdict", return_value=None),
         patch.object(agent, "_slice_defers_implementation", return_value=False),
         patch(
             "maestro.loop.plan_holds.gate_environment_verdict",
@@ -3265,7 +3408,7 @@ async def test_self_review_own_session_routes_through_single_use_call(
 
     with (
         patch.object(e, "action_gate_hooks", return_value=gate) as mock_gate,
-        patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q,
+        patch_evolution_calls(module="maestro.evolution_quality") as mock_q,
         patch(
             "maestro.evolution_quality.single_use_call", new_callable=AsyncMock,
         ) as mock_single,
@@ -3320,3 +3463,195 @@ async def test_self_review_own_session_flag_ignored_with_session(
     assert result is True
     mock_single.assert_not_called()
     assert "you just completed" in mock_qos.await_args.args[1]
+
+
+def _refs(mapping: dict[str, str | None]) -> Any:
+    return lambda ref: mapping.get(ref)
+
+
+@pytest.mark.asyncio
+async def test_implement_fresh_arm_cuts_from_origin_main_not_stale_local_main(
+    mem_fs: dict[str, str],
+) -> None:
+    """The fresh evolve branch is cut from the just-fetched origin/main, never
+    from a stale local main, and local main is never moved."""
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs)
+    vcs.rev_parse.side_effect = _refs({"origin/main": "fresh"})
+    e, _m = _make(mem_fs, vcs=vcs)
+
+    with patch_evolution_calls() as mock_q:
+        mock_q.return_value = MockQueryResult(response="implemented")
+        await e.implement(_approved_plan())
+
+    names = [c[0] for c in vcs.method_calls]
+    assert names.index("fetch") < names.index("checkout_new_branch")
+    vcs.fetch.assert_called_once_with("origin")
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
+    vcs.reset_hard.assert_not_called()
+    vcs.merge_from.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_implement_fresh_arm_fetch_failure_uses_last_fetched_origin_main(
+    mem_fs: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs)
+    vcs.fetch.side_effect = VCSError("offline")
+    vcs.rev_parse.side_effect = _refs({"origin/main": "last-fetched"})
+    e, _m = _make(mem_fs, vcs=vcs)
+
+    with patch_evolution_calls() as mock_q, \
+            caplog.at_level("WARNING", logger="maestro"):
+        mock_q.return_value = MockQueryResult(response="implemented")
+        await e.implement(_approved_plan())
+
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
+    assert "fetch of origin failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_implement_fresh_arm_falls_back_to_local_main_when_origin_main_unresolvable(
+    mem_fs: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs)
+    vcs.rev_parse.side_effect = _refs({"main": "local"})
+    e, _m = _make(mem_fs, vcs=vcs)
+
+    with patch_evolution_calls() as mock_q, \
+            caplog.at_level("WARNING", logger="maestro"):
+        mock_q.return_value = MockQueryResult(response="implemented")
+        await e.implement(_approved_plan())
+
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point=None,
+    )
+    assert "origin/main does not resolve" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_implement_source_task_fallback_cuts_from_origin_main(
+    mem_fs: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs)
+    # Task branch pruned, origin/main resolves.
+    vcs.rev_parse.side_effect = _refs({"origin/main": "fresh"})
+    e, m = _make(mem_fs, vcs=vcs)
+    _record_task_with_branch(m, task_id="t1", branch="maestro/task/t1")
+
+    with patch_evolution_calls() as mock_q, \
+            caplog.at_level("WARNING", logger="maestro"):
+        mock_q.return_value = MockQueryResult(response="implemented")
+        await e.implement(_approved_plan(source_task_id="t1"))
+
+    vcs.checkout_new_branch.assert_called_once_with(
+        "maestro/evolve/abc123", start_point="origin/main",
+    )
+    assert "using fresh branch from origin/main" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_implement_stale_branch_retry_reuses_origin_main_start_point(
+    mem_fs: dict[str, str],
+) -> None:
+    vcs = MagicMock()
+    vcs.get_current_branch.return_value = "main"
+    arm_entry_clean_tree(vcs)
+    vcs.rev_parse.side_effect = _refs({"origin/main": "fresh"})
+    vcs.checkout_new_branch.side_effect = [VCSError("exists"), None]
+    e, _m = _make(mem_fs, vcs=vcs)
+
+    with patch_evolution_calls() as mock_q:
+        mock_q.return_value = MockQueryResult(response="implemented")
+        await e.implement(_approved_plan())
+
+    vcs.delete_branch.assert_called_once_with("maestro/evolve/abc123")
+    assert vcs.checkout_new_branch.call_count == 2
+    for c in vcs.checkout_new_branch.call_args_list:
+        assert c.kwargs["start_point"] == "origin/main"
+
+
+async def _probe_create_pr(
+    mem_fs: dict[str, str],
+    vcs: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    host = MagicMock()
+    host.create_pr.return_value = "https://example/pr/7"
+    e, m = _make(mem_fs, vcs=vcs, host=host)
+    plan = _approved_plan()
+    m.save_evolution_plan(plan)
+    with caplog.at_level("INFO", logger="maestro"):
+        pr_url = await e.create_pr(plan)
+    assert pr_url == "https://example/pr/7"
+    saved = m.get_plan(plan.plan_id)
+    assert saved is not None
+    assert saved.status == "implemented"
+    assert saved.pr_url == pr_url
+
+
+@pytest.mark.asyncio
+async def test_create_pr_probe_conflicting_birth_logs_warning_and_opens_pr(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.commits_ahead_behind.return_value = (3, 5)
+    vcs.merge_tree_conflicts.return_value = True
+    await _probe_create_pr(mem_fs, vcs, caplog)
+    vcs.merge_tree_conflicts.assert_called_once_with(
+        "origin/main", "maestro/evolve/abc123",
+    )
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("5 commit(s) behind" in r.getMessage() for r in warnings)
+    vcs.merge_from.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_pr_probe_clean_behind_logs_info_and_opens_pr(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.commits_ahead_behind.return_value = (3, 2)
+    vcs.merge_tree_conflicts.return_value = False
+    await _probe_create_pr(mem_fs, vcs, caplog)
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert any("merges clean" in r.getMessage() for r in infos)
+    vcs.merge_from.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_pr_probe_up_to_date_skips_merge_tree(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.commits_ahead_behind.return_value = (3, 0)
+    await _probe_create_pr(mem_fs, vcs, caplog)
+    vcs.commits_ahead_behind.assert_called_once_with(
+        "maestro/evolve/abc123", "origin/main",
+    )
+    vcs.merge_tree_conflicts.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_pr_probe_fetch_failure_still_opens_pr(
+    mem_fs: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    vcs = MagicMock()
+    vcs.fetch.side_effect = VCSError("offline")
+    await _probe_create_pr(mem_fs, vcs, caplog)
+    vcs.commits_ahead_behind.assert_not_called()
+    assert "Birth-staleness probe" in caplog.text

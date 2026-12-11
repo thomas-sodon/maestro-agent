@@ -5,10 +5,13 @@
 keyed on ``github.ref``, which is ``refs/heads/main`` for *every* main push, so
 back-to-back main commits collide in one group. An unconditional
 ``cancel-in-progress: true`` therefore lets a second main push cancel the first
-run, leaving that commit with no verdict of its own (issue #1249).
+run. `Deploy` (`.github/workflows/deploy.yml`) only fires via ``workflow_run``
+and deploys when ``conclusion == 'success'`` — a *cancelled* Quality Gates run
+is never deployed, leaving that commit undeployed (issue #1249).
 
 The fix scopes cancellation to pull-request events, so PR iteration stays fast
-while every push to ``main`` runs to completion and carries its own verdict. This guard asserts the corrected configuration so a future edit that
+while every push to ``main`` runs to completion and stays independently
+deployable. This guard asserts the corrected configuration so a future edit that
 re-introduces unconditional cancellation on ``main`` fails the gate.
 """
 
@@ -148,14 +151,17 @@ def test_browser_tests_job_runs_independently() -> None:
     """The heavy ``browser-tests`` job must *not* fan in behind the ``quality`` gate.
 
     The three jobs (``quality``, ``browser-tests``, ``package-quality``) each run
-    on their own ephemeral GitHub-hosted runner (one per job), so the old
-    ``needs: [quality]`` fan-in bought nothing real — it existed only to ration
-    the single self-hosted runner slot that used to be the bottleneck, and with
-    a runner per job it merely delayed the
+    in their own ephemeral single-tenant runner container on the metronome pool
+    (three slots — one per job), so the old ``needs: [quality]`` fan-in bought
+    nothing real — it existed only to ration the single self-hosted runner slot
+    that used to be the bottleneck, and with a slot per job it merely delayed the
     browser suite behind the fast gate for no dependency reason. Dropping it lets all three jobs start concurrently,
     cutting wall-clock time to full CI feedback; the deliberate trade is that the
     browser suite now also runs when ``quality`` is red, spending some extra
-    billed minutes to learn all failures in one pass. Asserted via :func:`_fans_in_on_quality` so a
+    billed minutes to learn all failures in one pass. Deploy is unaffected —
+    ``deploy.yml`` fires on ``workflow_run`` only when the overall
+    ``conclusion == 'success'``, which still requires every job green, so a red
+    ``quality`` still blocks deploy. Asserted via :func:`_fans_in_on_quality` so a
     re-added ``needs: [quality]`` reds the gate.
     """
     jobs = _load_jobs()
@@ -167,10 +173,9 @@ def test_browser_tests_job_runs_independently() -> None:
 def test_package_quality_job_runs_independently() -> None:
     """The merged ``package-quality`` job must *not* fan in behind the ``quality`` gate.
 
-    The former ``review-quality`` and ``sdk-quality`` jobs are collapsed into one
-    ``package-quality`` job that installs both sibling packages once and runs both
-    gate sets in sequence. Neither sibling (``maestro_review``, ``maestro_sdk``)
-    even depends on the ``maestro`` package the ``quality`` job
+    The ``package-quality`` job runs the sibling ``maestro_sdk`` package's gate
+    set (the in-tree reviewer whose gates once shared it retired in favour of the
+    external Answerable tool). The sibling does not even depend on the ``maestro`` package the ``quality`` job
     lint/type/test-checks, so fanning it in behind ``quality`` served only the
     retired single-runner-slot scarcity. It runs on its own ephemeral
     single-tenant VM, so dropping the ``needs`` clause lets it start concurrently
@@ -194,20 +199,18 @@ def test_independence_guard_rejects_a_re_added_fan_in() -> None:
     ``test_parallel_pin_rejects_a_serial_pytest_command``) asserts the predicate
     still bites, so a re-added fan-in reds the gate rather than slipping through.
     """
-    offender = {"needs": ["quality"], "runs-on": "ubuntu-latest"}
+    offender = {"needs": ["quality"], "runs-on": "metronome"}
     assert _fans_in_on_quality(offender)
 
 
-def test_package_quality_job_runs_both_sibling_gate_sets() -> None:
-    """The merged job must carry *both* packages' gate sets, not silently one.
+def test_package_quality_job_runs_the_sibling_gate_set() -> None:
+    """The job must actually carry the sibling package's gate set.
 
-    Collapsing the two former jobs into one risks a future edit dropping one
-    package's steps while the independence guard above — which only inspects the
-    job's ``needs`` clause, not which package steps it runs — still passes. This
-    characterization asserts the merged job runs ``maestro_review``'s pytest
-    (``tests/test_maestro_review`` in a ``run:`` string) *and* ``maestro_sdk``'s
-    pytest (a ``working-directory: maestro_sdk`` step running ``pytest tests/``),
-    so dropping either package's gates reds here.
+    The independence guard above only inspects the job's ``needs`` clause, not
+    which steps it runs, so a future edit dropping the steps would still pass it.
+    This characterization asserts the job runs ``maestro_sdk``'s pytest (a
+    ``working-directory: maestro_sdk`` step running ``pytest tests/``), and that
+    no step still runs the retired in-tree reviewer's suite.
     """
     jobs = _load_jobs()
     package_quality = jobs["package-quality"]
@@ -215,11 +218,10 @@ def test_package_quality_job_runs_both_sibling_gate_sets() -> None:
     steps = package_quality["steps"]
     assert isinstance(steps, list), steps
 
-    runs_review_pytest = any(
+    runs_retired_review_suite = any(
         isinstance(step, dict)
         and isinstance(step.get("run"), str)
-        and "tests/test_maestro_review" in step["run"]
-        and "pytest" in step["run"]
+        and "maestro_review" in step["run"]
         for step in steps
     )
     runs_sdk_pytest = any(
@@ -229,15 +231,15 @@ def test_package_quality_job_runs_both_sibling_gate_sets() -> None:
         and step["run"].startswith("pytest tests/")
         for step in steps
     )
-    assert runs_review_pytest, steps
+    assert not runs_retired_review_suite, steps
     assert runs_sdk_pytest, steps
 
 
 def test_ci_core_suite_runs_in_parallel() -> None:
     """The ``quality`` job runs the core suite under pytest-xdist with ``loadfile``.
 
-    The job owns an ephemeral GitHub-hosted runner (``runs-on: ubuntu-latest``)
-    off the production host, so the co-tenant OOM-kill that once justified
+    The job owns an ephemeral, single-tenant runner container (``runs-on:
+    metronome``) off the production host, so the co-tenant OOM-kill that once justified
     a serial run is gone; restoring a worker flag roughly halves the core suite's
     wall clock. That matters more now the three jobs run in parallel rather than
     fanning in behind ``quality``: the core suite sits on the critical path to

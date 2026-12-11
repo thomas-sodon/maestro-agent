@@ -66,9 +66,6 @@ def test_checkpoint_round_trip_preserves_every_field(mem_fs: dict[str, str]) -> 
         replans=2,
         timestamp="2026-06-17T00:00:00+00:00",
         linked_question="what am I?",
-        acceptance_criteria=["criterion one", "criterion two"],
-        workspace_moment_id="cm-42",
-        workspace_item_ids=["wi-1", "wi-2"],
     )
     mem.save_checkpoint(cp)
     loaded = mem.load_checkpoint("t1")
@@ -78,9 +75,6 @@ def test_checkpoint_round_trip_preserves_every_field(mem_fs: dict[str, str]) -> 
     assert loaded.replans == 2
     assert loaded.executed_commands == ["python3.12 -m pytest tests/ -q"]
     assert loaded.linked_question == "what am I?"
-    assert loaded.acceptance_criteria == ["criterion one", "criterion two"]
-    assert loaded.workspace_moment_id == "cm-42"
-    assert loaded.workspace_item_ids == ["wi-1", "wi-2"]
     statuses = {s.step_id: (s.status, s.result) for s in loaded.steps}
     assert statuses["s1"] == ("done", "r1")
     assert statuses["s2"] == ("failed", "oops")
@@ -141,10 +135,6 @@ def test_load_checkpoint_unknown_keys_filtered(mem_fs: dict[str, str]) -> None:
     # A pre-``executed_commands`` snapshot deserializes to the default empty
     # list rather than crashing — old checkpoints simply read as "no commands".
     assert loaded.executed_commands == []
-    # A pre-proposal-130 snapshot (no citation fields) reads them as ``None``:
-    # the resumed run simply carries no conscious-access citation.
-    assert loaded.workspace_moment_id is None
-    assert loaded.workspace_item_ids is None
     assert loaded.steps[0].step_id == "s1"
     assert loaded.steps[0].status == "done"
 
@@ -333,7 +323,6 @@ async def test_resume_skips_completed_steps_and_clears(
         return StepResult(success=True, output="ok")
 
     agent.executor.execute = AsyncMock(side_effect=fake_exec)
-    agent._distill_findings = AsyncMock(return_value="findings")
 
     record = await agent.run("resume goal", task_id="resumeid")
 
@@ -369,7 +358,6 @@ async def test_resume_missing_branch_starts_fresh(
         return StepResult(success=True, output="ok")
 
     agent.executor.execute = AsyncMock(side_effect=fake_exec)
-    agent._distill_findings = AsyncMock(return_value="findings")
 
     record = await agent.run("g", task_id="goneid")
 
@@ -403,7 +391,6 @@ async def test_resume_checkout_failure_falls_back_to_fresh(
         return StepResult(success=True, output="ok")
 
     agent.executor.execute = AsyncMock(side_effect=fake_exec)
-    agent._distill_findings = AsyncMock(return_value="findings")
 
     record = await agent.run("g", task_id="cfid")
 
@@ -433,7 +420,6 @@ async def test_checkpoint_cleared_when_shutdown_fires_mid_task(
         return StepResult(success=True, output="ok")
 
     agent.executor.execute = AsyncMock(side_effect=fake_exec)
-    agent._distill_findings = AsyncMock(return_value="findings")
 
     record = await agent.run("goal", task_id="interruptid")
 
@@ -487,13 +473,10 @@ async def test_resume_task_delegates_to_run(
     result = await agent.resume_task("t1")
 
     assert result is sentinel
-    # No linked_question and empty acceptance_criteria → both pass through as
-    # None (the ``acceptance_criteria or None`` falsy branch). A checkpoint with
-    # no conscious-access citation (proposal 130) threads both fields as None.
+    # No linked_question → it passes through as None.
     agent.run.assert_awaited_once_with(
         goal="resume me", source="self_directed", task_id="t1",
-        linked_question=None, acceptance_criteria=None,
-        workspace_moment_id=None, workspace_item_ids=None,
+        linked_question=None,
     )
 
 
@@ -502,11 +485,10 @@ async def test_resume_task_threads_classification_context(
     make_agent,  # type: ignore[no-untyped-def]
     mem_fs: dict[str, str],
 ) -> None:
-    """linked_question and acceptance_criteria survive a resume.
+    """linked_question survives a resume.
 
-    Without this the resumed run would lose criteria-anchored MET/UNMET
-    outcome classification and write no QuestionResolution for the open
-    question it was probing.
+    Without this the resumed run would write no QuestionResolution for the
+    open question it was probing.
     """
     agent = make_agent()
     agent.memory.save_checkpoint(
@@ -518,9 +500,6 @@ async def test_resume_task_threads_classification_context(
             steps=[PlanStep("s1", "one", status="pending")],
             timestamp=datetime.now(UTC).isoformat(),
             linked_question="am I making progress?",
-            acceptance_criteria=["the gate passes"],
-            workspace_moment_id="cm-5",
-            workspace_item_ids=["wi-1"],
         ),
     )
     sentinel = MagicMock(name="record")
@@ -529,12 +508,7 @@ async def test_resume_task_threads_classification_context(
     result = await agent.resume_task("t2")
 
     assert result is sentinel
-    # The conscious-access citation (proposal 130) also survives the resume so
-    # the resumed run's TaskRecord cites the same moment the original saw.
     agent.run.assert_awaited_once_with(
         goal="resume me", source="self_directed", task_id="t2",
         linked_question="am I making progress?",
-        acceptance_criteria=["the gate passes"],
-        workspace_moment_id="cm-5",
-        workspace_item_ids=["wi-1"],
     )

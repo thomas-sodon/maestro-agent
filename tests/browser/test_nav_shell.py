@@ -42,7 +42,7 @@ STATIC_DIR = DASHBOARD_DIR / "static"
 # Monitor, Govern, Introspect, System (see NAV_GROUPS in index.js).
 _NAV_ORDER = [
     "diagnostics", "budget", "sessions", "logs",
-    "plans", "publications", "messages",
+    "plans", "decisions", "messages",
     "identity", "journal", "tasks",
     "versions",
 ]
@@ -99,11 +99,14 @@ def _create_nav_app() -> FastAPI:
 
     for path in (
         "/api/plans", "/api/journal", "/api/tasks", "/api/logs",
-        "/api/messages", "/api/versions", "/api/publications",
-        "/api/artifact-reviews",
+        "/api/messages", "/api/versions",
     ):
         app.add_api_route(path, lambda: JSONResponse([]))
     app.add_api_route("/api/logs/sdk-sessions", lambda: JSONResponse([]))
+    app.add_api_route("/api/gap-decisions", lambda: JSONResponse({
+        "decisions": [], "total": 0, "count": 0, "awaiting": 0,
+        "page_size": 25, "max_page_size": 500, "note_max_chars": 300,
+    }))
     app.add_api_route(
         "/api/journal/narrative", lambda: JSONResponse({"narrative": ""}),
     )

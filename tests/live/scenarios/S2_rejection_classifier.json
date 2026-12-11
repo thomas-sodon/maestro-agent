@@ -1,0 +1,13 @@
+{
+  "id": "S2_rejection_classifier",
+  "tier": "S",
+  "caller": "rejection_classifier",
+  "k": 1,
+  "need": 1,
+  "max_usd": 1.0,
+  "input": {
+    "title": "Rewrite the task queue in Rust",
+    "reason": "Far too large for one PR; split it into focused steps."
+  },
+  "oracles": ["classifier_label_parses"]
+}

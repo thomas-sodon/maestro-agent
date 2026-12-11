@@ -52,7 +52,7 @@ entries purged, its phantom findings pre-filtered — all recorded to a durable
 ## Production Evidence
 
 Live data read strictly read-only from the loop container's bind-mount at
-`/opt/maestro/data` (host mount of `maestro-loop`). All windows stated
+`/home/maestro/maestro/data` (host mount of `maestro-loop`). All windows stated
 inline; PR titles and tokens redacted where present.
 
 - **The self-model still names PRs merged days ago.** `self_model.json`

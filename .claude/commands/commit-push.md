@@ -18,18 +18,15 @@ scripts/with-env.sh <command>
 
 2. **Review changes.** Run `git diff` (staged and unstaged) and `git status` to understand all changes. Also run `git log --oneline -5` to see recent commit style.
 
-3. **Stage changes.** Stage relevant files using explicit file names (prefer `git add <file>...` over `git add -A`). Never stage `.env`, credentials, or secret files. If $ARGUMENTS is provided, use it as guidance for which files to include or as the commit message.
+3. **Stage changes.** Stage relevant files using explicit file names (prefer `git add <file>...` over `git add -A`). Never stage `.env`, credentials, or secret files. `$ARGUMENTS` may carry `--trailers-file=<path>` (see step 4); any other text, if provided, is used as guidance for which files to include or as the commit message.
 
-4. **Commit changes.** Write a clear, concise commit message that explains *why*, not just *what*. Follow the repository's existing commit message style. End the commit message with:
-   ```
-   Co-Authored-By: Claude <noreply@anthropic.com>
-   ```
+4. **Commit changes.** Write a clear, concise commit message that explains *why*, not just *what*. Follow the repository's existing commit message style. End the commit message with the trailer lines from `--trailers-file=<path>` or given in the invoking prompt, else the session's attribution; never invent a trailer. `--trailers-file=<path>` names a file whose lines are those trailers.
    Use a HEREDOC for the commit message to preserve formatting:
    ```
    git commit -m "$(cat <<'EOF'
    <type>: <description>
 
-   Co-Authored-By: Claude <noreply@anthropic.com>
+   <trailer lines>
    EOF
    )"
    ```

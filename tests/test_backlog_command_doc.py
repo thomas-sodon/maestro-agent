@@ -294,3 +294,18 @@ def test_no_code_fence_carries_trailing_prose() -> None:
         "standalone paragraph, not glued onto a closing code fence — gluing it "
         f"onto the fence hides the recovery guidance in a code block. Line:\n{lock_line}"
     )
+
+
+def test_skip_rules_cover_gap_fuel() -> None:
+    """Maestro's own evolution fuel (`gap:*` and `maestro:gate` issues) is never auto-acted on."""
+    doc = _BACKLOG_DOC.read_text(encoding="utf-8")
+    pick = _section_between(
+        doc, "## Pick the oldest actionable issue", "## Read and parse the picked issue"
+    )
+    assert "any `gap:*` label" in pick
+    assert "`maestro:gate — …`" in pick
+    # `maestro:gate` is a title owner id (evolution_fuel.gap_title), never a label.
+    assert "or `maestro:gate`" not in pick
+    assert "title starts with a fuel owner id" in pick
+    assert "`gap_fuel`" in pick
+    assert "maestro/evolution_fuel.py" in pick

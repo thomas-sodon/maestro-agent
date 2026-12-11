@@ -29,34 +29,16 @@ from maestro.audit_checks import (
 )
 from maestro.audit_checks_calibration import (
     PREDICTIONS_FILENAME,
-    PREMISE_OBSERVATIONS_FILENAME,
     JsonlPredictionLedger,
-    JsonlPremiseLedger,
-    PremiseObservation,
 )
 from maestro.audit_checks_phantom import (
     JsonOrphanedCureStore,
-    JsonUnconfirmedOwnLandingStore,
     load_all_orphaned_cure_seen,
-    load_all_unconfirmed_landing_seen,
 )
 from maestro.audit_checks_settlement import (
     JsonlSettledVerdictsLedger,
     SettledVerdictRecord,
     load_all_settled_verdicts,
-)
-from maestro.conscious_workspace import (
-    CONSCIOUS_EPISODES_FILENAME,
-    MAX_MOMENT_CHARS,
-    MAX_MOMENT_ITEMS,
-    AttentionSchema,
-    BroadcastReceipt,
-    ConsciousEpisode,
-    ConsciousEpisodeBackend,
-    ConsciousMoment,
-    JsonlConsciousEpisodeLedger,
-    build_workspace_item,
-    episode_to_dict,
 )
 from maestro.cost_tracking import CostSample, _as_utc
 from maestro.deed_ledger import (
@@ -65,15 +47,11 @@ from maestro.deed_ledger import (
     DeedType,
     record_deed,
 )
-from maestro.directive_ledger import (
-    _MAX_ENTRIES,
-    DroppedDirective,
-    JsonlDroppedDirectiveLedger,
-)
 from maestro.escalation_bridge import (
     EscalationLedgerBackend,
     JsonEscalationLedger,
     StanddownRecord,
+    _parse_standdown_entry,
     deliver_handoff,
     has_standdown,
     prune_expired_standdowns,
@@ -124,16 +102,11 @@ from maestro.remediation_tracker import (
     StandDownRow,
     StandDownVerdict,
     TrackerState,
-    find_stand_down,
-    has_live_stand_down,
     load_all_stand_down_records,
     log_pending_pr_provenance,
-    read_chosen_stand_down_acts,
     record_fetch_truth,
     record_obligation_fork_truth,
     record_preflight_pass,
-    record_stand_down,
-    release_stand_downs,
 )
 from maestro.search import bm25_rank
 from maestro.settlement_record_reconciler import (
@@ -145,10 +118,8 @@ from maestro.standdown_validity import StanddownClaim
 from maestro.state_store import (
     _BUSY_TIMEOUT_MS,
     SqliteAuditHistoryLedger,
-    SqliteConsciousEpisodeLedger,
     SqliteCostSampleStore,
     SqliteDeedLedger,
-    SqliteDroppedDirectiveLedger,
     SqliteEscalationLedger,
     SqliteFetchTruthLedger,
     SqliteGateActivationLedger,
@@ -158,10 +129,8 @@ from maestro.state_store import (
     SqliteMergeRequestServicedStore,
     SqliteObligationForkLedger,
     SqliteOrphanedCureStore,
-    SqliteOwnedBacklogLedger,
     SqlitePredictionLedger,
     SqlitePreflightPassStore,
-    SqlitePremiseLedger,
     SqlitePRLedger,
     SqlitePrProvenanceLedger,
     SqliteQuestionResolutionLedger,
@@ -171,15 +140,9 @@ from maestro.state_store import (
     SqliteSettlementReconciliationLedger,
     SqliteStandDownVerdictLedger,
     SqliteTaskQueue,
-    SqliteUnconfirmedOwnLandingStore,
     SqliteVersionArchiveLedger,
     StateStore,
     _cost_sample_to_row,
-)
-from maestro.stats import (
-    _OWNED_BACKLOG_LEDGER_FILE,
-    BacklogSnapshot,
-    record_owned_backlog_snapshot,
 )
 from maestro.task_queue import QueuedTask, TaskQueue
 
@@ -235,9 +198,6 @@ def _task(
     *,
     linked_question: str | None = None,
     rationale: str | None = None,
-    acceptance_criteria: list[str] | None = None,
-    workspace_moment_id: str | None = None,
-    workspace_item_ids: list[str] | None = None,
 ) -> QueuedTask:
     """Build a fully-specified :class:`QueuedTask` for deterministic equality."""
     return QueuedTask(
@@ -247,9 +207,6 @@ def _task(
         rationale=rationale,
         created_at="2026-01-01T00:00:00+00:00",
         last_touched_at="2026-01-02T00:00:00+00:00",
-        acceptance_criteria=acceptance_criteria,
-        workspace_moment_id=workspace_moment_id,
-        workspace_item_ids=workspace_item_ids,
     )
 
 
@@ -304,7 +261,7 @@ def test_replace_and_load_round_trip() -> None:
     store = StateStore(":memory:")
     tasks = [
         _task("t1", "first", linked_question="q1", rationale="r1"),
-        _task("t2", "second", acceptance_criteria=["c1", "c2"]),
+        _task("t2", "second", rationale="r2"),
     ]
     store.replace_task_queue(tasks)
     assert store.load_task_queue() == tasks
@@ -374,110 +331,6 @@ def test_pop_task_queue_head_empty_still_commits_its_transaction() -> None:
     assert store._conn.in_transaction is False
 
 
-def test_acceptance_criteria_none_round_trips() -> None:
-    store = StateStore(":memory:")
-    store.replace_task_queue([_task("t1", "goal", acceptance_criteria=None)])
-    loaded = store.load_task_queue()
-    assert loaded[0].acceptance_criteria is None
-
-
-def test_acceptance_criteria_list_round_trips() -> None:
-    store = StateStore(":memory:")
-    store.replace_task_queue(
-        [_task("t1", "goal", acceptance_criteria=["a", "b"])],
-    )
-    loaded = store.load_task_queue()
-    assert loaded[0].acceptance_criteria == ["a", "b"]
-
-
-def test_workspace_citation_round_trips_set_and_unset() -> None:
-    """The conscious-access citation (proposal 130) round-trips through SQLite
-    both when set and when unset, with full ``QueuedTask`` equality."""
-    store = StateStore(":memory:")
-    tasks = [
-        _task(
-            "cited", "goal",
-            workspace_moment_id="cm-1",
-            workspace_item_ids=["wi-1", "wi-2"],
-        ),
-        _task("uncited", "goal"),
-    ]
-    store.replace_task_queue(tasks)
-    assert store.load_task_queue() == tasks
-
-
-def test_workspace_item_ids_none_round_trips() -> None:
-    store = StateStore(":memory:")
-    store.replace_task_queue([_task("t1", "goal", workspace_item_ids=None)])
-    loaded = store.load_task_queue()
-    assert loaded[0].workspace_item_ids is None
-
-
-def test_workspace_item_ids_empty_list_round_trips_distinct_from_none() -> None:
-    """``[]`` (saw the moment, cited no item) survives as a JSON ``"[]"`` column
-    value, staying distinct from ``None`` (the NULL column / never-cited case)."""
-    store = StateStore(":memory:")
-    store.replace_task_queue(
-        [_task("t1", "goal", workspace_moment_id="cm-1", workspace_item_ids=[])],
-    )
-    loaded = store.load_task_queue()
-    assert loaded[0].workspace_item_ids == []
-    assert loaded[0].workspace_moment_id == "cm-1"
-
-
-def test_workspace_citation_survives_pop_head() -> None:
-    store = StateStore(":memory:")
-    store.replace_task_queue(
-        [_task("t1", "g", workspace_moment_id="cm-9", workspace_item_ids=["wi-3"])],
-    )
-    head = store.pop_task_queue_head()
-    assert head is not None
-    assert head.workspace_moment_id == "cm-9"
-    assert head.workspace_item_ids == ["wi-3"]
-
-
-def test_opening_store_over_pre_citation_table_adds_columns() -> None:
-    """A ``task_queue`` table that predates the citation columns (proposal 130)
-    gains them idempotently when a ``StateStore`` opens over the connection —
-    ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, so the
-    ``PRAGMA table_info``-guarded ``ALTER TABLE`` back-fill in ``__init__`` is
-    what makes the old shape usable, and re-opening is a no-op."""
-    conn = sqlite3.connect(":memory:")
-    # Simulate the pre-proposal-130 shape: the DDL without the two columns.
-    conn.execute(
-        "CREATE TABLE task_queue ("
-        "position INTEGER PRIMARY KEY, task_id TEXT NOT NULL, goal TEXT NOT NULL, "
-        "linked_question TEXT, rationale TEXT, created_at TEXT NOT NULL, "
-        "last_touched_at TEXT NOT NULL, acceptance_criteria TEXT)",
-    )
-    conn.commit()
-    cols_before = {
-        row[1] for row in conn.execute("PRAGMA table_info(task_queue)")
-    }
-    assert "workspace_moment_id" not in cols_before
-    assert "workspace_item_ids" not in cols_before
-
-    store = StateStore(connection=conn)
-    cols_after = {
-        row[1] for row in conn.execute("PRAGMA table_info(task_queue)")
-    }
-    assert "workspace_moment_id" in cols_after
-    assert "workspace_item_ids" in cols_after
-
-    # The upgraded table is fully usable: a citation round-trips.
-    store.replace_task_queue(
-        [_task("t1", "g", workspace_moment_id="cm-1", workspace_item_ids=["wi-1"])],
-    )
-    loaded = store.load_task_queue()
-    assert loaded[0].workspace_moment_id == "cm-1"
-    assert loaded[0].workspace_item_ids == ["wi-1"]
-
-    # Re-opening over the already-migrated table is a no-op (no duplicate-column
-    # error) and preserves the data.
-    reopened = StateStore(connection=conn)
-    assert reopened.load_task_queue()[0].workspace_item_ids == ["wi-1"]
-
-
 def test_task_queue_columns_match_queued_task_fields() -> None:
     """``_TASK_QUEUE_COLUMNS`` mirrors ``QueuedTask``'s fields exactly.
 
@@ -508,12 +361,12 @@ def test_task_queue_backfill_covers_every_declared_column() -> None:
     conn.execute(
         "CREATE TABLE task_queue ("
         "position INTEGER PRIMARY KEY, task_id TEXT NOT NULL, goal TEXT NOT NULL, "
-        "linked_question TEXT, rationale TEXT, created_at TEXT NOT NULL, "
+        "linked_question TEXT, created_at TEXT NOT NULL, "
         "last_touched_at TEXT NOT NULL)",
     )
     conn.commit()
     cols_before = {row[1] for row in conn.execute("PRAGMA table_info(task_queue)")}
-    assert "acceptance_criteria" not in cols_before
+    assert "rationale" not in cols_before
 
     store = StateStore(connection=conn)
 
@@ -527,17 +380,13 @@ def test_task_queue_backfill_covers_every_declared_column() -> None:
             _task(
                 "t1",
                 "g",
-                acceptance_criteria=["c1"],
-                workspace_moment_id="cm-1",
-                workspace_item_ids=["wi-1"],
+                rationale="r1",
             ),
         ],
     )
     loaded = store.load_task_queue()
     assert loaded[0].task_id == "t1"
-    assert loaded[0].acceptance_criteria == ["c1"]
-    assert loaded[0].workspace_moment_id == "cm-1"
-    assert loaded[0].workspace_item_ids == ["wi-1"]
+    assert loaded[0].rationale == "r1"
 
 
 def test_task_queue_ddl_matches_declared_columns() -> None:
@@ -606,72 +455,6 @@ def test_adapter_delegates_save_load_head_pop() -> None:
     assert popped is not None
     assert popped.task_id == "t1"
     assert [t.task_id for t in queue.load()] == ["t2"]
-
-
-def test_mutate_task_queue_rebases_onto_the_live_queue() -> None:
-    """Curation's delta applies to the post-pop queue, not a stale snapshot.
-
-    The SQLite twin of
-    ``test_curation_mutate_does_not_resurrect_concurrently_popped_head``
-    (#3561): a head popped inside curation's load → save window must stay
-    popped, and a concurrently-enqueued task must survive.
-    """
-    store = StateStore(":memory:")
-    store.replace_task_queue([
-        _task("t1", "first"), _task("t2", "second"), _task("t3", "third"),
-    ])
-    snapshot = store.load_task_queue()
-    # The consumer pops the head while the priced curation call is in flight.
-    popped = store.pop_task_queue_head()
-    assert popped is not None
-    assert popped.task_id == "t1"
-
-    snapshot_ids = {q.task_id for q in snapshot}
-    survivors = {q.task_id: q for q in snapshot if q.task_id != "t3"}
-    fresh = _task("new", "from curation")
-
-    def _rebase(live: list[QueuedTask]) -> int:
-        rebased = [
-            survivors.get(entry.task_id, entry)
-            for entry in live
-            if entry.task_id in survivors or entry.task_id not in snapshot_ids
-        ]
-        live[:] = [*rebased, fresh]
-        return len(live)
-
-    assert store.mutate_task_queue(_rebase) == 2
-    assert [q.task_id for q in store.load_task_queue()] == ["t2", "new"]
-
-
-def test_mutate_task_queue_rolls_back_when_the_callback_raises() -> None:
-    store = StateStore(":memory:")
-    store.replace_task_queue([_task("t1", "first")])
-
-    def _boom(live: list[QueuedTask]) -> None:
-        live.clear()
-        raise RuntimeError("curation exploded")
-
-    with pytest.raises(RuntimeError, match="curation exploded"):
-        store.mutate_task_queue(_boom)
-    assert [q.task_id for q in store.load_task_queue()] == ["t1"]
-
-
-def test_adapter_mutate_serialises_and_cleans_on_write() -> None:
-    """The adapter's ``mutate`` rebases live *and* applies clean-on-write."""
-    store = StateStore(":memory:")
-    queue = SqliteTaskQueue(store)
-    queue.save([_task("t1", "first"), _task("t2", "second")])
-    popped = queue.pop_head()
-    assert popped is not None
-    assert popped.task_id == "t1"
-
-    def _curate(live: list[QueuedTask]) -> None:
-        # A blank-goal row the JSON backend would drop on read; the SQLite
-        # backend must drop it on write, mutate path included.
-        live.append(_task("dirty", "   "))
-
-    queue.mutate(_curate)
-    assert [q.task_id for q in queue.load()] == ["t2"]
 
 
 def test_adapter_head_empty_returns_none() -> None:
@@ -792,7 +575,7 @@ def test_json_and_sqlite_backends_are_object_parity(
     """The same op sequence yields identical results through both backends."""
     tasks = [
         _task("t1", "first", linked_question="q1", rationale="r1"),
-        _task("t2", "second", acceptance_criteria=["c1", "c2"]),
+        _task("t2", "second", rationale="r2"),
         _task("t3", "third"),
     ]
     json_q: TaskQueue = TaskQueue(Path("/fake/data/task_queue.json"))
@@ -814,30 +597,6 @@ def test_json_and_sqlite_backends_are_object_parity(
         if json_popped is None:
             break
     assert json_q.load() == sqlite_q.load() == []
-
-
-def test_json_and_sqlite_backends_clean_dirty_criteria_identically(
-    mem_fs: dict[str, str],
-) -> None:
-    """Dirty ``acceptance_criteria`` round-trips identically through both.
-
-    The JSON backend cleans on read and the SQLite backend cleans on write, so
-    a directly-constructed task with blank / whitespace / non-string criteria
-    yields the same canonical ``load()`` output regardless of substrate.
-    """
-    dirty = QueuedTask(
-        task_id="t1",
-        goal="real goal",
-        created_at="2026-01-01T00:00:00+00:00",
-        last_touched_at="2026-01-01T00:00:00+00:00",
-        acceptance_criteria=["  keep  ", "", "   ", 7],  # type: ignore[list-item]
-    )
-    json_q = TaskQueue(Path("/fake/data/task_queue.json"))
-    sqlite_q = SqliteTaskQueue(StateStore(":memory:"))
-    json_q.save([dirty])
-    sqlite_q.save([dirty])
-    assert json_q.load() == sqlite_q.load()
-    assert sqlite_q.load()[0].acceptance_criteria == ["keep"]
 
 
 def test_json_and_sqlite_backends_coerce_non_string_timestamps_identically(
@@ -2930,97 +2689,6 @@ def test_gate_activation_adapter_read_tail_delegates(
     assert [r.gate for r in ledger.read_tail(2)] == ["g2", "g3"]
 
 
-def test_load_gate_activations_tail_for_gate_filters_and_drops_corrupt() -> None:
-    """The gate-scoped tail skips other gates and drops a field-short blob."""
-    store = StateStore(":memory:")
-    store.append_gate_activation(_gate_activation(gate="a", detail="1"))
-    store.append_gate_activation(_gate_activation(gate="b", detail="x"))
-    store.append_gate_activation(_gate_activation(gate="a", detail="2"))
-    store._conn.execute(
-        "INSERT INTO gate_activations (data) VALUES (?)",
-        (json.dumps({"gate": "a"}),),  # no action/timestamp/detail
-    )
-    store._conn.commit()
-    tail = store.load_gate_activations_tail_for_gate("a", 5)
-    assert [r.detail for r in tail] == ["1", "2"]
-    assert store.load_gate_activations_tail_for_gate("a", -1) == []
-
-
-def test_gate_activation_adapter_read_gate_tail_seeds_then_filters(
-    mem_fs: dict[str, str],
-) -> None:
-    """The SQLite adapter's read_gate_tail seeds once, then filters via the store."""
-    _seed_legacy_gate_activations(
-        _gate_activation(gate="a", detail="1"),
-        _gate_activation(gate="b", detail="x"),
-        _gate_activation(gate="a", detail="2"),
-    )
-    ledger = SqliteGateActivationLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert [r.detail for r in ledger.read_gate_tail("a", 1)] == ["2"]
-
-
-def test_load_recent_gate_activations_for_gate_filters_and_bounds(
-    mem_fs: dict[str, str],
-) -> None:
-    """Only *gate*'s newest *limit* JSONL rows return oldest-first (#4071)."""
-    from maestro.audit_checks import load_recent_gate_activations_for_gate
-
-    def row(gate: str, detail: str) -> str:
-        return json.dumps(
-            {"gate": gate, "action": "blocked", "timestamp": "t", "detail": detail},
-        )
-
-    lines = [
-        row("a", "1"),
-        row("a", "2"),
-        row("b", "x"),
-        "",
-        '{"gate": "a" not-json',  # carries the gate substring → JSONDecodeError
-        '["a"]',  # non-dict row that passes the substring pre-filter
-        json.dumps({"gate": "a"}),  # field-short → parser None, skipped
-        row("a", "3"),
-        row("b", "y"),
-    ]
-    mem_fs[str(_LEGACY_DIR / "gate_activations.jsonl")] = "\n".join(lines) + "\n"
-    tail = load_recent_gate_activations_for_gate(_LEGACY_DIR, "a", 2)
-    assert [r.detail for r in tail] == ["2", "3"]
-    everything = load_recent_gate_activations_for_gate(_LEGACY_DIR, "a", 99)
-    assert [r.detail for r in everything] == ["1", "2", "3"]
-    assert load_recent_gate_activations_for_gate(_LEGACY_DIR, "a", 0) == []
-    assert load_recent_gate_activations_for_gate(_LEGACY_DIR, "zzz", 5) == []
-
-
-def test_load_recent_gate_activations_for_gate_missing_or_unreadable(
-    mem_fs: dict[str, str],
-) -> None:
-    """A missing file or an OSError yields an empty gate-scoped tail."""
-    from maestro.audit_checks import load_recent_gate_activations_for_gate
-
-    assert load_recent_gate_activations_for_gate(_LEGACY_DIR, "a", 5) == []
-    mem_fs[str(_LEGACY_DIR / "gate_activations.jsonl")] = "x"
-    with patch.object(Path, "read_text", side_effect=OSError("disk error")):
-        assert load_recent_gate_activations_for_gate(_LEGACY_DIR, "a", 5) == []
-
-
-def test_gate_activation_read_gate_tail_jsonl_vs_sqlite_parity(
-    mem_fs: dict[str, str],
-) -> None:
-    """The gate-scoped tail read is identical on both substrates (#4071)."""
-    corpus = [
-        _gate_activation(gate="a" if i % 2 else "b", detail=str(i))
-        for i in range(7)
-    ]
-    jsonl = JsonlGateActivationLedger(Path("/fake/gate-tail-parity"))
-    sqlite = SqliteGateActivationLedger(StateStore(":memory:"))
-    for backend in (jsonl, sqlite):
-        for record in corpus:
-            backend.append(record)
-    assert jsonl.read_gate_tail("a", 2) == sqlite.read_gate_tail("a", 2)
-    assert [r.detail for r in sqlite.read_gate_tail("a", 2)] == ["3", "5"]
-
-
 def test_seed_gate_activations_once_preserves_order() -> None:
     store = StateStore(":memory:")
     oldest_first = [
@@ -3188,510 +2856,6 @@ def test_gate_activation_jsonl_and_sqlite_backends_are_parity(
     assert jsonl.read_all() == corpus
     assert sqlite.read_all() == corpus
     assert jsonl.read_all() == sqlite.read_all()
-
-
-# ---------------------------------------------------------------------------
-# conscious_episodes table + seed-once + SqliteConsciousEpisodeLedger
-# ---------------------------------------------------------------------------
-
-
-def _ce_episode(
-    moment_id: str = "m1", item_id: str = "i1",
-    receipts: tuple[BroadcastReceipt, ...] = (),
-) -> ConsciousEpisode:
-    item = build_workspace_item(
-        item_id=item_id, source_kind="audit_finding", source_ref="ref",
-        observed_at="2026-04-26T00:00:00+00:00", trust="mechanical_observation",
-        confidence=0.5, expires_at=None, summary="a bounded summary",
-    )
-    schema = AttentionSchema(
-        focus="focus", uncertainty=0.2, capacity_used=1, omitted_count=0,
-        permission_summary="all", blind_spots=("gap",),
-    )
-    moment = ConsciousMoment(
-        moment_id=moment_id, predecessor_id=None, continuity="genesis",
-        assembled_at="2026-04-26T00:00:00+00:00", policy_version="v1",
-        items=(item,), excluded=(), schema=schema,
-        candidate_hash="ch", selection_hash="sh",
-        max_items=MAX_MOMENT_ITEMS, max_chars=MAX_MOMENT_CHARS,
-    )
-    return ConsciousEpisode(
-        moment=moment, receipts=receipts, cited_task_ids=(), cited_plan_ids=(),
-        recorded_at="2026-04-26T00:00:00+00:00",
-    )
-
-
-def _seed_legacy_conscious_episodes(*episodes: ConsciousEpisode) -> None:
-    """Append legacy rows to /fake/data/conscious_episodes.jsonl (oldest-first)."""
-    ledger = JsonlConsciousEpisodeLedger(_LEGACY_DIR)
-    for episode in episodes:
-        ledger.append(episode)
-
-
-def test_state_store_creates_conscious_episodes_table() -> None:
-    store = StateStore(":memory:")
-    cur = store._conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name='conscious_episodes'",
-    )
-    assert cur.fetchone() is not None
-
-
-def test_append_and_load_conscious_episodes_round_trip() -> None:
-    store = StateStore(":memory:")
-    a = _ce_episode(moment_id="m1")
-    b = _ce_episode(moment_id="m2")
-    store.append_conscious_episode(a)
-    store.append_conscious_episode(b)
-    # Oldest-first (ORDER BY id ASC); the whole nested record round-trips via the
-    # single JSON blob and the shared tuple-coercing parser.
-    assert store.load_conscious_episodes() == [a, b]
-
-
-def test_append_and_load_populated_receipts_round_trip() -> None:
-    """A populated ``receipts`` tuple survives the SQLite append→load round-trip
-    (proposal 130 persists receipts; the round-trip above covered only the empty
-    case)."""
-    store = StateStore(":memory:")
-    receipt = BroadcastReceipt(
-        moment_id="m1", moment_hash="sh", consumer="contemplation",
-        delivered_at="2026-04-26T00:00:01+00:00", redacted_item_ids=("i9",),
-    )
-    episode = _ce_episode(moment_id="m1", receipts=(receipt,))
-    store.append_conscious_episode(episode)
-    loaded = store.load_conscious_episodes()
-    assert loaded == [episode]
-    assert loaded[0].receipts == (receipt,)
-
-
-def test_load_conscious_episodes_empty_store() -> None:
-    store = StateStore(":memory:")
-    assert store.load_conscious_episodes() == []
-
-
-def test_load_conscious_episodes_hydrates_with_extra_key() -> None:
-    """A blob with an unknown key hydrates cleanly (dropped, not raised)."""
-    store = StateStore(":memory:")
-    blob = {**episode_to_dict(_ce_episode()), "unknown_future_field": "ignored"}
-    store._conn.execute(
-        "INSERT INTO conscious_episodes (data) VALUES (?)",
-        (json.dumps(blob),),
-    )
-    store._conn.commit()
-    loaded = store.load_conscious_episodes()
-    assert len(loaded) == 1
-    assert loaded[0].moment.moment_id == "m1"
-
-
-def test_load_conscious_episodes_drops_structurally_corrupt_blob() -> None:
-    """A blob that is a dict but not an episode is dropped (not raised)."""
-    store = StateStore(":memory:")
-    store._conn.execute(
-        "INSERT INTO conscious_episodes (data) VALUES (?)",
-        (json.dumps({"not": "an episode"}),),
-    )
-    store._conn.commit()
-    assert store.load_conscious_episodes() == []
-
-
-def test_load_conscious_episodes_tail_returns_bounded_oldest_first() -> None:
-    """The bounded tail read returns the newest *limit* rows oldest-first."""
-    store = StateStore(":memory:")
-    for i in range(4):
-        store.append_conscious_episode(_ce_episode(moment_id=f"m{i}"))
-    tail = store.load_conscious_episodes_tail(2)
-    assert [e.moment.moment_id for e in tail] == ["m2", "m3"]
-    assert [e.moment.moment_id for e in store.load_conscious_episodes_tail(99)] == [
-        "m0", "m1", "m2", "m3",
-    ]
-
-
-def test_load_conscious_episodes_tail_nonpositive_limit_returns_empty() -> None:
-    """A limit of zero or negative short-circuits without a query."""
-    store = StateStore(":memory:")
-    store.append_conscious_episode(_ce_episode(moment_id="m0"))
-    assert store.load_conscious_episodes_tail(0) == []
-    assert store.load_conscious_episodes_tail(-1) == []
-
-
-def test_load_conscious_episodes_tail_drops_structurally_corrupt_blob() -> None:
-    """A structurally-corrupt blob in the tail window is dropped (not raised)."""
-    store = StateStore(":memory:")
-    store._conn.execute(
-        "INSERT INTO conscious_episodes (data) VALUES (?)",
-        (json.dumps({"not": "an episode"}),),
-    )
-    store._conn.commit()
-    assert store.load_conscious_episodes_tail(5) == []
-
-
-def test_seed_conscious_episodes_once_preserves_order() -> None:
-    store = StateStore(":memory:")
-    oldest_first = [
-        _ce_episode(moment_id="m1"),
-        _ce_episode(moment_id="m2"),
-        _ce_episode(moment_id="m3"),
-    ]
-    store.seed_conscious_episodes_once(oldest_first)
-    assert [e.moment.moment_id for e in store.load_conscious_episodes()] == [
-        "m1", "m2", "m3",
-    ]
-    assert store.is_conscious_episodes_seeded() is True
-
-
-def test_seed_conscious_episodes_once_empty_list_stamps_marker() -> None:
-    store = StateStore(":memory:")
-    store.seed_conscious_episodes_once([])
-    assert store.load_conscious_episodes() == []
-    assert store.is_conscious_episodes_seeded() is True
-
-
-def test_seed_conscious_episodes_once_idempotent_never_doubles() -> None:
-    """A second seed over the marked store re-checks the marker and no-ops."""
-    store = StateStore(":memory:")
-    legacy = [_ce_episode(moment_id="m1"), _ce_episode(moment_id="m2")]
-    store.seed_conscious_episodes_once(legacy)
-    store.seed_conscious_episodes_once(legacy)
-    assert len(store.load_conscious_episodes()) == 2
-
-
-def test_seed_conscious_episodes_once_skips_when_already_marked() -> None:
-    """A durably-marked store never seeds, even while its table is empty."""
-    store = StateStore(":memory:")
-    store.seed_conscious_episodes_once([])  # empty seed stamps the durable marker
-    store.seed_conscious_episodes_once([_ce_episode(moment_id="m9")])
-    assert store.load_conscious_episodes() == []
-
-
-def test_seed_conscious_episodes_once_does_not_double_populated_unmarked() -> None:
-    """A crash-populated-but-unmarked store is stamped, not re-inserted."""
-    store = StateStore(":memory:")
-    store.append_conscious_episode(_ce_episode(moment_id="m1"))
-    store.seed_conscious_episodes_once([_ce_episode(moment_id="m2")])
-    loaded = store.load_conscious_episodes()
-    assert len(loaded) == 1
-    assert loaded[0].moment.moment_id == "m1"
-    assert store.is_conscious_episodes_seeded() is True
-
-
-def test_conscious_episodes_seed_marker_defaults_false_then_stamps() -> None:
-    store = StateStore(":memory:")
-    assert store.is_conscious_episodes_seeded() is False
-    store.seed_conscious_episodes_once([])
-    assert store.is_conscious_episodes_seeded() is True
-
-
-def test_conscious_episode_adapter_seeds_from_legacy_jsonl(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_conscious_episodes(
-        _ce_episode(moment_id="m1"),
-        _ce_episode(moment_id="m2"),
-    )
-    ledger = SqliteConsciousEpisodeLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert [e.moment.moment_id for e in ledger.read_all()] == ["m1", "m2"]
-
-
-def test_conscious_episode_adapter_seed_is_one_time_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_conscious_episodes(_ce_episode(moment_id="m1"))
-    store = StateStore(":memory:")
-    first = SqliteConsciousEpisodeLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert len(first.read_all()) == 1
-    second = SqliteConsciousEpisodeLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert len(second.read_all()) == 1
-
-
-def test_conscious_episode_adapter_does_not_reseed_after_seed_checked(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_conscious_episodes(_ce_episode(moment_id="m1"))
-    ledger = SqliteConsciousEpisodeLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert len(ledger.read_all()) == 1  # seeds and flips the in-memory guard
-    assert len(ledger.read_all()) == 1  # second access must not re-check
-
-
-def test_conscious_episode_adapter_durable_marker_blocks_reseed_over_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    """A durably-marked store is never re-seeded, even if empty and legacy present."""
-    _seed_legacy_conscious_episodes(_ce_episode(moment_id="m1"))
-    store = StateStore(":memory:")
-    store.seed_conscious_episodes_once([])  # empty seed stamps the durable marker
-    ledger = SqliteConsciousEpisodeLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert ledger.read_all() == []
-    assert store.is_conscious_episodes_seeded() is True
-
-
-def test_conscious_episode_adapter_no_seed_without_legacy_dir() -> None:
-    ledger = SqliteConsciousEpisodeLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=None,
-    )
-    assert ledger.read_all() == []
-
-
-def test_conscious_episode_adapter_no_seed_when_legacy_jsonl_absent() -> None:
-    ledger = SqliteConsciousEpisodeLedger(
-        StateStore(":memory:"),
-        legacy_jsonl_dir=Path("/fake/data/missing"),
-    )
-    assert ledger.read_all() == []
-
-
-def test_conscious_episode_adapter_no_seed_when_legacy_jsonl_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    mem_fs[str(_LEGACY_DIR / CONSCIOUS_EPISODES_FILENAME)] = ""
-    ledger = SqliteConsciousEpisodeLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert ledger.read_all() == []
-
-
-def test_conscious_episode_adapter_append_persists() -> None:
-    ledger = SqliteConsciousEpisodeLedger(StateStore(":memory:"))
-    ledger.append(_ce_episode(moment_id="m7"))
-    loaded = ledger.read_all()
-    assert len(loaded) == 1
-    assert loaded[0].moment.moment_id == "m7"
-
-
-def test_conscious_episode_adapter_read_recent_newest_first() -> None:
-    """The adapter's read_recent returns newest-first (matching the JSONL side)."""
-    ledger = SqliteConsciousEpisodeLedger(StateStore(":memory:"))
-    ledger.append(_ce_episode(moment_id="m1"))
-    ledger.append(_ce_episode(moment_id="m2"))
-    assert [e.moment.moment_id for e in ledger.read_recent(5)] == ["m2", "m1"]
-
-
-def test_conscious_episode_adapter_is_a_backend() -> None:
-    ledger = SqliteConsciousEpisodeLedger(StateStore(":memory:"))
-    assert isinstance(ledger, ConsciousEpisodeBackend)
-
-
-def test_conscious_episode_jsonl_and_sqlite_backends_are_parity(
-    mem_fs: dict[str, str],
-) -> None:
-    """JSONL and SQLite adapters hydrate identical episode lists.
-
-    A shared corpus round-trips identically through both substrates, so flipping
-    ``[paths] sqlite_state_enabled`` never changes what the readers see — the core
-    proposal-106 parity guarantee, here over the nested tuple-carrying record.
-    """
-    corpus = [
-        _ce_episode(moment_id="m1", item_id="i1"),
-        _ce_episode(moment_id="m2", item_id="i2"),
-    ]
-    jsonl = JsonlConsciousEpisodeLedger(Path("/fake/parity-ce"))
-    sqlite = SqliteConsciousEpisodeLedger(StateStore(":memory:"))
-    for backend in (jsonl, sqlite):
-        for episode in corpus:
-            backend.append(episode)
-    assert jsonl.read_all() == corpus
-    assert sqlite.read_all() == corpus
-    assert jsonl.read_all() == sqlite.read_all()
-
-
-# ---------------------------------------------------------------------------
-# premise_observations table + seed-once + SqlitePremiseLedger (issue #2304)
-# ---------------------------------------------------------------------------
-
-
-def _premise(**overrides: Any) -> PremiseObservation:
-    defaults: dict[str, Any] = dict(
-        task_id="task-1",
-        referenced=2,
-        missing=1,
-        timestamp="2026-04-26T00:00:00+00:00",
-    )
-    defaults.update(overrides)
-    return PremiseObservation(**defaults)
-
-
-def _seed_legacy_premise_observations(*records: PremiseObservation) -> None:
-    """Append legacy rows to /fake/data/premise_observations.jsonl (oldest-first)."""
-    ledger = JsonlPremiseLedger(_LEGACY_DIR)
-    for record in records:
-        ledger.append(record)
-
-
-def test_state_store_creates_premise_observations_table() -> None:
-    store = StateStore(":memory:")
-    cur = store._conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name='premise_observations'",
-    )
-    assert cur.fetchone() is not None
-
-
-def test_append_and_load_premise_observations_round_trip() -> None:
-    store = StateStore(":memory:")
-    a = _premise(task_id="a")
-    b = _premise(task_id="b")
-    store.append_premise_observation(a)
-    store.append_premise_observation(b)
-    # Oldest-first (ORDER BY id ASC) preserves the append order.
-    assert store.load_premise_observations() == [a, b]
-
-
-def test_load_premise_observations_empty_store() -> None:
-    store = StateStore(":memory:")
-    assert store.load_premise_observations() == []
-
-
-def test_load_premise_observations_hydrates_with_field_filter() -> None:
-    """A blob with an unknown key hydrates cleanly (dropped, not raised)."""
-    store = StateStore(":memory:")
-    store._conn.execute(
-        "INSERT INTO premise_observations (data) VALUES (?)",
-        (json.dumps({
-            "task_id": "a",
-            "referenced": 3,
-            "missing": 0,
-            "timestamp": "2026-04-26T00:00:00+00:00",
-            "unknown_future_field": "ignored",  # dropped
-        }),),
-    )
-    store._conn.commit()
-    loaded = store.load_premise_observations()
-    assert len(loaded) == 1
-    assert loaded[0].task_id == "a"
-    assert loaded[0].referenced == 3
-
-
-def test_load_premise_observations_drops_structurally_corrupt_blob() -> None:
-    """A blob missing a required field is dropped (not raised), matching JSONL."""
-    store = StateStore(":memory:")
-    store._conn.execute(
-        "INSERT INTO premise_observations (data) VALUES (?)",
-        (json.dumps({"task_id": "a"}),),  # no referenced/missing/timestamp
-    )
-    store._conn.commit()
-    assert store.load_premise_observations() == []
-
-
-def test_seed_premise_observations_once_preserves_order() -> None:
-    store = StateStore(":memory:")
-    oldest_first = [_premise(task_id="a"), _premise(task_id="b")]
-    store.seed_premise_observations_once(oldest_first)
-    assert [r.task_id for r in store.load_premise_observations()] == ["a", "b"]
-    assert store.is_premise_observations_seeded() is True
-
-
-def test_seed_premise_observations_once_empty_list_stamps_marker() -> None:
-    store = StateStore(":memory:")
-    store.seed_premise_observations_once([])
-    assert store.load_premise_observations() == []
-    assert store.is_premise_observations_seeded() is True
-
-
-def test_seed_premise_observations_once_idempotent_never_doubles() -> None:
-    store = StateStore(":memory:")
-    legacy = [_premise(task_id="a"), _premise(task_id="b")]
-    store.seed_premise_observations_once(legacy)
-    store.seed_premise_observations_once(legacy)
-    assert len(store.load_premise_observations()) == 2
-
-
-def test_seed_premise_observations_once_does_not_double_populated_unmarked() -> (
-    None
-):
-    """A crash-populated-but-unmarked store is stamped, not re-inserted."""
-    store = StateStore(":memory:")
-    store.append_premise_observation(_premise(task_id="a"))
-    store.seed_premise_observations_once([_premise(task_id="b")])
-    loaded = store.load_premise_observations()
-    assert len(loaded) == 1
-    assert loaded[0].task_id == "a"
-    assert store.is_premise_observations_seeded() is True
-
-
-def test_premise_seed_marker_defaults_false_then_stamps() -> None:
-    store = StateStore(":memory:")
-    assert store.is_premise_observations_seeded() is False
-    store.seed_premise_observations_once([])
-    assert store.is_premise_observations_seeded() is True
-
-
-def test_premise_adapter_seeds_from_legacy_jsonl(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_premise_observations(
-        _premise(task_id="a"), _premise(task_id="b"),
-    )
-    ledger = SqlitePremiseLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert [r.task_id for r in ledger.read_all()] == ["a", "b"]
-
-
-def test_premise_adapter_seed_is_one_time_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_premise_observations(_premise(task_id="a"))
-    store = StateStore(":memory:")
-    first = SqlitePremiseLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert len(first.read_all()) == 1
-    second = SqlitePremiseLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert len(second.read_all()) == 1
-
-
-def test_premise_adapter_does_not_reseed_after_seed_checked(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_premise_observations(_premise(task_id="a"))
-    ledger = SqlitePremiseLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert len(ledger.read_all()) == 1  # seeds and flips the in-memory guard
-    assert len(ledger.read_all()) == 1  # second access does not re-seed
-
-
-def test_premise_adapter_durable_marker_blocks_reseed_over_empty_store(
-    mem_fs: dict[str, str],
-) -> None:
-    """A durably-marked store is never re-seeded, even if empty and legacy present."""
-    _seed_legacy_premise_observations(_premise(task_id="a"))
-    store = StateStore(":memory:")
-    store.seed_premise_observations_once([])  # empty seed stamps the marker
-    ledger = SqlitePremiseLedger(store, legacy_jsonl_dir=_LEGACY_DIR)
-    assert ledger.read_all() == []  # marker blocks the re-seed
-    assert store.is_premise_observations_seeded() is True
-
-
-def test_premise_adapter_no_seed_without_legacy_dir() -> None:
-    ledger = SqlitePremiseLedger(StateStore(":memory:"), legacy_jsonl_dir=None)
-    assert ledger.read_all() == []
-
-
-def test_premise_adapter_no_seed_when_legacy_jsonl_absent() -> None:
-    ledger = SqlitePremiseLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=Path("/fake/data/missing"),
-    )
-    assert ledger.read_all() == []
-
-
-def test_premise_adapter_no_seed_when_legacy_jsonl_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    mem_fs[str(_LEGACY_DIR / PREMISE_OBSERVATIONS_FILENAME)] = ""
-    ledger = SqlitePremiseLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DIR,
-    )
-    assert ledger.read_all() == []
-
-
-def test_premise_adapter_append_persists() -> None:
-    ledger = SqlitePremiseLedger(StateStore(":memory:"))
-    ledger.append(_premise(task_id="z"))
-    loaded = ledger.read_all()
-    assert len(loaded) == 1
-    assert loaded[0].task_id == "z"
 
 
 # ---------------------------------------------------------------------------
@@ -4004,269 +3168,6 @@ def test_deed_adapter_count_windows_by_since() -> None:
     ledger.record(DeedType.MERGE, 2, "new", now="2026-08-01T00:00:00+00:00")
     assert ledger.count(since="2026-07-31T00:00:00+00:00") == 1
     assert ledger.count() == 2
-
-
-# ---------------------------------------------------------------------------
-# StateStore — owned-backlog snapshot table
-# ---------------------------------------------------------------------------
-
-
-def _bsnap(iteration: int, count: int, ts: str) -> BacklogSnapshot:
-    """Build a fully-specified snapshot for deterministic equality."""
-    return BacklogSnapshot(iteration=iteration, count=count, timestamp=ts)
-
-
-def test_state_store_creates_backlog_snapshots_table() -> None:
-    store = StateStore(":memory:")
-    cur = store._conn.execute(
-        "SELECT name FROM sqlite_master "
-        "WHERE type='table' AND name='backlog_snapshots'",
-    )
-    assert cur.fetchone() is not None
-
-
-def test_append_and_recent_backlog_snapshots_round_trip() -> None:
-    store = StateStore(":memory:")
-    a = _bsnap(1, 40, "2026-01-01T00:00:01+00:00")
-    b = _bsnap(2, 37, "2026-01-01T00:00:02+00:00")
-    store.append_backlog_snapshot(a)
-    store.append_backlog_snapshot(b)
-    # Newest-first (ORDER BY id DESC).
-    assert store.recent_backlog_snapshots(10) == [b, a]
-
-
-def test_recent_backlog_snapshots_honours_limit_newest_first() -> None:
-    store = StateStore(":memory:")
-    for i in range(5):
-        store.append_backlog_snapshot(
-            _bsnap(i, i * 10, f"2026-01-01T00:00:0{i}+00:00"),
-        )
-    got = store.recent_backlog_snapshots(2)
-    assert [s.iteration for s in got] == [4, 3]
-
-
-def test_recent_backlog_snapshots_non_positive_limit_returns_empty() -> None:
-    store = StateStore(":memory:")
-    store.append_backlog_snapshot(_bsnap(1, 5, "2026-01-01T00:00:01+00:00"))
-    # SQLite treats a negative LIMIT as unbounded — the guard is load-bearing.
-    assert store.recent_backlog_snapshots(0) == []
-    assert store.recent_backlog_snapshots(-1) == []
-
-
-def test_seed_backlog_snapshots_once_bulk_insert_preserves_chronology() -> None:
-    store = StateStore(":memory:")
-    oldest_first = [
-        _bsnap(1, 40, "2026-01-01T00:00:01+00:00"),
-        _bsnap(2, 37, "2026-01-01T00:00:02+00:00"),
-        _bsnap(3, 41, "2026-01-01T00:00:03+00:00"),
-    ]
-    store.seed_backlog_snapshots_once(oldest_first)
-    # The AUTOINCREMENT id reproduces append order, so ORDER BY id DESC is
-    # newest-first — matching the JSONL reverse read.
-    assert [s.iteration for s in store.recent_backlog_snapshots(10)] == [3, 2, 1]
-    # The atomic seed stamps the durable marker in the same transaction.
-    assert store.is_owned_backlog_seeded() is True
-
-
-def test_seed_backlog_snapshots_once_empty_list_stamps_marker() -> None:
-    store = StateStore(":memory:")
-    store.seed_backlog_snapshots_once([])
-    assert store.recent_backlog_snapshots(10) == []
-    # Still marks so a later start's fast-path skips (nothing to re-seed).
-    assert store.is_owned_backlog_seeded() is True
-
-
-def test_seed_backlog_snapshots_once_is_idempotent_and_never_doubles() -> None:
-    """A second seed over the marked store re-checks the marker and no-ops.
-
-    Regression for the append-only doubling race (proposal 106): the guarded
-    seed re-reads the durable marker inside its ``BEGIN IMMEDIATE`` critical
-    section, so a repeat call — the single-connection analogue of a second
-    process racing the first seed — inserts nothing.
-    """
-    store = StateStore(":memory:")
-    legacy = [
-        _bsnap(1, 10, "2026-01-01T00:00:01+00:00"),
-        _bsnap(2, 12, "2026-01-01T00:00:02+00:00"),
-    ]
-    store.seed_backlog_snapshots_once(legacy)
-    store.seed_backlog_snapshots_once(legacy)
-    assert len(store.recent_backlog_snapshots(10)) == 2
-
-
-def test_seed_backlog_snapshots_once_skips_when_already_marked() -> None:
-    """A durably-marked store never seeds, even while its table is empty."""
-    store = StateStore(":memory:")
-    store.seed_backlog_snapshots_once([])  # empty seed stamps the marker
-    store.seed_backlog_snapshots_once(
-        [_bsnap(1, 10, "2026-01-01T00:00:01+00:00")],
-    )
-    assert store.recent_backlog_snapshots(10) == []
-
-
-def test_seed_backlog_snapshots_once_does_not_double_populated_store() -> None:
-    """A crash-populated-but-unmarked store is stamped, not re-inserted.
-
-    The insert stays guarded on an empty table, so a prior run that inserted
-    then crashed before stamping the marker leaves exactly one copy.
-    """
-    store = StateStore(":memory:")
-    store.append_backlog_snapshot(_bsnap(9, 99, "2026-01-01T00:00:00+00:00"))
-    store.seed_backlog_snapshots_once(
-        [_bsnap(1, 10, "2026-01-01T00:00:01+00:00")],
-    )
-    assert [s.iteration for s in store.recent_backlog_snapshots(10)] == [9]
-    assert store.is_owned_backlog_seeded() is True
-
-
-def test_owned_backlog_seed_marker_defaults_false_then_stamps() -> None:
-    """An empty ``seed_backlog_snapshots_once`` still stamps the durable marker."""
-    store = StateStore(":memory:")
-    assert store.is_owned_backlog_seeded() is False
-    store.seed_backlog_snapshots_once([])
-    assert store.is_owned_backlog_seeded() is True
-
-
-# ---------------------------------------------------------------------------
-# SqliteOwnedBacklogLedger adapter — one-time seed from legacy JSONL
-# ---------------------------------------------------------------------------
-
-_LEGACY_BACKLOG_DIR = Path("/fake/backlog")
-
-
-def _seed_legacy_backlog(*snaps: tuple[int, int, str]) -> None:
-    """Append legacy snapshots to the legacy JSONL (oldest-first)."""
-    for iteration, count, ts in snaps:
-        record_owned_backlog_snapshot(
-            _LEGACY_BACKLOG_DIR, iteration, count, now=ts,
-        )
-
-
-def test_backlog_adapter_seeds_from_legacy_jsonl(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_backlog(
-        (1, 40, "2026-01-01T00:00:01+00:00"),
-        (2, 37, "2026-01-01T00:00:02+00:00"),
-    )
-    ledger = SqliteOwnedBacklogLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    # Newest-first, with the full cycle-over-cycle history carried over.
-    assert ledger.recent(10) == [
-        _bsnap(2, 37, "2026-01-01T00:00:02+00:00"),
-        _bsnap(1, 40, "2026-01-01T00:00:01+00:00"),
-    ]
-
-
-def test_backlog_adapter_seed_is_one_time_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_backlog((1, 40, "2026-01-01T00:00:01+00:00"))
-    store = StateStore(":memory:")
-    first = SqliteOwnedBacklogLedger(
-        store, legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert len(first.recent(10)) == 1
-    # A second adapter over the already-seeded store must not re-seed.
-    second = SqliteOwnedBacklogLedger(
-        store, legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert len(second.recent(10)) == 1
-
-
-def test_backlog_adapter_does_not_reseed_after_seed_checked(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_backlog((1, 40, "2026-01-01T00:00:01+00:00"))
-    ledger = SqliteOwnedBacklogLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert len(ledger.recent(10)) == 1  # seeds and flips the in-memory guard
-    # A second access on the same adapter must not re-run the seed check.
-    assert len(ledger.recent(10)) == 1
-
-
-def test_backlog_adapter_durable_marker_blocks_reseed_over_empty_store(
-    mem_fs: dict[str, str],
-) -> None:
-    """A durably-marked store is never re-seeded, even if empty and legacy present.
-
-    Regression for the durable seed marker: a fresh adapter's in-memory guard is
-    reset on restart, so only the persisted marker prevents re-seeding an empty
-    store from the still-present legacy JSONL (which would resurrect the history).
-    """
-    _seed_legacy_backlog((1, 40, "2026-01-01T00:00:01+00:00"))
-    store = StateStore(":memory:")
-    store.seed_backlog_snapshots_once([])  # empty seed stamps the marker
-    ledger = SqliteOwnedBacklogLedger(
-        store, legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert ledger.recent(10) == []  # marker blocks the re-seed
-    assert store.is_owned_backlog_seeded() is True
-
-
-def test_backlog_adapter_no_seed_without_legacy_dir() -> None:
-    ledger = SqliteOwnedBacklogLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=None,
-    )
-    assert ledger.recent(10) == []
-
-
-def test_backlog_adapter_no_seed_when_legacy_jsonl_absent() -> None:
-    ledger = SqliteOwnedBacklogLedger(
-        StateStore(":memory:"),
-        legacy_jsonl_dir=Path("/fake/backlog/missing"),
-    )
-    assert ledger.recent(10) == []
-
-
-def test_backlog_adapter_no_seed_when_legacy_jsonl_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    mem_fs[str(_LEGACY_BACKLOG_DIR / _OWNED_BACKLOG_LEDGER_FILE)] = ""
-    ledger = SqliteOwnedBacklogLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert ledger.recent(10) == []
-
-
-def test_backlog_adapter_does_not_seed_over_populated_store(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_backlog((1, 99, "2026-01-01T00:00:01+00:00"))
-    store = StateStore(":memory:")
-    store.append_backlog_snapshot(_bsnap(5, 3, "2026-01-01T00:00:00+00:00"))
-    ledger = SqliteOwnedBacklogLedger(
-        store, legacy_jsonl_dir=_LEGACY_BACKLOG_DIR,
-    )
-    assert [s.iteration for s in ledger.recent(10)] == [5]
-
-
-# ---------------------------------------------------------------------------
-# SqliteOwnedBacklogLedger adapter — record / recent
-# ---------------------------------------------------------------------------
-
-
-def test_backlog_adapter_record_returns_and_persists() -> None:
-    ledger = SqliteOwnedBacklogLedger(StateStore(":memory:"))
-    snap = ledger.record(7, 4, now="2026-07-31T00:00:00+00:00")
-    assert snap == _bsnap(7, 4, "2026-07-31T00:00:00+00:00")
-    assert ledger.recent(10) == [snap]
-
-
-def test_backlog_adapter_record_default_now_stamps_utc() -> None:
-    ledger = SqliteOwnedBacklogLedger(StateStore(":memory:"))
-    snap = ledger.record(1, 2)
-    assert snap.timestamp  # non-empty ISO string (current UTC)
-    assert ledger.recent(10) == [snap]
-
-
-def test_backlog_adapter_recent_non_positive_returns_empty() -> None:
-    ledger = SqliteOwnedBacklogLedger(StateStore(":memory:"))
-    ledger.record(1, 5, now="2026-07-31T00:00:00+00:00")
-    assert ledger.recent(0) == []
-    assert ledger.recent(-1) == []
 
 
 # ---------------------------------------------------------------------------
@@ -5387,261 +4288,6 @@ def test_preflight_adapter_record_upserts_through_store() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Dropped-directive replay ledger — bounded RMW store (Step 5)
-# ---------------------------------------------------------------------------
-
-_DROPPED_NOW = "2026-07-09T00:00:00+00:00"
-_LEGACY_DROPPED_DIR = Path("/fake/dropped")
-
-
-def _dropped_directive_row_count(store: StateStore) -> int:
-    """Return the row count of the dropped-directives table (test-only probe)."""
-    return int(
-        store._conn.execute(
-            "SELECT COUNT(*) FROM dropped_directives",
-        ).fetchone()[0],
-    )
-
-
-def _dd(
-    text: str,
-    *,
-    prs: tuple[int, ...] = (),
-    shas: tuple[str, ...] = (),
-) -> DroppedDirective:
-    """Build a :class:`DroppedDirective` with a fixed ``recorded_at``."""
-    return DroppedDirective(
-        text=text,
-        source="s",
-        pr_numbers=prs,
-        shas=shas,
-        recorded_at=_DROPPED_NOW,
-    )
-
-
-def _dead_never(_entry: DroppedDirective) -> bool:
-    """An ``is_dead`` predicate that keeps every entry live."""
-    return False
-
-
-def test_state_store_creates_dropped_directives_table() -> None:
-    store = StateStore(":memory:")
-    cur = store._conn.execute(
-        "SELECT name FROM sqlite_master "
-        "WHERE type='table' AND name='dropped_directives'",
-    )
-    assert cur.fetchone() is not None
-
-
-def test_offer_dropped_directive_appends_fifo() -> None:
-    store = StateStore(":memory:")
-    store.offer_dropped_directive(_dd("first", prs=(1,)))
-    store.offer_dropped_directive(_dd("second", prs=(2,)))
-    # Oldest-first replay (nothing dead) re-offers the earliest offered entry.
-    assert store.replay_dropped_directive(_dead_never) == "first"
-    assert _dropped_directive_row_count(store) == 1
-
-
-def test_offer_dropped_directive_bounds_to_max_entries() -> None:
-    store = StateStore(":memory:")
-    for i in range(_MAX_ENTRIES + 5):
-        store.offer_dropped_directive(_dd(f"d{i}", prs=(i,)))
-    assert _dropped_directive_row_count(store) == _MAX_ENTRIES
-    # The five oldest were dropped; the oldest surviving row is d5.
-    assert store.replay_dropped_directive(_dead_never) == "d5"
-
-
-def test_replay_dropped_directive_empty_returns_none() -> None:
-    store = StateStore(":memory:")
-    assert store.replay_dropped_directive(_dead_never) is None
-
-
-def test_replay_dropped_directive_reads_inside_write_transaction() -> None:
-    """The load of every banked row runs inside the same write transaction as
-    the deletes, so a concurrent consumer cannot replay the same directive
-    twice."""
-    store = StateStore(":memory:")
-    store.offer_dropped_directive(_dd("live-a", prs=(1,)))
-    store.offer_dropped_directive(_dd("live-b", prs=(2,)))
-    observed = _record_select_in_transaction(store)
-
-    assert store.replay_dropped_directive(_dead_never) == "live-a"
-    assert observed[0] is True
-    assert store._conn.in_transaction is False
-
-
-def test_replay_dropped_directive_empty_still_commits_its_transaction() -> None:
-    """The no-rows ``return None`` returns from inside the open write
-    transaction, which the context manager still commits."""
-    store = StateStore(":memory:")
-    observed = _record_select_in_transaction(store)
-
-    assert store.replay_dropped_directive(_dead_never) is None
-    assert observed[0] is True
-    assert store._conn.in_transaction is False
-
-
-def test_replay_dropped_directive_prunes_dead_and_offers_oldest_live() -> None:
-    store = StateStore(":memory:")
-    store.offer_dropped_directive(_dd("dead", prs=(100,)))
-    store.offer_dropped_directive(_dd("live-a", prs=(200,)))
-    store.offer_dropped_directive(_dd("live-b", prs=(300,)))
-
-    def is_dead(entry: DroppedDirective) -> bool:
-        return 100 in entry.pr_numbers
-
-    assert store.replay_dropped_directive(is_dead) == "live-a"
-    # The dead entry is pruned and the offered live entry consumed → one left.
-    assert _dropped_directive_row_count(store) == 1
-    assert store.replay_dropped_directive(_dead_never) == "live-b"
-
-
-def test_replay_dropped_directive_all_dead_clears_and_returns_none() -> None:
-    store = StateStore(":memory:")
-    store.offer_dropped_directive(_dd("a", prs=(1,)))
-    store.offer_dropped_directive(_dd("b", prs=(2,)))
-
-    def always_dead(_entry: DroppedDirective) -> bool:
-        return True
-
-    assert store.replay_dropped_directive(always_dead) is None
-    assert _dropped_directive_row_count(store) == 0
-
-
-def test_seed_dropped_directives_once_seeds_and_stamps_marker() -> None:
-    store = StateStore(":memory:")
-    store.seed_dropped_directives_once(
-        [_dd("a", prs=(1,)), _dd("b", shas=("abc",))],
-    )
-    assert _dropped_directive_row_count(store) == 2
-    # The atomic seed stamps the durable marker in the same transaction.
-    assert store.is_dropped_directives_seeded() is True
-    # Oldest-first order is preserved by the AUTOINCREMENT id.
-    assert store.replay_dropped_directive(_dead_never) == "a"
-
-
-def test_seed_dropped_directives_once_empty_list_stamps_marker() -> None:
-    store = StateStore(":memory:")
-    assert store.is_dropped_directives_seeded() is False
-    store.seed_dropped_directives_once([])
-    assert store.is_dropped_directives_seeded() is True
-    assert _dropped_directive_row_count(store) == 0
-
-
-def test_seed_dropped_directives_once_is_idempotent_and_never_doubles() -> None:
-    store = StateStore(":memory:")
-    legacy = [_dd("a", prs=(1,)), _dd("b", prs=(2,))]
-    store.seed_dropped_directives_once(legacy)
-    store.seed_dropped_directives_once(legacy)
-    assert _dropped_directive_row_count(store) == 2
-
-
-def test_seed_dropped_directives_once_skips_when_already_marked() -> None:
-    """A durably-marked store never seeds, even while its table is empty."""
-    store = StateStore(":memory:")
-    store.seed_dropped_directives_once([])  # empty seed stamps the marker
-    store.seed_dropped_directives_once([_dd("late", prs=(1,))])
-    assert _dropped_directive_row_count(store) == 0
-
-
-def test_seed_dropped_directives_once_does_not_double_populated_store() -> None:
-    """A crash-populated-but-unmarked store is not re-seeded (empty-table guard)."""
-    store = StateStore(":memory:")
-    store.offer_dropped_directive(_dd("live", prs=(1,)))
-    store.seed_dropped_directives_once([_dd("stale", prs=(2,))])
-    assert _dropped_directive_row_count(store) == 1
-    assert store.replay_dropped_directive(_dead_never) == "live"
-    assert store.is_dropped_directives_seeded() is True
-
-
-# ---------------------------------------------------------------------------
-# SqliteDroppedDirectiveLedger adapter — one-time seed from legacy JSONL
-# ---------------------------------------------------------------------------
-
-
-def _seed_legacy_dropped(*entries: DroppedDirective) -> None:
-    """Write *entries* into the legacy JSONL via the default JSONL adapter."""
-    ledger = JsonlDroppedDirectiveLedger(_LEGACY_DROPPED_DIR)
-    for entry in entries:
-        ledger.offer(entry)
-
-
-def test_dropped_adapter_seeds_from_legacy_jsonl(mem_fs: dict[str, str]) -> None:
-    _seed_legacy_dropped(_dd("a", prs=(1,)), _dd("b", prs=(2,)))
-    ledger = SqliteDroppedDirectiveLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DROPPED_DIR,
-    )
-    # First replay triggers the one-time seed, then re-offers oldest-first.
-    assert ledger.replay(_dead_never) == "a"
-    assert ledger.replay(_dead_never) == "b"
-
-
-def test_dropped_adapter_seed_is_one_time_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_dropped(_dd("a", prs=(1,)))
-    store = StateStore(":memory:")
-    first = SqliteDroppedDirectiveLedger(
-        store, legacy_jsonl_dir=_LEGACY_DROPPED_DIR,
-    )
-    first.offer(_dd("b", prs=(2,)))  # seeds from legacy, then appends
-    # A second adapter over the already-seeded store must not re-seed.
-    second = SqliteDroppedDirectiveLedger(
-        store, legacy_jsonl_dir=_LEGACY_DROPPED_DIR,
-    )
-    second.offer(_dd("c", prs=(3,)))
-    assert _dropped_directive_row_count(store) == 3
-
-
-def test_dropped_adapter_does_not_reseed_after_seed_checked(
-    mem_fs: dict[str, str],
-) -> None:
-    _seed_legacy_dropped(_dd("a", prs=(1,)))
-    ledger = SqliteDroppedDirectiveLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_DROPPED_DIR,
-    )
-    assert ledger.replay(_dead_never) == "a"  # seeds + flips the guard
-    # A second access on the same adapter must not re-run the seed check.
-    assert ledger.replay(_dead_never) is None
-
-
-def test_dropped_adapter_durable_marker_blocks_reseed_over_empty_store(
-    mem_fs: dict[str, str],
-) -> None:
-    """A durably-marked store is never re-seeded, even if empty with legacy present."""
-    _seed_legacy_dropped(_dd("a", prs=(1,)))
-    store = StateStore(":memory:")
-    store.seed_dropped_directives_once([])  # empty seed stamps the marker
-    ledger = SqliteDroppedDirectiveLedger(
-        store, legacy_jsonl_dir=_LEGACY_DROPPED_DIR,
-    )
-    assert ledger.replay(_dead_never) is None  # marker blocks the re-seed
-    assert store.is_dropped_directives_seeded() is True
-
-
-def test_dropped_adapter_no_seed_without_legacy_dir() -> None:
-    ledger = SqliteDroppedDirectiveLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=None,
-    )
-    assert ledger.replay(_dead_never) is None
-
-
-def test_dropped_adapter_no_seed_when_legacy_jsonl_absent() -> None:
-    ledger = SqliteDroppedDirectiveLedger(
-        StateStore(":memory:"),
-        legacy_jsonl_dir=Path("/fake/dropped/missing"),
-    )
-    assert ledger.replay(_dead_never) is None
-
-
-def test_dropped_adapter_offer_and_replay_through_store() -> None:
-    ledger = SqliteDroppedDirectiveLedger(StateStore(":memory:"))
-    ledger.offer(_dd("only", prs=(7,)))
-    assert ledger.replay(_dead_never) == "only"
-    assert _dropped_directive_row_count(ledger._store) == 0
-
-
-# ---------------------------------------------------------------------------
 # Settled-verdicts pre-filter — keyed-replace collapse store (Step 5)
 # ---------------------------------------------------------------------------
 
@@ -6049,14 +4695,6 @@ def test_stand_down_verdict_rows_excludes_release_rows() -> None:
     ]
 
 
-def test_stand_down_written_count_counts_only_verdict_rows() -> None:
-    store = StateStore(":memory:")
-    store.append_stand_down_verdict(_verdict(1, "a", "t1"))
-    store.append_stand_down_verdict(_verdict(1, "b", "t2"))
-    store.append_stand_down_release(1, "t3")
-    assert store.stand_down_written_count() == 2
-
-
 def test_stand_down_recorded_timestamps_skips_empty_and_release() -> None:
     """Only rows carrying a non-empty ``recorded_at`` contribute a timestamp."""
     store = StateStore(":memory:")
@@ -6155,20 +4793,6 @@ def test_stand_down_adapter_seeds_from_legacy_jsonl(
     assert adapter._store.is_stand_down_verdicts_seeded() is True
 
 
-def test_stand_down_adapter_seed_is_one_time_idempotent(
-    mem_fs: dict[str, str],
-) -> None:
-    mem_fs[str(_LEGACY_STAND_DOWN_DIR / "stand_down_verdicts.jsonl")] = (
-        '{"pr": 1, "head_sha": "a", "recorded_at": "t1"}\n'
-    )
-    adapter = SqliteStandDownVerdictLedger(
-        StateStore(":memory:"), legacy_jsonl_dir=_LEGACY_STAND_DOWN_DIR,
-    )
-    adapter.has_live(1)
-    adapter.written_count()
-    assert _sd_row_count(adapter._store) == 1
-
-
 def test_stand_down_adapter_does_not_reseed_after_seed_checked(
     mem_fs: dict[str, str],
 ) -> None:
@@ -6208,18 +4832,6 @@ def test_stand_down_adapter_no_seed_when_legacy_jsonl_absent(
     # The legacy file does not exist, so the seed lands zero rows but marks.
     assert adapter.verdict_rows() == []
     assert adapter._store.is_stand_down_verdicts_seeded() is True
-
-
-def test_stand_down_adapter_recorded_timestamps_and_verdict_rows(
-    mem_fs: dict[str, str],
-) -> None:
-    adapter = SqliteStandDownVerdictLedger(StateStore(":memory:"))
-    adapter.append_verdict(_verdict(1, "a", "t1", ahead=True))
-    assert adapter.recorded_timestamps() == ["t1"]
-    assert adapter.verdict_rows() == [
-        StandDownRow(pr=1, head_sha="a", recorded_at="t1", branch_ahead_of_origin=True),
-    ]
-    assert adapter.written_count() == 1
 
 
 def test_load_all_stand_down_records_round_trips_both_shapes(
@@ -6268,205 +4880,6 @@ def test_stand_down_jsonl_banked_pr_ids_tolerates_corruption(
     assert jsonl.banked_pr_ids() == {5, 6}
 
 
-def test_stand_down_jsonl_and_sqlite_backends_are_parity(
-    mem_fs: dict[str, str],
-) -> None:
-    """The same verdict → release → re-verdict sequence yields identical reads.
-
-    Runs the free functions over both a JSONL adapter and a SQLite adapter and
-    asserts every read shape agrees — the core proposal-106 parity guarantee.
-    """
-    jsonl = JsonlStandDownVerdictLedger(Path("/fake/parity"))
-    sqlite = SqliteStandDownVerdictLedger(StateStore(":memory:"))
-
-    for backend in (jsonl, sqlite):
-        record_stand_down(1, "a", backend, now="t1", branch_ahead_of_origin=True)
-        record_stand_down(1, "b", backend, now="t2", branch_ahead_of_origin=False)
-        release_stand_downs(1, backend, now="t3")
-        record_stand_down(1, "c", backend, now="t4")
-        record_stand_down(2, "x", backend, now="t5")
-
-    # find: the release voided the a/b verdicts; only the later c verdict matches.
-    assert jsonl.find(1, "a") == sqlite.find(1, "a") is None
-    assert jsonl.find(1, "b") == sqlite.find(1, "b") is None
-    assert jsonl.find(1, "c") == sqlite.find(1, "c")
-    assert jsonl.find(1, "c") is not None
-    assert jsonl.find(2, "x") == sqlite.find(2, "x")
-    assert jsonl.find(1, "nope") == sqlite.find(1, "nope") is None
-
-    # find respects the caller-side guards identically.
-    assert find_stand_down(1, "c", jsonl) == find_stand_down(1, "c", sqlite)
-    assert find_stand_down(0, "c", jsonl) == find_stand_down(0, "c", sqlite) is None
-
-    assert jsonl.has_live(1) == sqlite.has_live(1) is True
-    assert jsonl.has_live(2) == sqlite.has_live(2) is True
-    assert jsonl.has_live(99) == sqlite.has_live(99) is False
-    assert has_live_stand_down(1, jsonl) == has_live_stand_down(1, sqlite)
-
-    assert jsonl.verdict_rows() == sqlite.verdict_rows()
-    assert jsonl.written_count() == sqlite.written_count() == 4
-    assert jsonl.recorded_timestamps() == sqlite.recorded_timestamps()
-    assert jsonl.banked_pr_ids() == sqlite.banked_pr_ids() == {1, 2}
-    # PR 1 carries three verdict rows (a, b, c); the release row is not counted.
-    assert jsonl.verdict_count_for_pr(1) == sqlite.verdict_count_for_pr(1) == 3
-    assert jsonl.verdict_count_for_pr(2) == sqlite.verdict_count_for_pr(2) == 1
-    assert jsonl.verdict_count_for_pr(99) == sqlite.verdict_count_for_pr(99) == 0
-
-    # The OwnedAct projection agrees too (chosen iff branch was ahead of origin).
-    assert read_chosen_stand_down_acts(jsonl) == read_chosen_stand_down_acts(sqlite)
-
-
-# ---------------------------------------------------------------------------
-# Unconfirmed-own-landing first-seen sidecar (proposal 106 Phase B Step 5)
-# ---------------------------------------------------------------------------
-
-_LEGACY_LANDING_DIR = Path("/fake/landing-store")
-_LANDING_SIDECAR_FILE = str(
-    _LEGACY_LANDING_DIR / "unconfirmed_landing_first_seen.json",
-)
-
-
-def test_unconfirmed_landing_store_prune_and_touch_round_trip() -> None:
-    """The store's one-transaction prune-and-touch round-trips; empty clears it."""
-    store = StateStore(":memory:")
-    # Fresh touch stamps both SHAs at the current iteration and persists them.
-    assert store.prune_and_touch_unconfirmed_landing(["aaa", "bbb"], 5) == {
-        "aaa": 5, "bbb": 5,
-    }
-    assert store.load_unconfirmed_landing_seen() == {"aaa": 5, "bbb": 5}
-    # A re-touch preserves the earlier first-seen for a still-observed SHA,
-    # stamps the current iteration on a newly-seen one, and prunes the SHA no
-    # longer observed ("bbb") — the load-prune-write is one atomic store method.
-    assert store.prune_and_touch_unconfirmed_landing(["aaa", "ccc"], 9) == {
-        "aaa": 5, "ccc": 9,
-    }
-    assert store.load_unconfirmed_landing_seen() == {"aaa": 5, "ccc": 9}
-    # An empty observed set clears the table — the SQLite analogue of the JSON
-    # adapter's ``{}`` write on a full prune.
-    assert store.prune_and_touch_unconfirmed_landing([], 12) == {}
-    assert store.load_unconfirmed_landing_seen() == {}
-
-
-def test_seed_unconfirmed_landing_once_is_idempotent() -> None:
-    """The one-time seed stamps a durable marker; a second seed is a no-op."""
-    store = StateStore(":memory:")
-    store.seed_unconfirmed_landing_once({"aaa": 1})
-    assert store.load_unconfirmed_landing_seen() == {"aaa": 1}
-    assert store.is_unconfirmed_landing_seeded() is True
-    # A second seed (even with different data) is blocked by the marker.
-    store.seed_unconfirmed_landing_once({"bbb": 2})
-    assert store.load_unconfirmed_landing_seen() == {"aaa": 1}
-
-
-def test_unconfirmed_landing_jsonl_and_sqlite_backends_are_parity(
-    mem_fs: dict[str, str],
-) -> None:
-    """The same ``prune_and_touch`` sequence yields identical maps on both backends.
-
-    Fresh touch (first-seen stamped this cycle), prune-away of a now-landed SHA
-    while preserving an earlier first-seen on the survivors, and a full prune to
-    the empty map must all agree between the JSON sidecar and the SQLite
-    keyed-replace table — the core proposal-106 parity guarantee.
-    """
-    json_store = JsonUnconfirmedOwnLandingStore(_LEGACY_LANDING_DIR)
-    sqlite_store = SqliteUnconfirmedOwnLandingStore(StateStore(":memory:"))
-
-    # Fresh touch: both SHAs first seen at iteration 5.
-    assert json_store.prune_and_touch(["aaa", "bbb"], 5) == {"aaa": 5, "bbb": 5}
-    assert sqlite_store.prune_and_touch(["aaa", "bbb"], 5) == {"aaa": 5, "bbb": 5}
-
-    # Re-touch at a later iteration preserves the earlier first-seen for the SHAs
-    # still observed and stamps the new SHA at the current iteration; the SHA no
-    # longer observed ("bbb", now landed) is pruned out.
-    assert json_store.prune_and_touch(["aaa", "ccc"], 9) == {"aaa": 5, "ccc": 9}
-    assert sqlite_store.prune_and_touch(["aaa", "ccc"], 9) == {"aaa": 5, "ccc": 9}
-
-    # A full prune (every SHA landed) empties the map on both substrates.
-    assert json_store.prune_and_touch([], 12) == {}
-    assert sqlite_store.prune_and_touch([], 12) == {}
-
-
-def test_load_all_unconfirmed_landing_seen_parses_and_filters_junk(
-    mem_fs: dict[str, str],
-) -> None:
-    """The seed source returns the ``{sha: first_seen}`` map, dropping junk entries.
-
-    Reuses the corrupt-tolerant loader: non-string keys are impossible in JSON
-    object form, but non-int and boolean values (``bool`` subclasses ``int``) are
-    filtered so a corrupted ``true`` is never read as iteration 1/0.
-    """
-    mem_fs[_LANDING_SIDECAR_FILE] = json.dumps({
-        "aaa": 3,
-        "bbb": 7,
-        "ccc": True,   # bool rejected
-        "ddd": "x",    # non-int rejected
-    })
-    assert load_all_unconfirmed_landing_seen(_LEGACY_LANDING_DIR) == {
-        "aaa": 3, "bbb": 7,
-    }
-
-
-def test_load_all_unconfirmed_landing_seen_corrupt_file_is_empty(
-    mem_fs: dict[str, str],
-) -> None:
-    """A malformed JSON sidecar reads as the empty map, not a crash."""
-    mem_fs[_LANDING_SIDECAR_FILE] = "{not valid json"
-    assert load_all_unconfirmed_landing_seen(_LEGACY_LANDING_DIR) == {}
-
-
-def test_load_all_unconfirmed_landing_seen_absent_file_is_empty() -> None:
-    assert load_all_unconfirmed_landing_seen(Path("/fake/landing/none")) == {}
-
-
-def test_unconfirmed_landing_adapter_seeds_from_legacy_jsonl(
-    mem_fs: dict[str, str],
-) -> None:
-    """Enabling the flag seeds the store once from the legacy JSON sidecar.
-
-    The first ``prune_and_touch`` triggers the one-time seed; observing both
-    seeded SHAs preserves their legacy first-seen iterations rather than restamping
-    them at the current iteration.
-    """
-    mem_fs[_LANDING_SIDECAR_FILE] = json.dumps({"aaa": 2, "bbb": 4})
-    store = StateStore(":memory:")
-    adapter = SqliteUnconfirmedOwnLandingStore(
-        store, legacy_jsonl_dir=_LEGACY_LANDING_DIR,
-    )
-    assert adapter.prune_and_touch(["aaa", "bbb"], 10) == {"aaa": 2, "bbb": 4}
-    assert store.is_unconfirmed_landing_seeded() is True
-
-
-def test_unconfirmed_landing_adapter_durable_marker_blocks_reseed(
-    mem_fs: dict[str, str],
-) -> None:
-    """A durably-marked store is never re-seeded, even if empty with legacy present."""
-    mem_fs[_LANDING_SIDECAR_FILE] = json.dumps({"aaa": 2})
-    store = StateStore(":memory:")
-    store.seed_unconfirmed_landing_once({})  # empty seed stamps the marker
-    adapter = SqliteUnconfirmedOwnLandingStore(
-        store, legacy_jsonl_dir=_LEGACY_LANDING_DIR,
-    )
-    # The marker blocks the re-seed, so legacy {"aaa": 2} is not imported; a fresh
-    # touch stamps "aaa" at the current iteration instead of the legacy 2.
-    assert adapter.prune_and_touch(["aaa"], 8) == {"aaa": 8}
-    assert store.is_unconfirmed_landing_seeded() is True
-
-
-def test_unconfirmed_landing_adapter_no_seed_without_legacy_dir() -> None:
-    adapter = SqliteUnconfirmedOwnLandingStore(
-        StateStore(":memory:"), legacy_jsonl_dir=None,
-    )
-    assert adapter.prune_and_touch(["zzz"], 5) == {"zzz": 5}
-
-
-def test_unconfirmed_landing_adapter_no_seed_when_legacy_jsonl_absent() -> None:
-    adapter = SqliteUnconfirmedOwnLandingStore(
-        StateStore(":memory:"),
-        legacy_jsonl_dir=Path("/fake/landing/missing"),
-    )
-    assert adapter.prune_and_touch(["zzz"], 5) == {"zzz": 5}
-
-
 # ---------------------------------------------------------------------------
 # Orphaned-cure first-seen sidecar (proposal 106 Phase B Step 5)
 # ---------------------------------------------------------------------------
@@ -6475,21 +4888,6 @@ _LEGACY_CURE_DIR = Path("/fake/cure-store")
 _CURE_SIDECAR_FILE = str(
     _LEGACY_CURE_DIR / "orphaned_cure_first_seen.json",
 )
-
-
-def test_prune_and_touch_unconfirmed_landing_reads_inside_write_transaction() -> None:
-    """The load of the first-seen map runs inside the same write transaction as
-    the whole-table replace, so a row a concurrent writer inserts between them
-    cannot be silently erased."""
-    store = StateStore(":memory:")
-    store.prune_and_touch_unconfirmed_landing(["aaa"], 5)
-    observed = _record_select_in_transaction(store)
-
-    assert store.prune_and_touch_unconfirmed_landing(["aaa", "bbb"], 9) == {
-        "aaa": 5, "bbb": 9,
-    }
-    assert observed[0] is True
-    assert store._conn.in_transaction is False
 
 
 def test_orphaned_cure_store_prune_and_touch_round_trip() -> None:
@@ -7446,9 +5844,9 @@ def test_pr_ledger_json_and_sqlite_backends_are_object_parity(
     Drives ``observe_head`` → ``record_attempt`` (to the stuck latch) →
     ``grant_fresh_attempts`` → ``mark_escalated`` → ``prune`` → ``evict_settled``
     through a JSON-backed and a SQLite-backed ``PRLedger``, asserting ``get`` /
-    ``can_attempt`` / ``stuck_entries`` / ``parked_entries`` / ``known_branches``
-    agree after every step. The SQLite side uses ``StateStore(":memory:")``; only
-    the JSON side touches ``mem_fs``. A fixed ``now`` keeps the recorded
+    ``can_attempt`` / ``known_branches`` agree after every step. The SQLite
+    side uses ``StateStore(":memory:")``; only the JSON side touches
+    ``mem_fs``. A fixed ``now`` keeps the recorded
     timestamps identical across substrates.
     """
     json_ledger = PRLedger(
@@ -7465,8 +5863,6 @@ def test_pr_ledger_json_and_sqlite_backends_are_object_parity(
         for pr in (1, 2):
             assert json_ledger.get(pr) == sqlite_ledger.get(pr)
             assert json_ledger.can_attempt(pr) == sqlite_ledger.can_attempt(pr)
-        assert json_ledger.stuck_entries() == sqlite_ledger.stuck_entries()
-        assert json_ledger.parked_entries() == sqlite_ledger.parked_entries()
         assert json_ledger.known_branches() == sqlite_ledger.known_branches()
 
     for ledger in both:
@@ -7898,6 +6294,27 @@ def test_mutate_and_load_escalation_standdowns_round_trip() -> None:
     loaded = store.load_escalation_standdowns()
     assert set(loaded) == {1, 2}
     assert loaded[2]["serviced_comment_ids"] == [7]
+
+
+def test_parse_standdown_entry_ignores_refutation_releases() -> None:
+    """A persisted ``refutation_releases`` key is dropped on load (proposal 135).
+
+    The write-only projection was retired, so a legacy row still carrying it
+    hydrates cleanly without reproducing the field on the loaded record.
+    """
+    parsed = _parse_standdown_entry(
+        "5",
+        {
+            "head_sha": "abc",
+            "delivered_at": "2026-01-01T00:00:00+00:00",
+            "serviced_comment_ids": [],
+            "refutation_releases": 3,
+        },
+    )
+    assert parsed is not None
+    _, record = parsed
+    assert "refutation_releases" not in record
+    assert record["head_sha"] == "abc"
 
 
 def test_write_escalation_standdown_rows_is_whole_map_replace() -> None:

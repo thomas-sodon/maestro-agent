@@ -1,18 +1,17 @@
 """Regression guard for the packaging boundary in ``pyproject.toml``.
 
 Maestro's distribution is discovered with ``include = ["maestro*"]``, a pattern
-greedy enough to swallow the sibling source trees ``maestro_sdk/`` and
-``maestro_review/`` — both live at the repo root, both carry their own
-``pyproject.toml``, and both are installed separately. The single
-``exclude = ["maestro_review*", "maestro_sdk*"]`` line is the whole enforcement.
+greedy enough to swallow the sibling source tree ``maestro_sdk/`` — it lives
+at the repo root, carries its own ``pyproject.toml``, and is installed
+separately. The single ``exclude = ["maestro_sdk*"]`` line is the whole
+enforcement.
 
 Dropping it is silently catastrophic for ``maestro_sdk``: the repo-root
 directory holds no importable module (the real package is under
 ``maestro_sdk/src/maestro_sdk``), so setuptools maps it as a PEP 420 namespace
 rooted at an empty directory, shadowing the real package and turning
 ``import maestro_sdk.mcp_config`` into ``ModuleNotFoundError`` whenever the
-sibling is not installed first. ``maestro_review`` is merely absorbed into the
-wrong distribution. Neither failure reaches ruff, mypy, or pytest — it surfaces
+sibling is not installed first. The failure never reaches ruff, mypy, or pytest — it surfaces
 only on a fresh-environment install. These tests make that one-line invariant
 fail loud in CI.
 
@@ -23,8 +22,8 @@ or a differently-spelled but equivalent ``exclude`` pattern does not produce a
 false red.
 
 One deliberate exception to pure effect-testing: the *mechanism* is pinned too.
-CLAUDE.md states the invariant as "sibling ``maestro_sdk*``/``maestro_review*``
-are excluded from maestro's ``packages.find``", so the siblings must be kept out
+CLAUDE.md states the invariant as "sibling ``maestro_sdk*`` is excluded from
+maestro's ``packages.find``", so the siblings must be kept out
 by an ``exclude`` pattern rather than by a narrowed ``include``. A narrowed
 include would be equally correct at the distribution level but silently stops
 covering any future sibling, which is exactly the regression this guard exists
@@ -44,22 +43,21 @@ _PYPROJECT = _REPO_ROOT / "pyproject.toml"
 
 #: The sibling source trees that must stay out of maestro's distribution, each
 #: paired with a dotted submodule so a pattern that only matches the bare
-#: distribution name cannot pass. Pinned by name deliberately: a future third
-#: sibling is a decision that should update this tuple.
-_SIBLINGS = ("maestro_sdk", "maestro_review")
+#: distribution name cannot pass. Pinned by name deliberately: a future sibling
+#: is a decision that should update this tuple. (The in-tree reviewer that was a
+#: second sibling retired in favour of the external Answerable tool.)
+_SIBLINGS = ("maestro_sdk",)
 
 _SIBLING_MODULES = (
     "maestro_sdk",
     "maestro_sdk.mcp_config",
-    "maestro_review",
-    "maestro_review.review",
 )
 
 #: Maestro's own distribution, which the exclude patterns must *not* touch.
 _OWN_MODULES = ("maestro", "maestro.agent")
 
 _INVARIANT = (
-    "CLAUDE.md 'Packaging boundary' invariant: sibling maestro_sdk*/maestro_review* "
+    "CLAUDE.md 'Packaging boundary' invariant: sibling maestro_sdk* "
     "must stay excluded from maestro's packages.find, or a bare `pip install -e .` "
     "shadows the real maestro_sdk package with an empty namespace and turns "
     "`import maestro_sdk.mcp_config` into ModuleNotFoundError."

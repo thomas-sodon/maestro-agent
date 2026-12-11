@@ -124,12 +124,17 @@ submodule = "maestro_sdk.mcp_config"
 required_when = "always"
 provision = 'pip install -e "maestro_sdk/"'
 
+# ---- Pinned dev-extra distributions ----
+
+# The external Answerable reviewer: the [dev] extra installs it from a pinned
+# commit because the in-loop gate's wire-contract tests import it. Mirrors
+# maestro/gate_environment.py's _PINNED_DEV_DEPENDENCIES.
 [[entry]]
 kind = "distribution"
-name = "maestro_review"
-submodule = "maestro_review.review"
+name = "answerable"
+submodule = "answerable.review"
 required_when = "always"
-provision = 'pip install -e "maestro_review/"'
+provision = "pip install -e '.[dev]' (pins answerable to a commit)"
 
 # ---- Writable paths ----
 

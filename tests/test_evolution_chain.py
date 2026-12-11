@@ -28,9 +28,11 @@ from maestro.memory import (
 )
 from maestro.notifications.base import NullNotifier
 from maestro.plan_feedback import format_plan_ref
+from maestro.prompts.defaults import PLAN_SCOPE_REQUIREMENT
 from maestro.types import ACCEPTANCE_CRITERIA_MAX_ITEMS, PlanStatus
 from tests.conftest import MockQueryResult
 from tests.support.gap_fuel import GAP
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution import (
     _make,
     _make_engine,
@@ -58,7 +60,7 @@ async def test_propose_plan_chain_single_pr_returns_lone_plan(
         "files_affected": ["maestro/foo.py"],
         "expected_impact": "Forward",
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         result = await e.propose_plan_chain("some reflection")
 
@@ -83,7 +85,7 @@ async def test_propose_plan_chain_skips_pinned_fields_when_gap_pinned(
         "acceptance_criteria": ["x"], "files_affected": ["maestro/foo.py"],
         "expected_impact": "e",
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan_chain("Close this gap", gap_pinned=pinned)
     prompt = mock_q.call_args.kwargs["prompt"]
@@ -138,7 +140,7 @@ async def test_propose_plan_chain_multi_pr_returns_proposal_and_slices(
             },
         ],
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=chain_json)
         result = await e.propose_plan_chain("some reflection")
 
@@ -156,6 +158,32 @@ async def test_propose_plan_chain_multi_pr_returns_proposal_and_slices(
     assert slices[1].status == "sliced"
     assert slices[2].status == "sliced"
     assert slices[0].title == "Slice one"
+
+
+@pytest.mark.asyncio
+async def test_propose_plan_chain_still_filters_vacuous_slice_criteria(
+    mem_fs: dict[str, str],
+) -> None:
+    """The legacy chain path keeps the vacuity filter the mint path skips."""
+    e = _make_engine(mem_fs)
+    vacuous = ["every caller of fan_out omits the untrusted_input keyword"]
+    slice_spec = {
+        "title": "Slice", "rationale": "r",
+        "proposed_changes": ["Edit maestro/a.py; verify with a test"],
+        "acceptance_criteria": vacuous, "files_affected": ["maestro/a.py"],
+        "expected_impact": "1",
+    }
+    chain_json = json.dumps({
+        "multi_pr": True, "proposal_title": "T", "proposal_goal": "G",
+        "slices": [slice_spec, {**slice_spec, "title": "Slice two"}],
+    })
+    with patch_evolution_calls() as mock_q:
+        mock_q.return_value = MockQueryResult(response=chain_json)
+        result = await e.propose_plan_chain("some reflection")
+
+    assert isinstance(result, tuple)
+    _, slices = result
+    assert [s.acceptance_criteria for s in slices] == [[], []]
 
 
 @pytest.mark.asyncio
@@ -181,7 +209,7 @@ async def test_propose_plan_chain_fewer_than_two_slices_collapses(
             },
         ],
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=chain_json)
         result = await e.propose_plan_chain("some reflection")
 
@@ -327,7 +355,7 @@ async def test_submit_proposal_chain_refused_head_leaves_no_orphan(
 async def test_propose_plan_chain_uses_session_path(
     mem_fs: dict[str, str],
 ) -> None:
-    """With a session, propose_plan_chain routes through query_on_session."""
+    """A passed session is ignored: propose_plan_chain runs single-use."""
     e = _make_engine(mem_fs)
     plan_json = json.dumps({
         "multi_pr": False,
@@ -335,15 +363,17 @@ async def test_propose_plan_chain_uses_session_path(
         "rationale": "r",
         "proposed_changes": ["Edit maestro/x.py; verify with a test"],
     })
-    with patch(
-        "maestro.evolution.query_on_session", new_callable=AsyncMock,
-    ) as mock_qs:
-        mock_qs.return_value = MockQueryResult(response=plan_json)
-        result = await e.propose_plan_chain("reflection", session=MagicMock())
+    passed = MagicMock()
+    with patch_evolution_calls(
+        AsyncMock(return_value=MockQueryResult(response=plan_json)),
+    ) as mock_q:
+        result = await e.propose_plan_chain("reflection", session=passed)
 
     assert isinstance(result, EvolutionPlan)
     assert result.title == "Session single"
-    mock_qs.assert_called_once()
+    mock_q.assert_called_once()
+    assert mock_q.call_args.kwargs["options"].caller == "propose_plan_chain"
+    assert passed.mock_calls == []
 
 
 @pytest.mark.asyncio
@@ -357,7 +387,7 @@ async def test_propose_plan_chain_single_pr_missing_changes_uses_response(
         "title": "No changes given",
         "rationale": "r",
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         result = await e.propose_plan_chain("reflection")
 
@@ -384,7 +414,7 @@ async def test_propose_plan_chain_slice_missing_changes_uses_placeholder(
             },
         ],
     })
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=chain_json)
         result = await e.propose_plan_chain("reflection")
 
@@ -399,7 +429,7 @@ async def test_propose_plan_chain_invalid_json_raises_parse_error(
 ) -> None:
     """A non-JSON response raises ProposalParseError (mirrors propose_plan)."""
     e = _make_engine(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="plain text no braces")
         with pytest.raises(ProposalParseError):
             await e.propose_plan_chain("reflection")
@@ -411,7 +441,7 @@ async def test_propose_plan_chain_non_dict_response_wraps(
 ) -> None:
     """A JSON list (non-dict) response is wrapped and collapses to a lone plan."""
     e = _make_engine(mem_fs)
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=json.dumps(["a", "b"]))
         result = await e.propose_plan_chain("reflection")
 
@@ -466,7 +496,7 @@ async def test_submit_proposal_chain_idempotent_retry(
 
 @pytest.mark.asyncio
 async def test_propose_plan_passes_json_complete(mem_fs: dict[str, str]) -> None:
-    """propose_plan wires json_complete through both paths."""
+    """propose_plan wires json_complete, with or without a passed session."""
     from unittest.mock import MagicMock
 
     from maestro.sdk import json_complete
@@ -478,16 +508,17 @@ async def test_propose_plan_passes_json_complete(mem_fs: dict[str, str]) -> None
         "files_affected": [], "expected_impact": "x",
     })
 
-    with patch("maestro.evolution.query", AsyncMock(return_value=MockQueryResult(response=plan_json))) as mock_q:
+    with patch_evolution_calls(AsyncMock(return_value=MockQueryResult(response=plan_json))) as mock_q:
         await e.propose_plan(gap=GAP)
     assert mock_q.call_args.kwargs.get("complete_on") is json_complete
 
-    with patch(
-        "maestro.evolution.query_on_session",
+    passed = MagicMock()
+    with patch_evolution_calls(
         AsyncMock(return_value=MockQueryResult(response=plan_json)),
-    ) as mock_qos:
-        await e.propose_plan(gap=GAP, session=MagicMock())
-    assert mock_qos.call_args.kwargs.get("complete_on") is json_complete
+    ) as mock_single:
+        await e.propose_plan(gap=GAP, session=passed)
+    assert mock_single.call_args.kwargs.get("complete_on") is json_complete
+    assert passed.mock_calls == []
 
 
 @pytest.mark.asyncio
@@ -514,7 +545,7 @@ async def test_propose_plan_passes_through_valid_source_task_id(
         "source_task_id": "kept",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -536,7 +567,7 @@ async def test_propose_plan(mem_fs: dict[str, str]) -> None:
         "issue_number": 7,
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -545,12 +576,11 @@ async def test_propose_plan(mem_fs: dict[str, str]) -> None:
     assert plan.category == "maintenance"
     assert plan.priority == "resilience"
     assert plan.issue_number == GAP.issue.number
-    assert plan.problem_ref is None
     assert plan.status == "pending_review"
     assert len(plan.proposed_changes) == 1
     mock_q.assert_called_once()
     options = mock_q.call_args.kwargs["options"]
-    assert options.effort == "high"
+    assert options.effort == "medium"
     prompt = mock_q.call_args.kwargs.get("prompt", mock_q.call_args[1].get("prompt", ""))
     assert prompt.startswith("Close this capability gap:")
     assert f"Gap issue #{GAP.issue.number}" in prompt
@@ -568,7 +598,7 @@ async def test_propose_plan_bad_json_raises(mem_fs: dict[str, str]) -> None:
 
     e, _m, _c, _j = _make(mem_fs)
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response="Not JSON response")
         with pytest.raises(ProposalParseError):
             await e.propose_plan(gap=GAP)
@@ -581,7 +611,7 @@ async def test_propose_plan_bad_json_logs_warning(mem_fs: dict[str, str]) -> Non
 
     e, _m, _c, _j = _make(mem_fs)
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
          patch("maestro.evolution.logger") as mock_logger:
         mock_q.return_value = MockQueryResult(response="Not JSON at all")
         with pytest.raises(ProposalParseError):
@@ -600,7 +630,7 @@ async def test_propose_plan_list_response_logs_warning(mem_fs: dict[str, str]) -
     # parse_json on a JSON array returns a list, not a dict
     list_response = json.dumps([{"proposed_changes": ["do something"]}])
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
          patch("maestro.evolution.logger") as mock_logger:
         mock_q.return_value = MockQueryResult(response=list_response)
         plan = await e.propose_plan(gap=GAP)
@@ -627,7 +657,7 @@ async def test_propose_plan_null_proposed_changes(mem_fs: dict[str, str]) -> Non
         "files_affected": [], "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -646,7 +676,7 @@ async def test_propose_plan_null_files_affected(mem_fs: dict[str, str]) -> None:
         "files_affected": None, "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -680,7 +710,7 @@ async def test_propose_plan_invalid_priority_falls_back(mem_fs: dict[str, str]) 
         "files_affected": [], "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -698,7 +728,7 @@ async def test_propose_plan_unhashable_priority_falls_back(mem_fs: dict[str, str
         "files_affected": [], "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -755,7 +785,7 @@ async def test_propose_plan_chain_unhashable_enums_fall_back(
         ],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=chain_json)
         result = await e.propose_plan_chain("some reflection")
 
@@ -779,7 +809,7 @@ async def test_propose_plan_string_proposed_changes_wrapped_in_list(
         "files_affected": [], "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -803,7 +833,7 @@ async def test_propose_plan_populates_acceptance_criteria(
         ],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -825,7 +855,7 @@ async def test_propose_plan_acceptance_criteria_default_empty(
         "files_affected": [], "expected_impact": "",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -849,7 +879,7 @@ async def test_propose_plan_acceptance_criteria_truncated_to_cap(
         "acceptance_criteria": criteria,
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -877,7 +907,7 @@ async def test_propose_plan_acceptance_criteria_drops_non_strings(
         ],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -901,7 +931,7 @@ async def test_propose_plan_acceptance_criteria_per_item_capped(
         "acceptance_criteria": [huge],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -922,7 +952,7 @@ async def test_propose_plan_acceptance_criteria_non_list_falls_back(
         "acceptance_criteria": "single string",
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         plan = await e.propose_plan(gap=GAP)
 
@@ -944,7 +974,7 @@ async def test_propose_plan_prompt_documents_acceptance_criteria(
         "acceptance_criteria": ["x"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan(gap=GAP)
 
@@ -968,7 +998,7 @@ async def test_propose_plan_schema_requires_acceptance_criteria(
         "acceptance_criteria": ["x"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan(gap=GAP)
 
@@ -999,17 +1029,40 @@ async def test_propose_plan_prompt_includes_verification_language_requirement(
         "acceptance_criteria": ["x"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan(gap=GAP)
 
     prompt = mock_q.call_args.kwargs["prompt"]
-    # The prompt must mention the plan-scope gate requirement
-    assert "PLAN-SCOPE REQUIREMENT" in prompt
-    # It must list the verification verbs the gate recognises, as the canonical phrase
-    assert "test, verify, check, validate, or confirm" in prompt
-    # It must give specific guidance for documentation entries
-    assert "Verify the updated section" in prompt
+    # The shared block (its phrases pinned in test_prompts.py) is interpolated whole
+    assert PLAN_SCOPE_REQUIREMENT in prompt
+
+
+@pytest.mark.asyncio
+async def test_propose_plan_chain_prompt_includes_plan_scope_requirement(
+    mem_fs: dict[str, str],
+) -> None:
+    """The intent planner carries the same shared plan-scope block."""
+    e = _make_engine(mem_fs)
+    plan_json = json.dumps({
+        "multi_pr": False, "title": "T", "category": "capability",
+        "priority": "capability", "rationale": "r",
+        "proposed_changes": ["Edit maestro/foo.py and verify with a test"],
+        "acceptance_criteria": ["x"], "files_affected": ["maestro/foo.py"],
+        "expected_impact": "e",
+    })
+    with patch_evolution_calls() as mock_q:
+        mock_q.return_value = MockQueryResult(response=plan_json)
+        await e.propose_plan_chain("some reflection")
+    assert PLAN_SCOPE_REQUIREMENT in mock_q.call_args.kwargs["prompt"]
+
+
+def test_plan_scope_requirement_has_one_owner() -> None:
+    """evolution.py interpolates the shared block instead of inlining it."""
+    source = (
+        Path(__file__).resolve().parent.parent / "maestro" / "evolution.py"
+    ).read_text(encoding="utf-8")
+    assert source.count("PLAN-SCOPE REQUIREMENT:") == 0
 
 
 async def _grab_propose_plan_prompt(
@@ -1024,7 +1077,7 @@ async def _grab_propose_plan_prompt(
         "acceptance_criteria": ["x"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan(gap=GAP)
 
@@ -1067,7 +1120,7 @@ async def test_propose_plan_prompt_includes_minimalism_instruction(
         "acceptance_criteria": ["x"],
     })
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=plan_json)
         await e.propose_plan(gap=GAP)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -17,6 +17,7 @@ from maestro.memory import EvolutionPlan, Memory
 from maestro.notifications.base import NullNotifier
 from tests.conftest import MockQueryResult
 from tests.support.gap_fuel import GAP, make_fuel
+from tests.support.single_use import patch_evolution_calls
 from tests.test_evolution_impl import _approved_plan
 from tests.test_evolution_impl import _make as _make_impl
 
@@ -27,7 +28,7 @@ _REPLY = json.dumps({
     "rationale": "ruff fails on main", "proposed_changes": ["Fix lint; test it"],
     "acceptance_criteria": ["ruff check passes on maestro/ with zero errors"],
     "files_affected": ["maestro/agent.py"], "expected_impact": "green main",
-    "issue_number": 999, "problem_ref": "audit:x",
+    "issue_number": 999,
 })
 
 
@@ -54,7 +55,7 @@ def _plan(plan_id: str, status: str, **over: object) -> EvolutionPlan:
 
 
 async def _propose(e: EvolutionEngine) -> tuple[EvolutionPlan, str]:
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q:
+    with patch_evolution_calls() as mock_q:
         mock_q.return_value = MockQueryResult(response=_REPLY)
         plan = await e.propose_plan(gap=GAP)
     return plan, str(mock_q.call_args.kwargs["prompt"])
@@ -62,13 +63,12 @@ async def _propose(e: EvolutionEngine) -> tuple[EvolutionPlan, str]:
 
 @pytest.mark.asyncio
 async def test_gap_plan_is_pinned_to_its_issue(mem_fs: dict[str, str]) -> None:
-    """A10: issue and category come from the gap; no problem_ref."""
+    """A10: issue and category come from the gap."""
     e, _m = _engine(mem_fs)
     plan, prompt = await _propose(e)
     assert prompt.startswith("Close this capability gap:\nGap issue #42")
     assert plan.issue_number == 42
     assert plan.category == "maintenance"
-    assert plan.problem_ref is None
     assert '"issue_number"' not in prompt
     assert '"category"' not in prompt
 

@@ -15,22 +15,17 @@ import pytest
 
 from maestro import call_policy, tool_surface
 from maestro import executor as executor_mod
-from maestro import sdk as sdk_mod
 from maestro.cli import cmd_tool_surface_audit
 from maestro.config import Config
 from maestro.providers.cli_paced import _tool_policy_flags
 from maestro.sdk import QueryOptions, _build_sdk_options
 from maestro.tool_gating import make_task_tool_hooks
 from maestro.tool_surface import (
-    REFLECTION_READ_ONLY,
     REPO_MUTATING,
-    RUNTIME_GROUNDED_SURFACES,
     TASK_TOOL_BUILTINS,
     TOOL_FREE,
     TREE_READ_ONLY,
-    ToolSurface,
     declared_builtins,
-    declared_mcp_servers,
     deny_ungated_shell,
     effective_surface,
     measure_tool_surface_drift,
@@ -78,22 +73,13 @@ class TestDeclaredBuiltins:
     def test_formerly_undeclared_registry_caller_is_tool_free(self) -> None:
         assert declared_builtins("respond_to_messages") == frozenset()
 
-    def test_grounded_surface_caller_declares_ungrounded(self) -> None:
-        assert declared_builtins("introspect") == frozenset()
 
     def test_unregistered_caller(self) -> None:
         assert declared_builtins("not_a_caller") is None
 
 
 class TestEffectiveSurface:
-    def test_reflection_ungrounded_is_tool_free(self) -> None:
-        assert effective_surface("introspect", grounded=False) is TOOL_FREE
 
-    def test_reflection_grounded_is_itself(self) -> None:
-        assert (
-            effective_surface("introspect", grounded=True)
-            is REFLECTION_READ_ONLY
-        )
 
     @pytest.mark.parametrize("grounded", [False, True])
     def test_repo_mutating_is_identity(self, grounded: bool) -> None:
@@ -112,11 +98,6 @@ class TestEffectiveSurface:
         with pytest.raises(KeyError):
             effective_surface("not_a_caller", grounded=False)
 
-    def test_runtime_grounded_set(self) -> None:
-        assert (
-            frozenset({REFLECTION_READ_ONLY, TREE_READ_ONLY})
-            == RUNTIME_GROUNDED_SURFACES
-        )
 
     def test_tree_read_only_is_only_the_tree_server(self) -> None:
         from maestro.tree_retrieval import TREE_SERVER_NAME
@@ -270,17 +251,10 @@ class TestAdvertisedServers:
         (drift,) = report.callers
         assert drift.mcp_servers_advertised_undeclared == frozenset()
 
-    def test_grounded_introspect_admits_journal(self) -> None:
-        report = measure_tool_surface_drift([
-            _rec("introspect", servers=["journal"]),
-        ])
-        (drift,) = report.callers
-        assert drift.mcp_servers_advertised_undeclared == frozenset()
-        assert drift.has_drift is False
 
     def test_none_field_counts_unknown(self) -> None:
         report = measure_tool_surface_drift([
-            _rec("introspect"), _rec("introspect", servers=[]),
+            _rec("propose_plan"), _rec("propose_plan", servers=[]),
         ])
         (drift,) = report.callers
         assert drift.mcp_servers_advertised_unknown == 1
@@ -313,12 +287,6 @@ class TestAdvertisedServers:
             {"journal", "tree"},
         )
 
-    def test_declared_mcp_servers(self) -> None:
-        assert declared_mcp_servers("not_a_caller") is None
-        assert declared_mcp_servers("rejection_classifier") == frozenset()
-        assert declared_mcp_servers("introspect") == (
-            REFLECTION_READ_ONLY.mcp_servers
-        )
 
     def test_payload_and_render(self) -> None:
         report = measure_tool_surface_drift([
@@ -331,25 +299,6 @@ class TestAdvertisedServers:
         assert (
             "advertised-undeclared servers: serena (1 advertised-unknown)"
             in text
-        )
-
-    def test_seeded_fault_emptying_reflection_servers_reports_journal(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        records = [_rec("introspect", servers=["journal"])]
-        baseline = measure_tool_surface_drift(records)
-        patched = dict(call_policy.CALL_POLICIES)
-        patched["introspect"] = replace(
-            patched["introspect"],
-            surface=ToolSurface(frozenset(), frozenset(), external_mcp=False),
-        )
-        monkeypatch.setattr(
-            call_policy, "CALL_POLICIES", MappingProxyType(patched),
-        )
-        seeded = measure_tool_surface_drift(records)
-        assert baseline.callers[0].mcp_servers_advertised_undeclared == frozenset()
-        assert seeded.callers[0].mcp_servers_advertised_undeclared == frozenset(
-            {"journal"},
         )
 
 
@@ -643,12 +592,6 @@ class TestSurfaceVocabulary:
         assert resolved.disallowed_tools == cfg.external_mcp_disallowed_tools()
         assert "serena" in resolved.mcp_server_names
 
-    def test_reflection_ignores_external_servers(self) -> None:
-        resolved = tool_surface.resolve_tool_options(
-            tool_surface.REFLECTION_READ_ONLY, _surface_config(serena=True),
-        )
-        assert "serena" not in resolved.mcp_server_names
-        assert resolved.disallowed_tools is None
 
     def test_admits_builtin_names(self) -> None:
         cfg = _surface_config()
@@ -658,14 +601,6 @@ class TestSurfaceVocabulary:
         )
         assert not tool_surface.admits_tool_name(tool_surface.TOOL_FREE, "Read", cfg)
 
-    def test_admits_mcp_names_by_server(self) -> None:
-        cfg = _surface_config()
-        assert tool_surface.admits_tool_name(
-            tool_surface.REFLECTION_READ_ONLY, "mcp__journal__read_journal", cfg,
-        )
-        assert not tool_surface.admits_tool_name(
-            tool_surface.REFLECTION_READ_ONLY, "mcp__messaging__send", cfg,
-        )
 
     def test_denied_serena_tool_refused(self) -> None:
         cfg = _surface_config(serena=True)
@@ -728,7 +663,7 @@ def test_derived_phase_sets_golden() -> None:
         "implementation", "run_task",
     }
     assert tool_surface.mcp_attaching_phases(grounded=True) == {
-        "implementation", "run_task", "contemplation", "evolution",
+        "implementation", "run_task", "evolution",
     }
     assert tool_surface.external_mcp_phases(grounded=False) == {"implementation", "run_task"}
     assert tool_surface.external_mcp_phases(grounded=True) == {"implementation", "run_task"}
@@ -740,12 +675,16 @@ def test_derived_phase_sets_golden() -> None:
 def test_seeded_registry_moves_action_gated_phases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The live ``rejection`` phase is tool-free, so it starts outside the
+    # action-gated set; seeding its session row with a mutating surface must
+    # move it in, proving the set is derived from the registry.
+    assert "rejection" not in tool_surface.action_gated_phases()
     patched = dict(call_policy.CALL_POLICIES)
-    patched["contemplation_session"] = replace(
-        patched["contemplation_session"], surface=tool_surface.REPO_MUTATING,
+    patched["rejection_session"] = replace(
+        patched["rejection_session"], surface=tool_surface.REPO_MUTATING,
     )
     monkeypatch.setattr(call_policy, "CALL_POLICIES", MappingProxyType(patched))
-    assert "contemplation" in tool_surface.action_gated_phases()
+    assert "rejection" in tool_surface.action_gated_phases()
 
 
 def _call_site_disagreements(tree: ast.AST) -> list[tuple[int, str, str]]:
@@ -852,10 +791,7 @@ class TestUngatedShellDenial:
     def test_owner_is_shell_capable_minus_gate_matched(self) -> None:
         assert ungated_shell_builtins() == frozenset({"Monitor"})
 
-    def test_gated_session_denies_ungated_shell_builtins(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setattr(sdk_mod, "_enforced_tool_surface_config", None)
+    def test_gated_session_denies_ungated_shell_builtins(self) -> None:
         sdk_opts, _ = _build_sdk_options(self._implement_options(None), None)
         assert "Monitor" in sdk_opts["disallowed_tools"]
         assert "Agent" in sdk_opts["disallowed_tools"]
@@ -935,6 +871,5 @@ def _research_surface_callers(
         for caller, policy in policies.items()
         if policy.surface.builtins & tool_surface.WEB_BUILTINS
     )
-
 
 

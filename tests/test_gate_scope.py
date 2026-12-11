@@ -155,7 +155,7 @@ def test_changed_test_file_contributes_nothing() -> None:
 def test_changed_file_outside_source_path_contributes_nothing() -> None:
     """A file in a sibling package is out of scope for this gate's atoms."""
     sources = {"tests/test_memory.py": "from maestro import memory\n"}
-    assert _select(["maestro_review/runner.py"], sources) == ()
+    assert _select(["maestro_sdk/src/maestro_sdk/runner.py"], sources) == ()
 
 
 def test_in_scope_change_selecting_nothing_still_yields_the_sentinel() -> None:

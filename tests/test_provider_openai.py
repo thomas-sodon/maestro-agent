@@ -129,6 +129,7 @@ class TestProtocol:
         assert caps.structured_output is True
         assert caps.usage_metering is True
         assert caps.streaming is False
+        assert caps.setting_sources is False
 
 
 class TestBuildRequest:

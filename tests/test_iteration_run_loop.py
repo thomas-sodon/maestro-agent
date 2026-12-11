@@ -31,7 +31,6 @@ async def test_run_loop_crashes_on_contribution_check_failure_duplicate(make_age
     agent.contributions.check_for_contributions = MagicMock(  # type: ignore[method-assign]
         side_effect=RuntimeError("git broken"),
     )
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -39,7 +38,6 @@ async def test_run_loop_crashes_on_contribution_check_failure_duplicate(make_age
     with pytest.raises(RuntimeError, match="git broken"):
         await agent.run_loop(interval=0, max_iters=2, task_every=0, evolve_every=999)
 
-    assert agent.contemplate.call_count == 0  # type: ignore[attr-defined]
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
 
@@ -61,19 +59,16 @@ async def test_run_loop_shutdown_event_set_after_task_breaks_loop(make_agent) ->
         contemplate_count[0] += 1
         return "ok"
 
-    agent.contemplate = _contemplate_and_count  # type: ignore[method-assign]
+    agent._process_messages = _contemplate_and_count  # type: ignore[method-assign]
 
     from maestro.task_queue import QueuedTask
 
-    # generate_task enqueues a task; after run(), we set the shutdown event
+    # A legacy queue head is drained; after run(), we set the shutdown event
     async def _run_and_shutdown(task: str, **kwargs):  # type: ignore[no-untyped-def]
         agent._ensure_shutdown_event().set()
         return MagicMock()
 
-    async def _fake_generate(session=None):  # type: ignore[no-untyped-def]
-        agent.task_queue.save([QueuedTask(task_id="q", goal="Do a thing")])
-
-    agent.generate_task = AsyncMock(side_effect=_fake_generate)  # type: ignore[method-assign]
+    agent.task_queue.save([QueuedTask(task_id="q", goal="Do a thing")])
     agent.run = _run_and_shutdown  # type: ignore[method-assign]
 
     # max_iters=5 but shutdown fires after first task -> should stop at iter 1
@@ -90,7 +85,6 @@ async def test_run_loop_crashes_on_evolve_exception(make_agent) -> None:  # type
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -106,7 +100,6 @@ async def test_run_loop_crashes_on_evolve_exception(make_agent) -> None:  # type
     with pytest.raises(RuntimeError, match="evolve exploded"):
         await agent.run_loop(interval=0, max_iters=3, task_every=0, evolve_every=1)
 
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     assert evolve_call_count[0] == 1
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
@@ -135,7 +128,6 @@ async def test_run_loop_crashes_loudly_on_internal_sdk_cancel_in_evolve(make_age
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -154,7 +146,10 @@ async def test_run_loop_crashes_loudly_on_internal_sdk_cancel_in_evolve(make_age
 
         with patch("maestro.sdk._query", side_effect=gen), \
              patch("asyncio.sleep", new_callable=AsyncMock):
-            await sdk_mod.query(prompt="reflect")
+            await sdk_mod.query(
+                prompt="reflect",
+                options=sdk_mod.QueryOptions(caller="rejection_classifier"),
+            )
 
     stub_evolve_phase(agent, _evolve_with_internal_cancel)
 
@@ -180,7 +175,6 @@ async def test_run_loop_shutdown_event_after_evolve_breaks_loop(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
@@ -192,7 +186,6 @@ async def test_run_loop_shutdown_event_after_evolve_breaks_loop(make_agent) -> N
     # max_iters=5 but shutdown fires after first evolve -> should stop at iter 1
     await agent.run_loop(interval=0, max_iters=5, task_every=0, evolve_every=1)
 
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -203,7 +196,6 @@ async def test_run_loop_crashes_on_dream_failure(make_agent) -> None:  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -217,7 +209,6 @@ async def test_run_loop_crashes_on_dream_failure(make_agent) -> None:  # type: i
             interval=0, max_iters=3, task_every=0, evolve_every=999, dream_every=1,
         )
 
-    assert agent.contemplate.call_count == 1  # type: ignore[attr-defined]
     assert refresh.call_count == 1
     agent.shutdown.assert_called_once_with(crashed=True)  # type: ignore[attr-defined]
 
@@ -231,7 +222,6 @@ async def test_run_loop_invokes_archive_after_dream(make_agent) -> None:  # type
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -256,7 +246,6 @@ async def test_run_loop_swallows_archive_failure(make_agent) -> None:  # type: i
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -292,7 +281,6 @@ async def test_run_loop_sends_startup_notification(make_agent) -> None:  # type:
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -320,10 +308,10 @@ async def test_run_loop_round_trips_startup_and_shutdown_notifications(make_agen
     shutdown. The lone ``"Maestro loop stopped."`` notification can therefore
     only originate from the loop's exit path, so asserting exactly one stop
     fails if ``run_loop`` ever stops calling ``shutdown()`` on exit (zero
-    stops). Per-iteration HTML status updates also call ``notifier.notify``,
-    so the assertions filter by message content rather than the total call
-    count. The duplicate-send guard (#189) is pinned separately, on the
-    notification surface, by
+    stops). Other loop notifications also call ``notifier.notify``, so the
+    assertions filter by message content rather than the total call count.
+    The duplicate-send guard (#189) is pinned separately, on the notification
+    surface, by
     ``test_run_loop_shutdown_guard_collapses_duplicate_stop_notifications``.
     """
     agent = make_agent()
@@ -331,7 +319,6 @@ async def test_run_loop_round_trips_startup_and_shutdown_notifications(make_agen
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     # shutdown() is deliberately left unmocked so the real stop notification
@@ -385,7 +372,7 @@ async def test_run_loop_shutdown_guard_collapses_duplicate_stop_notifications(ma
         agent._ensure_shutdown_event().set()
         return "reflection"
 
-    agent.contemplate = contemplate_then_shutdown  # type: ignore[method-assign]
+    agent._process_messages = contemplate_then_shutdown  # type: ignore[method-assign]
 
     await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
 
@@ -411,7 +398,6 @@ async def test_run_loop_propagates_startup_notification_failure(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -423,7 +409,6 @@ async def test_run_loop_propagates_startup_notification_failure(make_agent) -> N
             interval=0, max_iters=1, task_every=0, evolve_every=999,
         )
 
-    agent.contemplate.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1000,7 +985,7 @@ async def test_run_loop_unhandled_exception_defers_last_shutdown(  # type: ignor
             "Cancelled via cancel scope 0xbaad; reason: deadline exceeded",
         )
 
-    agent.contemplate = _exploding_contemplate  # type: ignore[method-assign]
+    agent._process_messages = _exploding_contemplate  # type: ignore[method-assign]
 
     with patch.object(agent.evolution, "ensure_main_branch"), \
          pytest.raises(asyncio.CancelledError):
@@ -1054,8 +1039,6 @@ async def test_run_loop_starts_telegram_polling(make_agent) -> None:  # type: ig
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock()
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1064,7 +1047,6 @@ async def test_run_loop_starts_telegram_polling(make_agent) -> None:  # type: ig
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1086,8 +1068,6 @@ async def test_run_loop_polling_teardown_propagates_system_exit(make_agent) -> N
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock()
     mock_notifier.stop_approval_polling = AsyncMock(side_effect=SystemExit())
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1096,7 +1076,6 @@ async def test_run_loop_polling_teardown_propagates_system_exit(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1128,8 +1107,6 @@ async def test_run_loop_polling_teardown_swallows_runtime_error(make_agent) -> N
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock()
     mock_notifier.stop_approval_polling = AsyncMock(side_effect=RuntimeError("boom"))
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1138,7 +1115,6 @@ async def test_run_loop_polling_teardown_swallows_runtime_error(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1172,8 +1148,6 @@ async def test_run_loop_telegram_approve_callback_updates_status(make_agent) -> 
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1189,7 +1163,6 @@ async def test_run_loop_telegram_approve_callback_updates_status(make_agent) -> 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1223,8 +1196,6 @@ async def test_run_loop_telegram_reject_callback_updates_status(make_agent) -> N
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1240,7 +1211,6 @@ async def test_run_loop_telegram_reject_callback_updates_status(make_agent) -> N
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1272,8 +1242,6 @@ def _make_telegram_loop_agent(make_agent) -> tuple[object, dict[str, object]]:  
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1282,7 +1250,6 @@ def _make_telegram_loop_agent(make_agent) -> tuple[object, dict[str, object]]:  
     agent._install_signal_handlers = MagicMock()
     agent._write_pid_file = MagicMock()
     agent.contributions.check_for_contributions = MagicMock()
-    agent.contemplate = AsyncMock(return_value="reflection")
     agent._implement_approved_plans = AsyncMock()
     agent.evolve = AsyncMock()
     agent.shutdown = AsyncMock()
@@ -1429,8 +1396,6 @@ async def test_run_loop_telegram_message_callback(make_agent) -> None:  # type: 
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1439,7 +1404,6 @@ async def test_run_loop_telegram_message_callback(make_agent) -> None:  # type: 
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1478,7 +1442,6 @@ async def test_run_loop_tolerates_telegram_start_failure(make_agent) -> None:  #
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1501,7 +1464,6 @@ async def test_run_loop_process_rejected_plans_in_loop(make_agent) -> None:  # t
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1548,8 +1510,6 @@ async def test_telegram_approve_bypasses_status_guard(make_agent) -> None:  # ty
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1571,7 +1531,6 @@ async def test_telegram_approve_bypasses_status_guard(make_agent) -> None:  # ty
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1580,8 +1539,7 @@ async def test_telegram_approve_bypasses_status_guard(make_agent) -> None:  # ty
 
     on_approve = captured_callbacks["on_approve"]
 
-    with pytest.raises(ValueError, match="not in pending_review"):
-        await on_approve("ptg_stale")
+    assert await on_approve("ptg_stale") == "ignored"
 
     retrieved = agent.memory.get_plan("ptg_stale")
     assert retrieved is not None
@@ -1606,8 +1564,6 @@ async def test_telegram_approve_returns_ignored_for_nonexistent_plan(make_agent)
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1616,7 +1572,6 @@ async def test_telegram_approve_returns_ignored_for_nonexistent_plan(make_agent)
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1649,8 +1604,6 @@ async def test_on_approve_returns_ignored_when_update_plan_status_fails(make_age
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1672,7 +1625,6 @@ async def test_on_approve_returns_ignored_when_update_plan_status_fails(make_age
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1707,8 +1659,6 @@ async def test_on_reject_returns_ignored_when_update_plan_status_fails(make_agen
     mock_notifier.notify = AsyncMock()
     mock_notifier.start_approval_polling = AsyncMock(side_effect=fake_start_polling)
     mock_notifier.stop_approval_polling = AsyncMock()
-    mock_notifier.start_message_polling = AsyncMock()
-    mock_notifier.stop_message_polling = AsyncMock()
     mock_notifier.resolve_plan = AsyncMock()
     mock_notifier.__class__ = TelegramNotifier
     mock_notifier.poll_failure = None
@@ -1730,7 +1680,6 @@ async def test_on_reject_returns_ignored_when_update_plan_status_fails(make_agen
     agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
     agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
     agent.contributions.check_for_contributions = MagicMock()  # type: ignore[method-assign]
-    agent.contemplate = AsyncMock(return_value="reflection")  # type: ignore[method-assign]
     agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
     agent.evolve = AsyncMock()  # type: ignore[method-assign]
     agent.shutdown = AsyncMock()  # type: ignore[method-assign]
@@ -1774,16 +1723,161 @@ async def test_run_planner_exception_propagates(make_agent) -> None:  # type: ig
 
 
 @pytest.mark.asyncio
-async def test_contemplate_journal_write_failure(make_agent) -> None:  # type: ignore[no-untyped-def]
-    """contemplate() continues even if journal.write_thought raises (lines 405-406)."""
+async def test_run_loop_registers_and_clears_heartbeat_sink(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """run_loop registers agent._write_heartbeat as the SDK heartbeat sink and
+    clears it on exit, including when a phase raises."""
+    import maestro.sdk as sdk_mod
+
     agent = make_agent()
+    agent._install_signal_handlers = MagicMock()  # type: ignore[method-assign]
+    agent._write_pid_file = MagicMock()  # type: ignore[method-assign]
+    seen: list[Any] = []
 
-    from maestro.consciousness import SelfModel as _SelfModel
+    def boom(*args: Any, **kwargs: Any) -> None:
+        seen.append(sdk_mod._heartbeat_sink)
+        raise RuntimeError("phase broke")
 
-    with patch.object(agent.consciousness, "introspect", new_callable=AsyncMock,
-                      return_value="deep thought"), patch.object(agent.journal, "write_thought",
-                      side_effect=RuntimeError("disk full")), patch.object(agent.consciousness, "update_self_model",
-                      AsyncMock(return_value=_SelfModel())):
-        result = await agent.contemplate()
+    agent.contributions.check_for_contributions = MagicMock(side_effect=boom)  # type: ignore[method-assign]
+    agent._implement_approved_plans = AsyncMock()  # type: ignore[method-assign]
+    agent.evolve = AsyncMock()  # type: ignore[method-assign]
+    agent.shutdown = AsyncMock()  # type: ignore[method-assign]
 
-    assert result == "deep thought"
+    with pytest.raises(RuntimeError, match="phase broke"):
+        await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
+
+    assert seen == [agent._write_heartbeat]
+    assert sdk_mod._heartbeat_sink is None
+
+
+def _startup_agent(make_agent: Any) -> Any:
+    agent = make_agent()
+    agent._install_signal_handlers = MagicMock()
+    agent._write_pid_file = MagicMock()
+    agent._implement_approved_plans = AsyncMock()
+    agent.evolve = AsyncMock()
+    agent.shutdown = AsyncMock()
+    agent.contributions.check_for_contributions = MagicMock(
+        side_effect=RuntimeError("phase broke"),
+    )
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_run_loop_startup_probe_rate_limit_sleep_ticks_heartbeat_sink(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """A rejected rate-limit wait inside the startup probe ticks the sink."""
+    from claude_agent_sdk.types import RateLimitEvent, RateLimitInfo
+
+    import maestro.sdk as sdk_mod
+    from tests.test_sdk import _result_msg
+
+    agent = _startup_agent(make_agent)
+    agent._probe_rate_limit = MaestroAgent._probe_rate_limit.__get__(agent)
+    heartbeat = MagicMock()
+    agent._write_heartbeat = heartbeat
+    now = 1743890390.0
+    rejected = RateLimitEvent(
+        rate_limit_info=RateLimitInfo(status="rejected", resets_at=int(now) + 7200),
+        uuid="u1",
+        session_id="s1",
+    )
+    calls = 0
+
+    async def gen(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield rejected
+            raise RuntimeError("Command failed with exit code 1")
+        yield _result_msg("ok")
+
+    sinks: list[Any] = []
+    chunks: list[float] = []
+    beats_at_sleep: list[int] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sinks.append(sdk_mod._heartbeat_sink)
+        chunks.append(delay)
+        beats_at_sleep.append(heartbeat.call_count)
+
+    with patch("maestro.sdk._query", side_effect=gen), \
+         patch("maestro.sdk.asyncio.sleep", side_effect=fake_sleep), \
+         patch("time.time", return_value=now), \
+         pytest.raises(RuntimeError, match="phase broke"):
+        await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
+
+    assert calls == 2
+    assert sinks == [heartbeat] * len(chunks)
+    assert all(c <= sdk_mod._HEARTBEAT_SLEEP_CHUNK_SECONDS for c in chunks)
+    assert sum(chunks) == sdk_mod._RATE_LIMIT_SLEEP_CAP_SECONDS
+    # Exactly one tick per chunk on top of the initial write: before chunk i
+    # the heartbeat has fired 1 + i times (later main-loop writes excluded).
+    assert beats_at_sleep == [1 + i for i in range(len(chunks))]
+    assert heartbeat.call_count >= len(chunks) + 1
+    assert sdk_mod._heartbeat_sink is None
+
+
+_LIFECYCLE_IDLE_ENTERED_AT_INDEX = 9
+
+
+@pytest.mark.asyncio
+async def test_run_loop_restored_idle_probe_runs_with_heartbeat_sink(make_agent) -> None:  # type: ignore[no-untyped-def]
+    """The restored-idle startup branch probes with the sink registered."""
+    import maestro.sdk as sdk_mod
+
+    agent = _startup_agent(make_agent)
+    real_read = agent._read_lifecycle_progress
+
+    def read_with_idle() -> Any:
+        fields = list(real_read())
+        # Index 9 of ``read_lifecycle_progress``'s tuple is
+        # ``rate_limit_idle_entered_at`` (the tenth unpacked name in run_loop).
+        fields[_LIFECYCLE_IDLE_ENTERED_AT_INDEX] = "2026-12-08T00:00:00+00:00"
+        return tuple(fields)
+
+    agent._read_lifecycle_progress = read_with_idle
+    seen: list[Any] = []
+
+    async def probe() -> None:
+        seen.append(sdk_mod._heartbeat_sink)
+
+    agent._run_rate_limit_idle_probe = probe
+    agent._exit_rate_limit_idle = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="phase broke"):
+        await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
+
+    assert seen == [agent._write_heartbeat]
+    assert sdk_mod._heartbeat_sink is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site", ["notify", "probe"])
+async def test_run_loop_clears_heartbeat_sink_when_startup_raises(make_agent, site: str) -> None:  # type: ignore[no-untyped-def]
+    """A raise before the main loop still registers then clears the sink."""
+    import maestro.sdk as sdk_mod
+
+    agent = _startup_agent(make_agent)
+    seen: list[Any] = []
+
+    if site == "notify":
+        async def notify(*args: Any, **kwargs: Any) -> None:
+            seen.append(sdk_mod._heartbeat_sink)
+            raise RuntimeError("startup broke")
+
+        agent.notifier = AsyncMock()
+        agent.notifier.notify = notify
+        expected: type[BaseException] = RuntimeError
+    else:
+        async def probe(*args: Any, **kwargs: Any) -> None:
+            seen.append(sdk_mod._heartbeat_sink)
+            raise asyncio.CancelledError
+
+        agent._probe_rate_limit = probe
+        expected = asyncio.CancelledError
+
+    with pytest.raises(expected):
+        await agent.run_loop(interval=0, max_iters=1, task_every=0, evolve_every=999)
+
+    assert seen == [agent._write_heartbeat]
+    assert sdk_mod._heartbeat_sink is None
+    agent.shutdown.assert_not_awaited()

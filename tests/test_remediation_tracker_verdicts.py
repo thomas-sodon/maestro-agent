@@ -32,7 +32,6 @@ from maestro.remediation_tracker import (
     coerce_verdict_to_settled_on_merge,
     fetch_truth_relap,
     find_stand_down,
-    format_standdown_production,
     gate_remediation_verdict,
     get_obligation_fork,
     has_fetch_truth,
@@ -40,7 +39,6 @@ from maestro.remediation_tracker import (
     leading_same_sha_streak,
     load_all_fetch_truth_markers,
     load_all_obligation_forks,
-    measure_standdown_production,
     mechanical_standdown_verdict,
     record_fetch_truth,
     record_obligation_fork_truth,
@@ -472,19 +470,6 @@ class TestStandDownVerdict:
         release_stand_downs(9, JsonlStandDownVerdictLedger(data_dir))
         assert find_stand_down(9, "sha9", JsonlStandDownVerdictLedger(data_dir)) is None
 
-    def test_release_row_does_not_inflate_written_count(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # A release row carries no ``head_sha``/``recorded_at``, so it is not
-        # counted among the verdicts ``measure_standdown_production`` reports.
-        data_dir = Path("/fake/data")
-        record_stand_down(
-            2884, "sha1", JsonlStandDownVerdictLedger(data_dir), now="2026-06-16T00:00:00+00:00",
-        )
-        release_stand_downs(2884, JsonlStandDownVerdictLedger(data_dir), now="2026-06-16T01:00:00+00:00")
-        _candidates, written = measure_standdown_production([], JsonlStandDownVerdictLedger(data_dir))
-        assert written == 1
-
     # ── has_live_stand_down: head-agnostic liveness (proposal 103, store 4) ──
 
     def test_has_live_stand_down_true_after_recorded_verdict(
@@ -795,146 +780,6 @@ class TestMechanicalStandDownVerdict:
         )
         assert verdict is not None
         assert verdict.recorded_at  # non-empty ISO timestamp
-
-
-# ──────────────────────────────────────────────────────────────────────
-# STAND-DOWN-PRODUCTION counter tests (#2865)
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestMeasureStandDownProduction:
-    """Candidates-vs-written counter for the mechanical chosen-stand-down."""
-
-    _DIR = Path("/fake/data")
-
-    @staticmethod
-    def _lap(
-        pr: int | None,
-        *,
-        outcome: str = "partial",
-        sha: str = "a" * 40,
-    ) -> dict[str, object]:
-        goal = (
-            f"Remediate PR #{pr}: address comments"
-            if pr is not None
-            else "Build a sensor"
-        )
-        return {"goal": goal, "outcome": outcome, "pr_head_sha": sha}
-
-    def test_zero_candidates_returns_empty(self, mem_fs: dict[str, str]) -> None:
-        # A single same-SHA partial lap is below the stall threshold => no
-        # candidate, and the formatter injects nothing.
-        tasks = [self._lap(100)]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (0, 0)
-        assert format_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == ""
-
-    def test_candidate_counted_and_line_rendered(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # Two same-SHA partial laps reach the threshold (one candidate); the
-        # ledger holds one matching verdict.
-        tasks = [self._lap(100), self._lap(100)]
-        record_stand_down(
-            100, "a" * 40, JsonlStandDownVerdictLedger(self._DIR), now="2026-06-16T00:00:00+00:00",
-        )
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (1, 1)
-        line = format_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR))
-        assert line.startswith("STAND-DOWN-PRODUCTION: 1/1")
-
-    def test_gap_when_candidate_has_no_written_verdict(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # A qualifying candidate with an empty ledger surfaces the starved gap.
-        tasks = [self._lap(100), self._lap(100)]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (1, 0)
-        assert "0/1" in format_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR))
-
-    def test_non_partial_head_closes_the_run(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # Oldest-first two same-SHA partials THEN a most-recent success for the
-        # same PR: the non-partial head closes the trailing run, so the older
-        # partials never count — not a candidate.
-        tasks = [
-            self._lap(100),
-            self._lap(100),
-            self._lap(100, outcome="success"),
-        ]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (0, 0)
-
-    def test_streak_break_on_differing_sha(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # An older differing-SHA partial under two same-SHA partials: the leading
-        # run still reaches the threshold (the streak breaks above it) => one
-        # candidate.
-        tasks = [
-            self._lap(100, sha="b" * 40),
-            self._lap(100),
-            self._lap(100),
-        ]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (1, 0)
-
-    def test_empty_head_sha_skipped(self, mem_fs: dict[str, str]) -> None:
-        # A partial lap missing its head SHA cannot key a verdict => skipped.
-        tasks: list[dict[str, object]] = [
-            {"goal": "Remediate PR #100: address comments", "outcome": "partial"},
-            {"goal": "Remediate PR #100: address comments", "outcome": "partial"},
-        ]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (0, 0)
-
-    def test_non_remediation_and_malformed_goals_ignored(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # A non-remediation goal (no PR number) and a non-string goal are both
-        # skipped without error; the genuine lineage still counts.
-        tasks: list[dict[str, object]] = [
-            self._lap(None),
-            {"goal": None, "outcome": "partial", "pr_head_sha": "a" * 40},
-            self._lap(100),
-            self._lap(100),
-        ]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (1, 0)
-
-    def test_corrupted_ledger_rows_tolerated(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # One valid verdict row plus a corrupt line, a non-dict line, a bool pr,
-        # and a non-string head_sha: only the valid row counts as written.
-        record_stand_down(
-            100, "a" * 40, JsonlStandDownVerdictLedger(self._DIR), now="2026-06-16T00:00:00+00:00",
-        )
-        path = str(self._DIR / "stand_down_verdicts.jsonl")
-        mem_fs[path] += "not-json{\n"
-        mem_fs[path] += json.dumps([1, 2, 3]) + "\n"
-        mem_fs[path] += json.dumps(
-            {"pr": True, "head_sha": "x", "recorded_at": "t"},
-        ) + "\n"
-        mem_fs[path] += json.dumps(
-            {"pr": 7, "head_sha": 9, "recorded_at": "t"},
-        ) + "\n"
-        tasks = [self._lap(100), self._lap(100)]
-        assert measure_standdown_production(tasks, JsonlStandDownVerdictLedger(self._DIR)) == (1, 1)
-
-    def test_written_count_os_error_propagates(
-        self, mem_fs: dict[str, str],
-    ) -> None:
-        # The measurement read is deliberately fail-loud (unlike the fail-closed
-        # find/has_live reads): a genuinely unreadable ledger propagates the
-        # OSError rather than silently reporting zero written, matching the
-        # pre-seam body and the SQLite adapter (proposal 106 flag parity).
-        record_stand_down(
-            100, "a" * 40, JsonlStandDownVerdictLedger(self._DIR),
-            now="2026-06-16T00:00:00+00:00",
-        )
-        tasks = [self._lap(100), self._lap(100)]
-        with (
-            patch("builtins.open", side_effect=OSError("disk error")),
-            pytest.raises(OSError, match="disk error"),
-        ):
-            measure_standdown_production(
-                tasks, JsonlStandDownVerdictLedger(self._DIR),
-            )
 
 
 # ──────────────────────────────────────────────────────────────────────

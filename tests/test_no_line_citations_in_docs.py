@@ -13,6 +13,10 @@ class at zero LLM cost. Cite a stable symbol or section anchor instead
 (``Memory.archive()`` rather
 than ``agent.py:5094``); ``foo.py:run_loop()`` is fine because it carries no
 line number.
+
+Everything under ``docs/proposals/research/`` is exempt (archives such as
+``159-overhaul/`` and the hand-authored surveys alike): they are frozen records of what an investigation read at the time, not
+living specs, so a line citation there is historical, not a rotting claim.
 """
 
 from __future__ import annotations
@@ -36,9 +40,17 @@ def _find_line_citations(text: str) -> list[str]:
     return _LINE_CITATION.findall(text)
 
 
+_RESEARCH_DIR = _PROPOSALS_DIR / "research"
+
+
+def _scanned_proposal_docs(paths: Iterable[Path]) -> list[Path]:
+    """Drop everything under ``research/``; every other proposal doc is scanned."""
+    return sorted(p for p in paths if not p.is_relative_to(_RESEARCH_DIR))
+
+
 def test_no_line_citations_in_proposal_docs() -> None:
-    """No ``docs/proposals/**/*.md`` file may cite ``file.py:<line>``."""
-    md_files = sorted(_PROPOSALS_DIR.rglob("*.md"))
+    """No non-research ``docs/proposals/**/*.md`` file may cite ``file.py:<line>``."""
+    md_files = _scanned_proposal_docs(_PROPOSALS_DIR.rglob("*.md"))
     # Python 3.12 rglob() silently yields nothing for a missing directory
     # instead of raising, so without this guard the scan below would pass
     # vacuously (zero files checked) if docs/proposals/ ever went missing.
@@ -71,6 +83,16 @@ def test_detector_fires_on_seeded_citation() -> None:
     assert hits == ["maestro/foo.py:123"]
 
 
+def test_research_archive_exempt_but_proposal_doc_still_scanned() -> None:
+    """Seeded: a research/ file is skipped; a core doc citing file.py:NNN fails."""
+    research = _RESEARCH_DIR / "159-overhaul" / "notes.md"
+    core = _PROPOSALS_DIR / "core" / "999-seeded.md"
+    texts = {research: "see maestro/foo.py:12", core: "see maestro/foo.py:34"}
+    scanned = _scanned_proposal_docs(texts)
+    assert scanned == [core]
+    assert _find_line_citations(texts[scanned[0]]) == ["maestro/foo.py:34"]
+
+
 def test_detector_ignores_symbol_citations() -> None:
     """Symbol/section citations carrying no line number are allowed."""
     text = "resolved in Memory.archive(); see agent.py:run_loop() and foo.py"
@@ -79,8 +101,8 @@ def test_detector_ignores_symbol_citations() -> None:
 
 # ``_emit_for`` is a phantom method name: it exists nowhere in ``maestro/``,
 # yet proposal 032 cited it as the publication-emission gate and framed it as
-# "extended from 031" — where no such method exists either. The real shipped
-# method is ``ArtifactReviewer._emit_publication_if_eligible``. Banning the
+# "extended from 031" — where no such method exists either. The method that
+# shipped was ``_emit_publication_if_eligible`` (retired in proposal 169). Banning the
 # token stops a reader from being pointed at a symbol that never existed, the
 # same deterministic zero-LLM-cost family as the line-citation guard above.
 # ``\b`` boundaries keep a future legitimate ``_emit_format``-style name from
@@ -110,9 +132,8 @@ def test_no_emit_for_symbol_in_proposal_docs() -> None:
             offenders.append(str(path.relative_to(_PROPOSALS_DIR.parent.parent)))
     assert not offenders, (
         "Proposal docs cite the phantom symbol _emit_for, which exists "
-        "nowhere in maestro/: " + ", ".join(offenders) + ". The shipped "
-        "publication-emission method is "
-        "ArtifactReviewer._emit_publication_if_eligible."
+        "nowhere in maestro/: " + ", ".join(offenders) + ". The method "
+        "that shipped was _emit_publication_if_eligible, since retired."
     )
 
 

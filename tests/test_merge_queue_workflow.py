@@ -25,7 +25,7 @@ that sweep, so the removal cannot silently regress.
 
 The detector is pure over an injected workflow dict, following the ``_report``
 house pattern of the sibling workflow-shape modules
-(`tests/test_workload_placement.py`), with a
+(`tests/test_workload_placement.py`, `tests/test_dependabot_config.py`), with a
 positive control and seeded-negative controls. PyYAML parses the unquoted ``on:``
 key as the boolean ``True`` (YAML 1.1 treats ``on``/``off`` as booleans), so the
 trigger lives under the ``True`` key; the ``workflow[True] if True in workflow
@@ -89,7 +89,8 @@ def _merge_queue_report(workflow: dict[object, object]) -> str:
     """Return a failure message for every way the merge-queue contract drifts.
 
     Pure over an injected workflow dict (``""`` when clean), aggregating every
-    offender in one message: no ``on:`` mapping, a missing ``merge_group`` trigger, a missing/
+    offender the way `tests/test_dependabot_config.py`'s ``_dependabot_report``
+    does: no ``on:`` mapping, a missing ``merge_group`` trigger, a missing/
     malformed required job, or a required job whose ``if:`` event-gates out the
     ``merge_group`` event.
     """
@@ -172,7 +173,7 @@ def _workflow(
             "workflow_dispatch": None,
         }
     if jobs is None:
-        jobs = {name: {"runs-on": "ubuntu-latest"} for name in _REQUIRED_JOBS}
+        jobs = {name: {"runs-on": "metronome"} for name in _REQUIRED_JOBS}
     return {on_key: trigger, "jobs": jobs}
 
 

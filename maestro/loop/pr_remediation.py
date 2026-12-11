@@ -28,11 +28,16 @@ from typing import TYPE_CHECKING
 
 from maestro import audit_checks, audit_checks_phantom, deed_ledger, escalation_bridge, gate_capacity, red_root
 from maestro.ci_diagnosis import diagnose_ci_failure, render_ci_failure_section
-from maestro.consciousness import PendingPRRequest, SelfModel
 from maestro.escalation_bridge import UnlandedCureHandoff, deliver_handoff_cfg
-from maestro.evolution_tend import is_ci_failure_on_head_summary
+from maestro.evolution_tend import (
+    _OVERFLOW_ACK_SENTINEL,
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
+    is_ci_failure_on_head_summary,
+)
 from maestro.gate_observation import Attribution, attribute, render_identities
 from maestro.loop.implementation import _GATE_RECORD_IDENTITY_CHARS, _GATE_RECORD_IDENTITY_LIMIT
+from maestro.loop_state import LoopState, PendingPRRequest
 from maestro.memory import EvolutionPlan, TaskRecord
 from maestro.pr_facts import (
     MergeTruth,
@@ -570,8 +575,8 @@ def _format_bug_comments_problem(
             f"PR #{pr_number} has {len(bug_overflow)} unresolved AI bug "
             f"review overflow finding(s) — defects the reviewer could not "
             "place as inline comments, listed in the latest AI review body "
-            "between `<!-- maestro:overflow -->` and "
-            f"`<!-- /maestro:overflow -->`: {overflow_listing}. Apply the "
+            f"between `{_OVERFLOW_SENTINEL_OPEN}` and "
+            f"`{_OVERFLOW_SENTINEL_CLOSE}`: {overflow_listing}. Apply the "
             "same discipline as for a bug thread: validate each finding by "
             "writing a failing test that reproduces it (fall back to static "
             "analysis only when a test is impractical), apply a minimal, "
@@ -580,7 +585,7 @@ def _format_bug_comments_problem(
             "has no review thread to reply to or resolve. Record each "
             "verdict instead by upserting the single roll-up acknowledgement "
             "comment on the PR: fetch the PR's issue comments and find the "
-            "one containing `<!-- maestro:overflow-ack -->`, append one line "
+            f"one containing `{_OVERFLOW_ACK_SENTINEL}`, append one line "
             "per finding in the form `of-<hash> — <verdict>`, and update it "
             "via `gh api --method PATCH "
             "repos/<owner>/<repo>/issues/comments/<comment-id>`; when no "
@@ -604,8 +609,8 @@ def _format_bug_comments_problem(
             f"PR #{pr_number} has {len(nonbug_overflow)} unresolved AI review "
             "suggestion/nit overflow finding(s) — improvements the reviewer "
             "could not place as inline comments, listed in the latest AI "
-            "review body between `<!-- maestro:overflow -->` and "
-            f"`<!-- /maestro:overflow -->`: {overflow_listing}. Validate each "
+            f"review body between `{_OVERFLOW_SENTINEL_OPEN}` and "
+            f"`{_OVERFLOW_SENTINEL_CLOSE}`: {overflow_listing}. Validate each "
             "as a genuine, in-scope improvement (prefer a concrete check), "
             "apply a minimal, targeted change plus a test where the behaviour "
             "is testable, or decline it if it is wrong, redundant, or "
@@ -613,7 +618,7 @@ def _format_bug_comments_problem(
             "has no review thread to reply to or resolve. Record each verdict "
             "instead by upserting the single roll-up acknowledgement comment "
             "on the PR: fetch the PR's issue comments and find the one "
-            "containing `<!-- maestro:overflow-ack -->`, append one line per "
+            f"containing `{_OVERFLOW_ACK_SENTINEL}`, append one line per "
             "finding in the form `of-<hash> — <verdict>`, and update it via "
             "`gh api --method PATCH "
             "repos/<owner>/<repo>/issues/comments/<comment-id>`; when no such "
@@ -1033,6 +1038,15 @@ _DEQUEUE_GATE_TABLE: tuple[tuple[PrRemediationState, _DequeueGateFn], ...] = (
 )
 
 
+def gate_order() -> list[str]:
+    """Return the dequeue gate names in chain order.
+
+    The gate-inventory read for :mod:`maestro.reality_inventory`: each
+    :data:`_DEQUEUE_GATE_TABLE` state value, in the order the chain runs.
+    """
+    return [state.value for state, _fn in _DEQUEUE_GATE_TABLE]
+
+
 def _tend_clearable_blockers(*, tend_catch_up: bool) -> frozenset[str]:
     """Return the merge-block codes Tend PR clears mechanically.
 
@@ -1151,11 +1165,52 @@ def _porcelain_entries(stdout: str) -> frozenset[str]:
 
 
 # Extracts the first PR number a task goal references — ``#1234`` or
-# ``PR 1234`` (case-insensitive). Feeds the merge-truth-first stand-down
-# preflight (:meth:`MaestroAgent._preflight_merge_truth_standdown`), the
-# third merge-truth face that closes the user-request channel the dequeue-face
-# guards never covered (#2579).
+# ``PR 1234`` (case-insensitive). Consumed by ``_pending_request_references_pr``
+# and ``route_user_pr_message``; the merge-truth-first stand-down preflight
+# (:meth:`MaestroAgent._preflight_merge_truth_standdown`) instead reads
+# :func:`pr_reference_candidates`, which tells explicit PR forms from bare
+# ``#N`` references that may name an issue (#4761).
 _PR_REFERENCE_PATTERN = re.compile(r"(?:#|\bPR\s+)(\d+)", re.IGNORECASE)
+
+# Explicit PR forms: ``PR #N`` / ``PR N`` / ``PRN``, or a ``<owner>/<name>/pull/N``
+# URL whose repository is captured so a foreign repo's PR is not read as ours.
+_EXPLICIT_PR_REFERENCE_PATTERN = re.compile(
+    r"\bPR\s*#?(\d+)\b|([\w.-]+/[\w.-]+)/pull/(\d+)\b", re.IGNORECASE,
+)
+_BARE_PR_REFERENCE_PATTERN = re.compile(r"#(\d+)")
+
+
+def pr_reference_candidates(
+    text: str, repo: str | None = None,
+) -> list[tuple[int, bool]]:
+    """Each number *text* references, once, in order of first appearance.
+
+    The flag is ``True`` when the number appears in any explicit PR form
+    (:data:`_EXPLICIT_PR_REFERENCE_PATTERN`) and ``False`` when it appears only
+    as a bare ``#N``, which may name an issue rather than a PR. A ``/pull/N``
+    URL is explicit only when its ``owner/name`` is *repo*; with *repo* unset
+    (``None`` or empty) it
+    is a bare candidate the host must classify, and a URL naming another
+    repository is skipped — its number says nothing about this repo's PRs.
+    """
+    explicit: set[int] = set()
+    positions: dict[int, int] = {}
+    for m in _EXPLICIT_PR_REFERENCE_PATTERN.finditer(text):
+        if m.group(1) is not None:
+            n = int(m.group(1))
+            explicit.add(n)
+        else:
+            url_repo, n = m.group(2), int(m.group(3))
+            if repo:
+                if url_repo.casefold() != repo.casefold():
+                    continue
+                explicit.add(n)
+        positions.setdefault(n, m.start())
+    for m in _BARE_PR_REFERENCE_PATTERN.finditer(text):
+        n = int(m.group(1))
+        positions[n] = min(positions.get(n, m.start()), m.start())
+    ordered = sorted(positions, key=positions.__getitem__)
+    return [(n, n in explicit) for n in ordered]
 
 
 def _same_base_partial_streak(
@@ -1204,8 +1259,8 @@ def _same_base_partial_streak(
 # the *same* unchanged origin head SHA — is a stalled lineage: externally
 # blocked work the loop keeps re-routing without the PR head ever advancing.
 # ``_run_task_phase`` skips such a head for the iteration (leaving the entry
-# queued) and falls through to the self-directed queue (``generate_task``), so
-# a landable construction task gets the slot instead of another no-op lap. The
+# queued) and falls through to the legacy task-queue head, so
+# another task gets the slot instead of another no-op lap. The
 # brake auto-releases when the head SHA advances or the PR merges/closes.
 STALLED_REMEDIATION_LAP_CAP = 2
 
@@ -1228,18 +1283,6 @@ _CI_REVIEW_MERGE_BLOCKERS = frozenset(
 # these per lineage is what :meth:`MaestroAgent._mechanical_standdown_verdict`
 # classifies as owned-vs-external.
 _MERGE_BLOCKER_RE = re.compile(r"merge blocker:\s*([A-Za-z_]+)", re.IGNORECASE)
-
-
-# Fire-or-close directive written when the chosen-stand-down guard refuses a
-# ``[stood-down]`` verdict because git proves the PR branch is ahead of origin —
-# a pushable, owned act, never an external quiet. ``{pr}`` / ``{branch}`` name
-# the target. Kept under ``Consciousness.MAX_DIRECTIVE_CHARS`` (200): ~130 static
-# chars plus a short branch name and PR number stay below the cap (which
-# ``save_self_model`` enforces by truncation regardless).
-_OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE = (
-    "Fire: PR #{pr} ({branch}) is ahead of origin — an owned, pushable act, not "
-    "an external wait. Push+land it via the PR, or close it (gh pr close #{pr})."
-)
 
 
 @dataclass(frozen=True)
@@ -1382,8 +1425,8 @@ class PrRemediationController:
         # red. The value is the *identity* of the row, not merely the PR: the
         # arm's suppression can be cleared out from under it by a non-owner
         # (a drained user message through :meth:`route_user_pr_message`, the
-        # merge/close pruner) and a foreign deliverer (lap budget, rule 22,
-        # reality refutation) can then record its own row under the same key —
+        # merge/close pruner) and a foreign deliverer (lap budget, rule 22)
+        # can then record its own row under the same key —
         # matching the timestamp is what keeps the release from deleting that
         # foreign row. In-memory by design: a restart loses the map and the
         # stand-down then behaves like any other handoff's (merge/close release
@@ -1470,7 +1513,7 @@ class PrRemediationController:
         the same PR.
 
         Ordering contract (#2531): the operational admission is persisted
-        via ``mutate_self_model`` *before* any ``log_pending_pr_provenance``
+        via ``LoopStateStore.mutate`` *before* any ``log_pending_pr_provenance``
         write. The provenance log is measurement-only ("gates nothing"),
         so a failed append must under-count the readmission sensor rather
         than unwind the function and silently drop the queued PR.
@@ -1566,17 +1609,14 @@ class PrRemediationController:
                         ),
                     )
 
-        # Age-based upkeep (proposal 090): issue-keyed claimed-escalation
+        # Age-based upkeep (proposal 090): legacy issue-keyed claimed-escalation
         # standdowns carry an ``expires_at`` because the merge/close pruner
-        # above can never release a plain issue number. Its writer,
-        # ``deliver_claimed_escalation``, is gated on
-        # ``phantom_escalation_delivery_enabled`` — independent of
-        # ``pr_remediation_lap_budget`` — so the expiry prune must run every
-        # tend pass, not only when ``lap_budget > 0``. Nested under
-        # ``lap_budget > 0`` it would leave a delivery-enabled +
-        # ``lap_budget == 0`` deployment writing issue-keyed standdowns that no
-        # path ever clears: the ledger would grow unbounded and the plain-issue
-        # key would permanently suppress remediation minting. Cheap — a no-op
+        # above can never release a plain issue number. Their writer was
+        # retired (proposal 169 step 7), but rows already on disk must still
+        # age out independent of ``pr_remediation_lap_budget``, so the expiry
+        # prune runs every tend pass, not only when ``lap_budget > 0`` —
+        # otherwise a plain-issue key would permanently suppress remediation
+        # minting. Cheap — a no-op
         # when no record carries ``expires_at``.
         escalation_bridge.prune_expired_standdowns(
             agent.escalation_standdowns, now=datetime.now(UTC).isoformat(),
@@ -1735,7 +1775,7 @@ class PrRemediationController:
                 pr_num, reason="branch-state change routed by tend",
             )
 
-        model = agent.consciousness.load_self_model()
+        model = agent.loop_state.load()
 
         # Header-based dedup: the unified ``Remediate PR #<n>:`` marker
         # (with trailing colon) is unambiguous and avoids the
@@ -1765,9 +1805,8 @@ class PrRemediationController:
         # Tend-route handoff arms on *consecutive no-progress* laps instead of the
         # gross unlanded count, so a PR advancing its readiness each lap is never
         # handed up while a genuinely stuck one still is. Measured once here to
-        # match the earlier-running Tend route with the task-generation gate's
-        # progress-aware check — otherwise this route would hand off a converging
-        # PR before the task gate could spare it. Empty (⇒ gross-count fallback)
+        # keep the earlier-running Tend route progress-aware too, so neither
+        # route hands off a converging PR. Empty (⇒ gross-count fallback)
         # while both flags are off or the budget is disabled.
         no_progress_laps: dict[int, int] = {}
         if lap_budget > 0 and agent.config.progress_aware_lap_budget_active:
@@ -1851,9 +1890,7 @@ class PrRemediationController:
                 )
                 continue
             # Durable per-PR lap-budget standdown (proposal 080 Phase 3). The
-            # remediation wheel turns *here* in tend, not in the generate_task
-            # escalation gate (which rarely runs while tend keeps re-minting),
-            # so this is where the standdown must bite. Once a PR's cumulative
+            # remediation wheel turns *here* in tend, so this is where the standdown must bite. Once a PR's cumulative
             # laps that landed nothing (host-API merge truth) reach the budget,
             # hand it up to Thomas exactly once and stop minting laps for it
             # across all heads until the host reports it merged/closed (the
@@ -1862,7 +1899,9 @@ class PrRemediationController:
                 if escalation_bridge.has_standdown(
                     agent.escalation_standdowns, pr_num,
                 ):
-                    # #2798 carve-out: a stood-down PR still admits exactly ONE
+                    # #2798 carve-out (mirrored by the stood-down arm of
+                    # ``wip_primacy.select_task_focus`` — retire both together):
+                    # a stood-down PR still admits exactly ONE
                     # lap for a genuinely-new (un-serviced) review thread so the
                     # loop can answer it autonomously (reply + optional fix,
                     # human-independent). The treadmill the standdown exists for
@@ -2077,7 +2116,7 @@ class PrRemediationController:
         # would revert any field another writer changed in that window. The
         # callback re-reads the live model under the lock and performs only the
         # queue extension.
-        def _extend(live: SelfModel) -> None:
+        def _extend(live: LoopState) -> None:
             # Re-run the header dedup against the *live* queue, not the stale
             # snapshot ``_pr_already_pending`` closed over: a writer that
             # enqueued the same PR during the ``gh``/git window above would
@@ -2088,7 +2127,7 @@ class PrRemediationController:
                     continue
                 live.pending_pr_requests.append(entry)
 
-        agent.consciousness.mutate_self_model(_extend)
+        agent.loop_state.mutate(_extend)
         logger.info(
             "tend: routed PR feedback into pending_pr_requests (PRs: %s)",
             appended,
@@ -2428,7 +2467,7 @@ class PrRemediationController:
         # Reconciled-settled short-circuit: the standing settlement reconciler
         # (:func:`~maestro.audit_checks_settlement.reconcile_settled_verdicts`) upserts every
         # merged PR into the durable ``settled_verdicts.jsonl`` ledger each cycle
-        # and threads that same set into the phantom audit rules as their
+        # and threads that same set into the orphaned-cure audit rule as its
         # pre-filter. Consult the *merged* subset of that reconciled set FIRST —
         # a PR already recorded merged is evicted now at zero merge-oracle cost,
         # closing the one-cycle lag in which the per-iteration ``is_pr_settled``
@@ -2947,7 +2986,7 @@ class PrRemediationController:
         exactly the red it is able to fix.
 
         Fires only for a PR :attr:`_green_handoff_delivered` records *this*
-        arm handing up, so a rule-22 / lap-budget / reality-refutation stand-down
+        arm handing up, so a rule-22 / lap-budget stand-down
         on the same PR is never cleared here. Ownership is checked against the
         *live* row, not merely the PR number: the arm's own suppression can be
         cleared by a non-owner (:meth:`route_user_pr_message`'s human-demand
@@ -3019,9 +3058,8 @@ class PrRemediationController:
           releases the brake too.
 
         On a honored verdict it records a zero-cost ``partial`` no-op stamped
-        ``[stood-down]`` (no fresh ``success``, no remediation minted) so the
-        forced-vs-chosen-quiet mirror counts the chosen quiet, counts it as a
-        merge-block deferral
+        ``[stood-down]`` (no fresh ``success``, no remediation minted), counts
+        it as a merge-block deferral
         (``record_outcome(pr, noop=True, merge_block=True)``, like the
         same-blocker sibling :meth:`gate_merge_block`) so the eviction is
         visible to the tracker (#2760) without feeding the goal-blind
@@ -3098,7 +3136,8 @@ class PrRemediationController:
             goal=goal,
             plan=[],
             # A stand-down lands nothing on main — stamp ``partial``, never
-            # ``success``. The marker feeds the chosen-quiet mirror.
+            # ``success``. The marker classifies the record STOOD_DOWN
+            # (classify_remediation_outcome_state).
             outcome="partial",
             result_summary=finding,
             errors=[],
@@ -4149,7 +4188,7 @@ class PrRemediationController:
             is_pr_merged=lambda n: agent.is_pr_settled(n).branch_landed,
         )
 
-    def _dispose_mechanical_standdown(self, model: SelfModel) -> bool:
+    def _dispose_mechanical_standdown(self, model: LoopState) -> bool:
         """Mechanically stand down on the head ``pending_pr_requests`` entry.
 
         The deterministic actuator for the chosen-stand-down clause — the act the
@@ -4218,7 +4257,7 @@ class PrRemediationController:
                 verdict.pr,
             )
             return False
-        if agent.consciousness.dequeue_pr_request(entry) is None:
+        if agent.loop_state.dequeue_pr_request(entry) is None:
             return False
         record_stand_down(
             verdict.pr,
@@ -4241,7 +4280,8 @@ class PrRemediationController:
             goal=entry.directive,
             plan=[],
             # A stand-down lands nothing on main — stamp ``partial``, never
-            # ``success``. The marker feeds the chosen-quiet mirror.
+            # ``success``. The marker classifies the record STOOD_DOWN
+            # (classify_remediation_outcome_state).
             outcome="partial",
             result_summary=finding,
             errors=[],
@@ -4317,12 +4357,29 @@ class PrRemediationController:
                 is Salvage.SALVAGE_AND_LAND
             )
 
+        # Deliberate-freeze silence (issue #4755): the proposal-159 G-A posture
+        # switches evolution and implementation off, so the loop has suspended
+        # its own discretionary acting. Under it "zero owned acts" is the
+        # designed state, not a refusal — dispatch the rule disabled rather
+        # than nag a frozen loop (and keep noise off the gate-observation
+        # ledgers). Only the full freeze counts: with either switch still on
+        # the loop is acting and the drought stays armed. The freeze's third
+        # flag, ``loop_curate_enabled``, is not read: curation only rewrites a
+        # pending plan's body and takes no owned terminal act, so it cannot
+        # end a drought either way. Like ``self_health``, this reads the
+        # configured posture, not a ``maestro loop --evolve-every`` override.
+        # Disabling here also quiets ``_owned_act_drought_active`` and so the
+        # ``owned_act_preempt`` slot redirect, which shares this dispatch.
+        frozen = (
+            agent.config.loop_evolve_every <= 0
+            and not agent.config.loop_implementation_enabled
+        )
         return audit_checks.check_owned_act_drought(
             plans,
             agent.config.memory_dir,
             window=agent.config.owned_act_drought_window,
             min_backlog=agent.config.owned_act_drought_min_backlog,
-            enabled=agent.config.owned_act_drought_enabled,
+            enabled=agent.config.owned_act_drought_enabled and not frozen,
             reward_landing=agent.config.wip_primacy_enabled,
             salvage_disqualifies=(
                 _obsolete_on_salvageable_pr
@@ -4444,24 +4501,22 @@ class PrRemediationController:
         record: TaskRecord | None,
         ahead_count: int,
     ) -> None:
-        """Coerce a false external-quiet into an owned-push partial + directive.
+        """Coerce a false external-quiet into an owned-push partial.
 
         The chosen-stand-down guard's action when git proves the PR branch is
         ahead of origin: the caller took this branch *instead of*
         :func:`~maestro.remediation_tracker.record_stand_down`, so **no**
         ``[stood-down]`` verdict is minted. Here the finished lap's record is
-        re-stamped ``partial`` with an :attr:`Marker.OWNED_PUSH_AVAILABLE` note,
-        and a bounded fire-or-close ``next_task_directive`` naming the branch is
-        written into an *empty* directive slot so the next task pushes or closes
-        rather than re-narrating a quiet (deferring to any directive a
-        higher-precedence bridge already set). Logs loudly — fail-loud, not a
+        re-stamped ``partial`` with an :attr:`Marker.OWNED_PUSH_AVAILABLE` note
+        naming the branch and demanding push+land-or-close, so the owed
+        push stays visible to the next lap and Tend rather than
+        re-narrating a quiet. Logs loudly — fail-loud, not a
         silent pass.
         """
-        agent = self._agent
         logger.warning(
             "Chosen stand-down on PR #%s refused: branch %s is %d commit(s) "
             "ahead of origin — an owned, pushable act, not an external quiet. "
-            "Recording an owned-push partial and routing to fire-or-close.",
+            "Recording an owned-push partial.",
             pr_num, pr_branch, ahead_count,
         )
         note = (
@@ -4481,12 +4536,6 @@ class PrRemediationController:
                 if record.key_findings
                 else note
             )
-        model = agent.consciousness.load_self_model()
-        if not model.next_task_directive:
-            model.next_task_directive = _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE.format(
-                pr=pr_num, branch=pr_branch,
-            )
-            agent.consciousness.save_self_model(model)
 
     def _commit_all(self, message: str) -> None:
         """Stage every working-tree change and commit it with *message*.
@@ -4652,7 +4701,7 @@ class PrRemediationController:
         honestly :attr:`Marker.DELIVERED_AWAITING_MERGE` (delivered to origin,
         awaiting review/merge). Recorded ``partial`` (this lap merged nothing
         into ``main`` by its own hand) and — unlike the failure path — writes
-        **no** fire-or-close directive, because the fire already happened.
+        **no** owned-push note, because the fire already happened.
         """
         if settled.settled:
             note = (
@@ -4695,16 +4744,13 @@ class PrRemediationController:
         ``origin/<pr_branch>`` did **not** advance to the pushed SHA — a no-op
         push, or a fetch/read failure. Delivery is unproven, so the lap is
         recorded ``partial`` (this hand moved no remote head) with a
-        :attr:`Marker.PUSH_UNCONFIRMED` note, and a bounded fire-or-close
-        ``next_task_directive`` naming the branch is written into an *empty*
-        directive slot only — never overwriting a directive a higher-precedence
-        bridge already set. Logs loudly — fail-loud, not a silent pass.
+        :attr:`Marker.PUSH_UNCONFIRMED` note naming the branch. Logs loudly —
+        fail-loud, not a silent pass.
         """
-        agent = self._agent
         logger.warning(
             "Owned push of PR #%s branch %s exited 0 but origin/%s did not "
             "advance to the pushed SHA — recording a push-unconfirmed partial "
-            "and routing to fire-or-close, not a false delivery.",
+            "rather than a false delivery.",
             pr_num, pr_branch, pr_branch,
         )
         note = (
@@ -4725,12 +4771,6 @@ class PrRemediationController:
                 if record.key_findings
                 else note
             )
-        model = agent.consciousness.load_self_model()
-        if not model.next_task_directive:
-            model.next_task_directive = _OWNED_PUSH_FIRE_OR_CLOSE_DIRECTIVE.format(
-                pr=pr_num, branch=pr_branch,
-            )
-            agent.consciousness.save_self_model(model)
 
     def _branch_has_uncommitted_owned_edit(self, branch: str) -> bool:
         """True when *branch* is oracle-owned and its working tree is dirty.
@@ -5261,7 +5301,7 @@ class PrRemediationController:
             user_request_veto = (
                 agent.config.user_request_blocks_standdown_enabled
                 and _pending_request_references_pr(
-                    agent.consciousness.load_self_model().pending_user_requests,
+                    agent.loop_state.load().pending_user_requests,
                     pr_num,
                 )
             )
@@ -5315,8 +5355,8 @@ class PrRemediationController:
                 # origin — commits on no ``origin`` ref — the branch is an owned,
                 # pushable act, so "stand down and wait for someone else" is a
                 # false quiet (verdict-restaged, not honored). Refuse to MINT the
-                # verdict; record an ``[owned-push-available]`` partial and route
-                # to fire-or-close instead. Only an *externally*-classified
+                # verdict; record an ``[owned-push-available]`` partial
+                # instead. Only an *externally*-classified
                 # blocker is coerced — an owned CONFLICTING/DIRTY branch is
                 # already the salvage veto's domain. The reachability fact is
                 # stamped onto every verdict we *do* write, so an honest external
@@ -5353,8 +5393,7 @@ class PrRemediationController:
                         # verdict — removing the anesthetic "awaiting" word's
                         # power at the exact chokepoint. Only on a genuine push
                         # failure (or an oracle refusal) do we fall back to the
-                        # loud OWNED_PUSH_AVAILABLE partial + fire-or-close
-                        # directive.
+                        # loud OWNED_PUSH_AVAILABLE partial.
                         push_result = agent._push_owned_branch(pr_branch)
                         if push_result.pushed:
                             # ``pushed`` is True only when a same-turn remote-head

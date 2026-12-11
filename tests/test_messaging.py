@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from maestro import messaging
 from maestro.messaging import Message, MessageStore, build_telegram_inbound_message
 from maestro.plan_feedback import PlanRef
 
@@ -46,6 +47,14 @@ class TestMessageStore:
         assert recent[1].message_id == "a2"
         assert recent[2].message_id == "a3"
 
+    def test_get_all_returns_every_message_in_order(self, mem_fs: dict[str, str]) -> None:
+        store = MessageStore(Path("/fake/messaging"))
+        assert store.get_all() == []
+        for mid in ("a1", "a2", "a3", "a4"):
+            store.save_message(_msg(mid))
+        assert [m.message_id for m in store.get_all()] == ["a1", "a2", "a3", "a4"]
+        assert [m.message_id for m in store.get_recent(2)] == ["a3", "a4"]
+
     def test_get_recent_zero(self, mem_fs: dict[str, str]) -> None:
         store = MessageStore(Path("/fake/messaging"))
         store.save_message(_msg("a1"))
@@ -72,25 +81,11 @@ class TestMessageStore:
         assert len(unread) == 1
         assert unread[0].message_id == "t1"
 
-    def test_mark_read(self, mem_fs: dict[str, str]) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        store.save_message(_msg("t1", sender="thomas", read=False))
-        store.save_message(_msg("t2", sender="thomas", read=False))
-
-        result = store.mark_read("t1")
-        assert result is True
-
-        msgs = store.get_recent()
-        by_id = {m.message_id: m for m in msgs}
-        assert by_id["t1"].read is True
-        assert by_id["t2"].read is False
-
-    def test_mark_read_not_found(self, mem_fs: dict[str, str]) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        store.save_message(_msg("t1"))
-
-        result = store.mark_read("nonexistent")
-        assert result is False
+    def test_single_match_mark_read_removed(self) -> None:
+        # The dead single-match ``mark_read`` was removed; only the
+        # ``mark_read_many`` drain survives.
+        assert not hasattr(MessageStore, "mark_read")
+        assert hasattr(MessageStore, "mark_read_many")
 
     def test_mark_read_many_multi_flip(self, mem_fs: dict[str, str]) -> None:
         store = MessageStore(Path("/fake/messaging"))
@@ -150,20 +145,6 @@ class TestMessageStore:
         ids = {m.message_id for m in thread}
         assert ids == {"q1", "r1"}
 
-    def test_get_unanswered_questions(self, mem_fs: dict[str, str]) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        q1 = _msg("q1", sender="maestro", mtype="question", content="Question 1?")
-        q2 = _msg("q2", sender="maestro", mtype="question", content="Question 2?")
-        answer = _msg("a1", sender="thomas", mtype="answer", content="Answer", reply_to="q1")
-
-        store.save_message(q1)
-        store.save_message(q2)
-        store.save_message(answer)
-
-        unanswered = store.get_unanswered_questions()
-        assert len(unanswered) == 1
-        assert unanswered[0].message_id == "q2"
-
     def test_save_empty_content_raises(self, mem_fs: dict[str, str]) -> None:
         store = MessageStore(Path("/fake/messaging"))
         with pytest.raises(ValueError, match="content must not be empty"):
@@ -204,7 +185,6 @@ class TestMessageStore:
 
         assert [m.message_id for m in store.get_recent()] == ["before", "after"]
         assert [m.message_id for m in store.get_unread()] == ["before", "after"]
-        assert store.latest_inbound_message_id() == "after"
         warnings = [
             r for r in caplog.records
             if r.name == "maestro.fileutil" and r.levelno == logging.WARNING
@@ -253,35 +233,24 @@ class TestMessageStore:
         assert len(unread) == 1
         assert unread[0].message_id == "valid1"
 
-        assert store.latest_inbound_message_id() == "valid1"
-
     def test_empty_store(self, mem_fs: dict[str, str]) -> None:
         store = MessageStore(Path("/fake/messaging"))
 
         assert store.get_recent() == []
         assert store.get_unread() == []
         assert store.get_thread("anything") == []
-        assert store.get_unanswered_questions() == []
 
-    def test_latest_inbound_message_id_empty(self, mem_fs: dict[str, str]) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        assert store.latest_inbound_message_id() is None
-
-    def test_latest_inbound_message_id_only_maestro(self, mem_fs: dict[str, str]) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        store.save_message(_msg("m1", sender="maestro"))
-        store.save_message(_msg("m2", sender="maestro"))
-        assert store.latest_inbound_message_id() is None
-
-    def test_latest_inbound_message_id_returns_most_recent_thomas(
+    def test_removed_message_store_methods_absent(
         self, mem_fs: dict[str, str]
     ) -> None:
-        store = MessageStore(Path("/fake/messaging"))
-        store.save_message(_msg("t1", sender="thomas", content="first"))
-        store.save_message(_msg("m1", sender="maestro", content="reply"))
-        store.save_message(_msg("t2", sender="thomas", content="second"))
-        store.save_message(_msg("m2", sender="maestro", content="reply2"))
-        assert store.latest_inbound_message_id() == "t2"
+        """The two dead dead-messaging methods are gone from MessageStore."""
+        assert not hasattr(MessageStore, "latest_inbound_message_id")
+        assert not hasattr(MessageStore, "get_unanswered_questions")
+
+    def test_no_standby_gate_docstring_in_messaging(self) -> None:
+        """The retired 'standby gate' note left with latest_inbound_message_id."""
+        source = Path(messaging.__file__).read_text(encoding="utf-8")
+        assert "standby gate" not in source
 
 
 # ── build_telegram_inbound_message (proposal 145) ────────────────────

@@ -599,9 +599,7 @@ def test_land_green_push_unconfirmed_stamps_partial(
 
     assert Marker.PUSH_UNCONFIRMED in record.result_summary
     assert record.outcome == "partial"
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert branch in model.next_task_directive
+    assert branch in record.result_summary
 
 
 def test_land_green_push_refused_falls_back_to_owned_push_partial(
@@ -626,9 +624,7 @@ def test_land_green_push_refused_falls_back_to_owned_push_partial(
 
     assert Marker.OWNED_PUSH_AVAILABLE in record.result_summary
     assert Marker.DELIVERED_AWAITING_MERGE not in record.result_summary
-    model = agent.consciousness.load_self_model()
-    assert model.next_task_directive is not None
-    assert branch in model.next_task_directive
+    assert branch in record.result_summary
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,8 @@
 
 ## Why this study
 
-The operator asked whether any projects like Maestro exist right now. The short answer is **yes in parts, no in whole**. This note
+Thomas asked the direct question: *do any projects exist right now like
+Maestro?* The short answer is **yes in parts, no in whole**. This note
 catalogues the public projects that overlap with Maestro along each of its
 four defining axes, records the delta between each project and Maestro, and
 calls out the one axis where nothing publicly competes.

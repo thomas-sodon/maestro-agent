@@ -15,17 +15,20 @@ from maestro.audit_checks import select_curation_target
 from maestro.memory import EvolutionPlan, Memory, compute_plan_content_hash
 from maestro.notifications.base import CALLBACK_HASH_PREFIX_LEN
 from maestro.plan_feedback import (
+    FEEDBACK_REFUSAL_MAX_CHARS,
     FEEDBACK_RESPONSE_MAX_CHARS,
     FEEDBACK_TEXT_MAX_CHARS,
     MAX_ADDRESSED_FEEDBACK_KEPT,
     MAX_UNADDRESSED_FEEDBACK,
     PlanFeedback,
     PlanRef,
+    _render_entry,
     any_pending_feedback,
     coerce_feedback,
     format_plan_ref,
     has_unaddressed_feedback,
     parse_plan_ref,
+    truncate_hash_prefix,
 )
 from tests.test_evolution import _make_curate_engine
 
@@ -320,10 +323,37 @@ def test_round_trip_preserves_every_field() -> None:
         curate_attempts=2,
         addressed_at="2025-01-02T00:00:00+00:00",
         response="done",
+        last_refusal="rationale is 9 chars, over the 5-char cap",
     )
     plan = Memory._parse_plan_line(json.dumps(asdict(_plan(feedback=[entry]))))
     assert plan is not None
     assert plan.reviewer_feedback == [entry]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", None), (5, None), ([], None), (None, None),
+        ("too long", "too long"),
+        ("r" * 500, "r" * FEEDBACK_REFUSAL_MAX_CHARS),
+    ],
+)
+def test_coerce_last_refusal(raw: object, expected: str | None) -> None:
+    [entry] = coerce_feedback([{"feedback_id": "a", "text": "t", "last_refusal": raw}])
+    assert entry.last_refusal == expected
+
+
+def test_coerce_missing_last_refusal_is_none() -> None:
+    [entry] = coerce_feedback([{"feedback_id": "a", "text": "t"}])
+    assert entry.last_refusal is None
+
+
+def test_legacy_feedback_row_without_refusal_loads() -> None:
+    row = asdict(_plan(feedback=[PlanFeedback(feedback_id="a", text="t")]))
+    del row["reviewer_feedback"][0]["last_refusal"]
+    plan = Memory._parse_plan_line(json.dumps(row))
+    assert plan is not None
+    assert plan.reviewer_feedback[0].last_refusal is None
 
 
 # ── selector priority ────────────────────────────────────────────────
@@ -493,7 +523,41 @@ def test_format_plan_ref_round_trips() -> None:
     plan = _plan()
     plan.plan_content_hash = HASH
     ref = parse_plan_ref(f"New Evolution Plan {format_plan_ref(plan)}: T")
-    assert ref == PlanRef("plan-1", HASH[:CALLBACK_HASH_PREFIX_LEN])
+    expected = truncate_hash_prefix(compute_plan_content_hash(plan))
+    assert ref == PlanRef("plan-1", expected)
+
+
+def test_format_plan_ref_uses_computed_hash() -> None:
+    # Stored hash deliberately diverges from the computed one; the marker must
+    # carry the computed prefix, matching the dashboard button's data-content-hash.
+    plan = _plan()
+    plan.plan_content_hash = HASH
+    computed = compute_plan_content_hash(plan)
+    assert computed != HASH
+    ref = parse_plan_ref(f"New Evolution Plan {format_plan_ref(plan)}: T")
+    assert ref == PlanRef("plan-1", truncate_hash_prefix(computed))
+
+
+def test_render_entry_stale_uses_computed_hash() -> None:
+    # An entry whose content_hash_seen matches the computed hash is not stale,
+    # even though the stored plan_content_hash field is a divergent old value.
+    plan = _plan()
+    plan.plan_content_hash = HASH
+    computed = compute_plan_content_hash(plan)
+    assert computed != HASH
+    entry = PlanFeedback(
+        feedback_id="f", text="t",
+        content_hash_seen=truncate_hash_prefix(computed),
+    )
+    rendered = _render_entry(plan, entry)
+    assert "earlier version of this plan" not in rendered
+
+    stale_entry = PlanFeedback(
+        feedback_id="g", text="t",
+        content_hash_seen=truncate_hash_prefix(HASH),
+    )
+    stale_rendered = _render_entry(plan, stale_entry)
+    assert "earlier version of this plan" in stale_rendered
 
 
 @pytest.mark.parametrize(

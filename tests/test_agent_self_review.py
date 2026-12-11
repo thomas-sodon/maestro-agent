@@ -36,6 +36,7 @@ from maestro.journal import Journal
 from maestro.memory import EvolutionPlan, Memory
 from maestro.notifications.base import NullNotifier
 from tests.conftest import MockQueryResult
+from tests.support.single_use import patch_evolution_calls
 
 _DIR = Path("/fake/self_review")
 
@@ -357,7 +358,7 @@ async def test_self_review_prompt_includes_hollow_block(
     e._vcs = vcs
 
     with patch.object(e, "_find_uncalled_symbols", return_value=[]), \
-         patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -389,7 +390,7 @@ async def test_self_review_uncalled_parser_reads_untruncated_diff(
          patch(
              "maestro.evolution_quality._extract_added_source", return_value="",
          ) as mock_extract, \
-         patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -418,7 +419,7 @@ async def test_self_review_caps_warning_bullets(
              "maestro.evolution_quality._find_literal_only_functions",
              return_value=warnings,
          ), \
-         patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -442,7 +443,7 @@ async def test_self_review_prompt_omits_hollow_block_when_none(
     e._vcs = vcs
 
     with patch.object(e, "_find_uncalled_symbols", return_value=[]), \
-         patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -465,7 +466,7 @@ async def test_self_review_hollow_block_between_diff_and_instructions(
     e._vcs = vcs
 
     with patch.object(e, "_find_uncalled_symbols", return_value=[]), \
-         patch("maestro.evolution_quality.query", new_callable=AsyncMock) as mock_q:
+         patch_evolution_calls(module="maestro.evolution_quality") as mock_q:
         mock_q.return_value = MockQueryResult(response="LGTM")
         await e.self_review(_plan(), base_hash="base")
 
@@ -523,7 +524,7 @@ async def test_self_review_skips_and_warns_when_head_unobtainable(
     vcs.get_head_hash.return_value = ""
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level(logging.INFO, logger="maestro"):
         await e.self_review(_plan(), base_hash="base")
 
@@ -552,7 +553,7 @@ async def test_self_review_skips_with_info_when_no_changes(
     vcs.get_diff.return_value = ""
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level(logging.INFO, logger="maestro"):
         await e.self_review(_plan(), base_hash="base")
 
@@ -583,7 +584,7 @@ async def test_self_review_skips_and_warns_when_base_hash_empty(
     vcs.get_head_hash.return_value = "abc"
     e._vcs = vcs
 
-    with patch("maestro.evolution.query", new_callable=AsyncMock) as mock_q, \
+    with patch_evolution_calls() as mock_q, \
             caplog.at_level(logging.INFO, logger="maestro"):
         await e.self_review(_plan(), base_hash="")
 

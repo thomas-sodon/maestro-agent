@@ -9,10 +9,8 @@ remediation landing verdict. What remains are three record-time *actuators* that
 act on a git/host fact rather than overlay a verdict on prose — the two landing
 actuators below plus :func:`bind_costume_discharge_to_partial`, which caps an
 investigation-framed-but-construction-discharged task at ``partial`` — plus
-:func:`extract_self_committed_shas` and
-:data:`_SELF_COMMITTED_FIRE_OR_CLOSE_DIRECTIVE`, retained for the detective audit
-rules (rule 14 unconfirmed-landing / rule 20 under-credited-landing and the
-rule-14 PR-less directive arm) that still consume them.
+:func:`extract_self_committed_shas`, retained for the reconcile-near-miss audit rule (rule 21) that still
+consumes it.
 
 :func:`bind_mergeable_flip_to_merge_request` is the record-time *actuator* that
 closes my chronic partial-at-MERGEABLE dropped-keystroke failure. Where every
@@ -46,8 +44,8 @@ completion yet the oracle surfaced a red the lap never addressed, it strips the
 resolution narration (reusing :func:`_scrub_resolution_keywords`, so the
 loop-authored merge-truth note and every
 :class:`~maestro.pr_remediation_state.Marker` survive), keeps the outcome
-``partial``, appends a ``[red-unread]`` merge-truth note, and returns an
-open-the-red-gate directive. Three conservative no-op guards keep it silent
+``partial``, appends a ``[red-unread]`` merge-truth note, and returns a
+``fired`` flag. Three conservative no-op guards keep it silent
 otherwise: no surfaced red (or a surfaced red the lap addressed), a
 non-``CI_FAILING`` blocker, or an empty command record. Pure, deterministic, zero
 SDK cost, no I/O — the caller supplies the ``CI_FAILING`` blocker fact, the
@@ -109,9 +107,10 @@ def _scrub_resolution_keywords(
     (null bytes never occur in ANSI-stripped summaries), scrubbed around, then
     restored byte-for-byte — so honest negative prose (``"not yet landed"``),
     load-bearing protocol markers (``[landed]`` / ``[branch-resolved]``, which
-    legitimately contain a keyword), and the multi-word admission phrases the
-    downstream sensors read (``"resolved on branch"`` / ``"already resolved"``,
-    #2970) survive intact. The note is protected first, then the markers, then the
+    legitimately contain a keyword), and the multi-word admission phrases
+    (``"already resolved"``, read by a downstream sensor, and the on-branch
+    handoff phrase ``"resolved on branch"``, kept legible, #2970) survive intact. The
+    note is protected first, then the markers, then the
     phrases, so a phrase or marker embedded in an earlier-protected span folds into
     that span's sentinel rather than being protected twice. Pure, no I/O.
     """
@@ -125,9 +124,10 @@ def _scrub_resolution_keywords(
         if marker_str in text and marker_str not in protected:
             protected.append(marker_str)
     # Protect the load-bearing admission phrases (#2970). A downstream sensor
-    # admits a record on a phrase like "resolved on branch" / "already resolved"
-    # that itself carries a resolution keyword, and it reads this scrubbed text —
-    # so the phrase must survive the keyword scrub around it. Protect the text's
+    # admits a record on a phrase like "already resolved" that itself carries a
+    # resolution keyword, and it reads this scrubbed text — so the phrase must
+    # survive the keyword scrub around it ("resolved on branch" is kept legible
+    # as handoff narration, no longer read by a sensor). Protect the text's
     # own casing (the sensors match case-insensitively), longest-first so a shorter
     # phrase that is a substring of a longer one ("already merged" inside
     # "was already merged") is never clipped, and after the note/markers so a
@@ -168,16 +168,6 @@ _RED_UNREAD_NOTE = (
 )
 assert _RESOLUTION_RE.search(_RED_UNREAD_NOTE) is None
 
-#: Directive set when :func:`bind_ci_failing_verdict_to_red_read` fires: the next
-#: self-directed task must open the red gate — run the failing check and edit the
-#: code — rather than re-read merge-truth. Kept under the ``next_task_directive``
-#: 200-char cap (``Consciousness.MAX_DIRECTIVE_CHARS``).
-_OPEN_THE_RED_GATE_DIRECTIVE = (
-    "Open the red gate: run the failing check (pytest/ruff/mypy) on the "
-    "CI_FAILING PR's branch and fix the red with an edit — a failing gate is "
-    "cleared by editing code, not by re-reading merge-truth."
-)
-
 #: Completion-narrating outcomes the red-read bind acts on. A ``failed`` verdict
 #: never narrates completion, so the bind leaves it untouched; a ``success`` is
 #: forced to ``partial`` (a red gate the agent never opened is not throughput),
@@ -206,7 +196,7 @@ def bind_ci_failing_verdict_to_red_read(
     oracle_surfaced_failure: bool = False,
     addressed_red: bool = False,
     protected_note: str | None = None,
-) -> tuple[str, str | None, str, str | None]:
+) -> tuple[str, str | None, str, bool]:
     """Strip a completion verdict on a ``CI_FAILING`` PR that left a surfaced red.
 
     The write-time complement to the edit-first ordering guard (which denies a
@@ -246,16 +236,16 @@ def bind_ci_failing_verdict_to_red_read(
     deliberately excluded from that set, so a costume merge claim is neutralised
     rather than left to over-claim CAUSED), keep the
     outcome ``"partial"``, append :data:`_RED_UNREAD_NOTE` to *key_findings* (the
-    uncapped field — the summary keeps its 500-char cap, so the note lands in the
-    findings the prior-context / known-state sensors read; an absent
-    *key_findings* becomes the note alone), and return
-    :data:`_OPEN_THE_RED_GATE_DIRECTIVE` as the directive.
+    uncapped field — the summary keeps its 500-char cap, so the note lands
+    whole in the persisted task record's findings; an absent
+    *key_findings* becomes the note alone), and return ``True`` as the fired
+    flag.
 
     Each of the three conservative no-op guards (an unset fire signal — no
     surfaced red, or a surfaced red the lap addressed — a non-``CI_FAILING``
     blocker, or an empty command record) — and a non-completion / keyword-free
-    record — returns ``(result_summary, key_findings, outcome, None)`` unchanged.
-    Returns ``(summary, key_findings, outcome, directive_or_None)``. Pure,
+    record — returns ``(result_summary, key_findings, outcome, False)`` unchanged.
+    Returns ``(summary, key_findings, outcome, fired)``. Pure,
     deterministic, zero SDK cost, no I/O.
     """
     narrates_completion = outcome in _RED_READ_COMPLETION_OUTCOMES and bool(
@@ -272,7 +262,7 @@ def bind_ci_failing_verdict_to_red_read(
         and command_record_nonempty
         and fire_signal
     ):
-        return result_summary, key_findings, outcome, None
+        return result_summary, key_findings, outcome, False
     scrubbed_summary = _scrub_resolution_keywords(
         result_summary, protected_note=protected_note,
     )
@@ -292,7 +282,7 @@ def bind_ci_failing_verdict_to_red_read(
         scrubbed_summary,
         noted_findings,
         "partial",
-        _OPEN_THE_RED_GATE_DIRECTIVE,
+        True,
     )
 
 
@@ -334,26 +324,11 @@ def extract_self_committed_shas(text: str) -> set[str]:
     """Return the own committed SHAs cited in *text* (#2848, FM4).
 
     Pure, I/O-free. Matches :data:`_SELF_COMMITTED_SHA_RE` against the
-    lower-cased text, mirroring how rule 14 consumes the shared
-    ``_COMMITTED_SHA_RE`` (``findall(lowered)``) so a capitalised distilled
+    lower-cased text (``findall(lowered)``) so a capitalised distilled
     "Committed as ``<sha>``" still fires. A cue-less hex word (e.g.
     "the build deadbeef was green") is not a citation and yields ``set()``.
     """
     return set(_SELF_COMMITTED_SHA_RE.findall((text or "").lower()))
-
-
-#: Fire-or-close directive set when a ``success`` cites an *own* committed SHA
-#: that git shows is not on ``origin/main``. A commit on a ``maestro/{task,
-#: evolve}/*`` branch is not a landing; the next self-directed task must land it
-#: via a PR or retire the branch/plan. ``{sha}`` is a deterministic
-#: representative unlanded SHA. Kept under the ``next_task_directive`` 200-char
-#: cap (``Consciousness.MAX_DIRECTIVE_CHARS``): ~140 static chars + a ≤40-char
-#: SHA stays below 200.
-_SELF_COMMITTED_FIRE_OR_CLOSE_DIRECTIVE = (
-    "Fire: own commit {sha} is not on origin/main — land it via a PR, or "
-    "retire the branch/plan (mark_plan_obsolete / delete the branch). "
-    "A commit is not a landing."
-)
 
 
 #: Merge-block reason codes that make an open PR a *mergeable-flip* terminal on
