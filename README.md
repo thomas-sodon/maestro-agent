@@ -228,12 +228,12 @@ If this project saves you time, you can support its maintenance:
 
 Want help putting AI review and agents to work on your own code?
 
-- **[AI PR review setup for your repo, $99](https://buy.stripe.com/14AfZabnWgcQg6KfvHebu01)**: I install and tune
-  [answerable-ai-review](https://github.com/thomas-sodon/answerable-ai-review) on your GitHub repository.
-- **[30-minute Claude agent consult, $49](https://buy.stripe.com/4gM3coajS1hW2fU3MZebu02)**: Claude Agent SDK, Claude Code
+- **[AI PR review setup for your repo, from $40](https://www.upwork.com/services/product/development-it-ai-code-review-on-your-github-pull-requests-with-claude-set-up-and-tested-2131489827983511439)**: I add
+  [answerable-ai-review](https://github.com/thomas-sodon/answerable-ai-review) to your GitHub repository and test it on a real pull request.
+- **[30-minute Claude agent consult, $49](https://thomassodon.com/#services)**: Claude Agent SDK, Claude Code
   workflows, or agent design.
 
-Payments are processed by Stripe. After a purchase I email you within one business day.
+Services are paid through Upwork. The support link above goes through Stripe.
 
 ## License
 
