@@ -228,7 +228,7 @@ If this project saves you time, you can support its maintenance:
 
 Want help putting AI review and agents to work on your own code?
 
-- **[AI PR review setup for your repo, from $40](https://www.upwork.com/services/product/development-it-ai-code-review-on-your-github-pull-requests-with-claude-set-up-and-tested-2131489827983511439)**: I add
+- **[AI pull request review, set up on your repo, from $40](https://www.upwork.com/services/product/development-it-ai-code-review-on-your-github-pull-requests-with-claude-set-up-and-tested-2131489827983511439)**: I add
   [answerable-ai-review](https://github.com/thomas-sodon/answerable-ai-review) to your GitHub repository and test it on a real pull request.
 - **[30-minute Claude agent consult, $49](https://thomassodon.com/#services)**: Claude Agent SDK, Claude Code
   workflows, or agent design.
