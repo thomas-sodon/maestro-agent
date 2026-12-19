@@ -26,7 +26,11 @@ import re
 from typing import TYPE_CHECKING, Any, cast
 
 from maestro.escalation_bridge import mark_comment_ids_serviced
-from maestro.evolution_tend import _eligible_bug_comments, _fetch_eligible_overflow_findings
+from maestro.evolution_tend import (
+    _eligible_bug_comments,
+    _fetch_eligible_overflow_findings,
+    _marker_on_own_line,
+)
 from maestro.loop.pr_remediation import _REMEDIATION_DEDUP_PREFIX, read_thread_reply_manifest
 from maestro.pr_remediation_state import Marker
 from maestro.remediation_tracker import (
@@ -213,7 +217,8 @@ def deliver_review_thread_replies(
     the ``pulls/.../comments`` reply endpoint is action-gate-allowed since
     #2819, but the loop stays the sole deliverer). Deliver them here, the
     same shape as the §5-push commit delivery: a deterministic Python
-    ``reply_to_review_comment`` host call. Placed BEFORE the §4d
+    ``reply_to_review_comment`` host call, each with its terminal marker on a
+    line of its own (``_marker_on_own_line``). Placed BEFORE the §4d
     completeness gate so a lap that answered every thread sees its own
     markers and reports ``success`` this same lap (Tend stops re-routing).
     Scoped exactly like §5-push — a deliverable outcome on the PR branch we
@@ -243,7 +248,7 @@ def deliver_review_thread_replies(
     ):
         try:
             agent.evolution.code_host.reply_to_review_comment(
-                remediation_pr_num, comment_id, body,
+                remediation_pr_num, comment_id, _marker_on_own_line(body),
             )
         except Exception:
             logger.warning(

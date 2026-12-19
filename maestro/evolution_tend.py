@@ -167,8 +167,8 @@ class TendPRsResult:
     for PRs carrying unresolved, un-replied review threads GitHub flagged
     ``isOutdated`` (#2893). Same tuple shape as ``bug_comments_routed``;
     ``comments`` is the :func:`_reply_needed_threads`-minus-:func:`_eligible_bug_comments`
-    delta — exactly the outdated + unresolved + un-replied threads that fix
-    routing deliberately drops. Consumed by ``route_feedback`` only under an
+    delta — the outdated + unresolved + un-replied threads that fix routing
+    deliberately drops (all but those the reviewer just confirmed). Consumed by ``route_feedback`` only under an
     active lap-budget standdown, to route one bounded reply-completion lap that
     posts each thread its terminal marker (never re-doing fix work). Reads
     GitHub state only, so — like ``bug_comments_routed`` — this route does NOT
@@ -333,15 +333,63 @@ _ALL_COMMENT_TERMINAL_MARKERS: tuple[str, ...] = (
 # ``answerable.markers`` (an external tool, not a runtime import); kept in sync
 # by ``tests/test_tend_bug_comments.py``.  The reviewer posts the first before
 # unresolving a resolved thread whose defect it still finds, and the second
-# after resolving a thread whose defect it found gone.  Its reply-coverage gate
-# treats a thread whose *last* reply opens with either as unanswered, so a
-# terminal verdict posted before one of them no longer closes the thread.
+# after resolving a thread whose defect it found gone.  The other two answer a
+# dispute it checked against the code: accepted, it resolves the thread;
+# rejected, it leaves the thread open and the dispute stops counting.  Its
+# reply-coverage gate treats an open thread as unanswered until someone answers
+# after any of them, so a terminal verdict posted before one no longer closes
+# the thread.
 _DEFECT_PERSISTS_MARKER = "This finding was previously resolved, but the defect persists"
 _AUTO_RESOLVED_MARKER = "Resolved automatically: this defect is no longer present"
+_DISPUTE_ACCEPTED_MARKER = "Dispute accepted: the current code bears out the reason"
+_DISPUTE_REJECTED_MARKER = "Dispute not accepted: the current code contradicts the reason"
 _REVIEWER_REOPEN_MARKERS: tuple[str, ...] = (
     _DEFECT_PERSISTS_MARKER,
     _AUTO_RESOLVED_MARKER,
+    _DISPUTE_ACCEPTED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
 )
+
+# The reviewer's replies that say it just found the defect in the current code.
+_REVIEWER_CONFIRMS_MARKERS: tuple[str, ...] = (
+    _DEFECT_PERSISTS_MARKER,
+    _DISPUTE_REJECTED_MARKER,
+)
+
+# The terminal marker a reply opens with, past any bold, bullet or check mark,
+# and one separator before the note that follows it.
+_LEADING_MARKER_RE = re.compile(
+    r"[\s*_\u2705\u2714\ufe0f-]*(?P<marker>"
+    + "|".join(
+        re.escape(m) + (r"\d+" if m.endswith("#") else "")
+        for m in _ALL_COMMENT_TERMINAL_MARKERS
+    )
+    + r")[*_]*(?:[ \t]*[.,:;\u2013\u2014-]+(?=\s|$))?[ \t]*",
+)
+
+# A reply that opens with a line saying only that the finding was fixed or
+# tracked.  Only these let the loop resolve a thread whose dispute was rejected.
+_DEALT_WITH_RE = re.compile(
+    r"(?:Fixed automatically|Fixed locally with implementation-plan context\."
+    r"|Tracked in #\d+)[ \t.]*(?:\r?\n|$)",
+)
+
+
+def _marker_on_own_line(reply: str) -> str:
+    """Put a reply's leading terminal marker on a line of its own.
+
+    The reviewer reads that line to its end, so words in the note ("Reverted
+    ...", "Once ...", a question) could make it discount an answer the loop
+    counts, and the thread would never be routed again.  "Note:" keeps the note
+    from being read as an answer itself: "Tracked in #12 for the rest" at the
+    start of a line would stop the reviewer from ever reopening the thread.
+    """
+    match = _LEADING_MARKER_RE.match(reply)
+    if match is None:
+        return reply
+    note, newline, rest = reply[match.end():].partition("\n")
+    note = f"\n\nNote: {note.rstrip()}" if note.strip() else ""
+    return f"{match['marker']}{note}{newline}{rest}"
 
 
 def _replies_since_reopen(reply_bodies: list[str]) -> tuple[list[str], str | None]:
@@ -351,8 +399,9 @@ def _replies_since_reopen(reply_bodies: list[str]) -> tuple[list[str], str | Non
     :data:`_REVIEWER_REOPEN_MARKERS` phrase, and that phrase.  With no such
     reply, every reply comes back and the marker is ``None``.  A terminal
     verdict before a reopen answered a defect the reviewer has since found
-    again (or a resolve someone has since undone), so only the replies after it
-    can close the thread — mirroring the reviewer's ``_is_unreplied_ai_thread``.
+    again (or a resolve someone has since undone, or is a dispute the reviewer
+    rejected), so only the replies after it can close the thread — mirroring the
+    reviewer's ``_unanswered_reason``.
     Matches by prefix, as the reviewer does, so a reply that merely quotes a
     marker is not mistaken for one.
     """
@@ -362,6 +411,20 @@ def _replies_since_reopen(reply_bodies: list[str]) -> tuple[list[str], str | Non
             if body.startswith(marker):
                 return reply_bodies[idx + 1:], marker
     return reply_bodies, None
+
+
+def _reviewer_resolve_undone(reply_bodies: list[str]) -> bool:
+    """Whether the reviewer resolved this open thread and someone unresolved it.
+
+    Told by the reviewer's latest own reply, skipping a rejected dispute: that
+    reply leaves the thread as the one before it did.
+    """
+    for body in reversed(reply_bodies):
+        if body.startswith((_AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER)):
+            return True
+        if body.startswith(_DEFECT_PERSISTS_MARKER):
+            return False
+    return False
 
 
 def _select_review_threads(
@@ -380,7 +443,10 @@ def _select_review_threads(
     the reviewer reopened is routed again.  *include_outdated* is the only axis
     that differs between the two callers: fix routing excludes ``isOutdated``
     threads (the flagged code already changed, so re-routing a fix lap would
-    spin the treadmill), while reply-completion includes them (an outdated
+    spin the treadmill) unless the last reply is the reviewer's, saying the defect
+    is still in the current code (:data:`_REVIEWER_CONFIRMS_MARKERS`): the reviewer
+    reopens the old thread instead of posting a new one, so no other thread
+    carries that finding.  Reply-completion includes them all (an outdated
     thread that never got a terminal reply still needs one so it stops counting
     as outstanding).  Returns ``(comment_id, path, title, comment_type)`` per
     selected thread in thread order — computed at zero SDK cost so the tend
@@ -393,11 +459,18 @@ def _select_review_threads(
             continue
         if node.get("isResolved"):
             continue
-        if node.get("isOutdated") and not include_outdated:
-            continue
         comments = (node.get("comments") or {}).get("nodes") or []
         comments = [c for c in comments if isinstance(c, dict)]
         if not comments:
+            continue
+        reply_bodies, reopen = _replies_since_reopen(
+            [c.get("body") or "" for c in comments[1:]],
+        )
+        if (
+            node.get("isOutdated")
+            and not include_outdated
+            and (reply_bodies or reopen not in _REVIEWER_CONFIRMS_MARKERS)
+        ):
             continue
         root = comments[0]
         body = root.get("body") or ""
@@ -430,9 +503,6 @@ def _select_review_threads(
                     title = body.split("\n")[0][:100].strip()
                     terminal_markers = _ALL_COMMENT_TERMINAL_MARKERS
 
-        reply_bodies, _ = _replies_since_reopen(
-            [c.get("body") or "" for c in comments[1:]],
-        )
         if any(
             marker in reply
             for reply in reply_bodies
@@ -454,7 +524,8 @@ def _eligible_bug_comments(
     Thin wrapper over :func:`_select_review_threads` with
     ``include_outdated=False`` — the fix-routing selector.  Excluding outdated
     threads keeps stale findings (whose anchored code already changed) from
-    re-opening a remediation lap (the treadmill invariant).  See
+    re-opening a remediation lap (the treadmill invariant); one the reviewer just
+    confirmed against the current code is not stale and is kept.  See
     :func:`_select_review_threads` for the full selection contract and the
     ``(comment_id, path, title, comment_type)`` tuple shape.
     """
@@ -499,8 +570,8 @@ def _reply_needed_threads(
 
     Thin wrapper over :func:`_select_review_threads` with
     ``include_outdated=True`` — the reply-completion selector.  Its result minus
-    :func:`_eligible_bug_comments` is exactly the outdated, unresolved,
-    un-replied threads: threads that will never receive a fix lap yet still need
+    :func:`_eligible_bug_comments` is the outdated, unresolved,
+    un-replied threads the reviewer did not just confirm: threads that will never receive a fix lap yet still need
     a terminal reply marker so they stop counting as outstanding (and, under a
     merge-or-close standdown, stop freezing the PR).  Same tuple shape as
     :func:`_select_review_threads`.
@@ -527,8 +598,12 @@ def _resolvable_thread_ids(
       a terminal marker — a marker-less reply means a human joined the
       discussion, so the thread is left untouched.  Only the replies after the
       reviewer's latest reopen reply count (:func:`_replies_since_reopen`), and a
-      thread whose latest reviewer reply is the auto-resolve one is never
-      resolved: someone unresolved it after the reviewer resolved it as fixed.
+      thread someone unresolved after the reviewer resolved it is never resolved
+      (:func:`_reviewer_resolve_undone`).  After a rejected dispute the replies
+      must open with a line saying only that the finding was fixed or tracked
+      (:data:`_DEALT_WITH_RE`):
+      the reviewer takes a resolve by the loop's login for a person overruling
+      it, for good, so another dispute is left to the reviewer or a person.
 
     Requiring a visible non-root reply is a deliberate, single-shot guard, not
     an oversight.  Resolution runs exactly once — right after this lap's reply
@@ -571,18 +646,19 @@ def _resolvable_thread_ids(
         comment_id = root.get("databaseId")
         if not isinstance(comment_id, int) or comment_id not in delivered_ids:
             continue
-        reply_bodies, reopen = _replies_since_reopen(
-            [c.get("body") or "" for c in comments[1:]],
-        )
-        # Someone unresolved a thread the reviewer had resolved as fixed; the
-        # reviewer never resolves it again, and neither does the loop.
-        if reopen == _AUTO_RESOLVED_MARKER:
+        all_replies = [c.get("body") or "" for c in comments[1:]]
+        if _reviewer_resolve_undone(all_replies):
             continue
+        reply_bodies, reopen = _replies_since_reopen(all_replies)
         if not reply_bodies:
             continue
         if not all(
             any(marker in reply for marker in _ALL_COMMENT_TERMINAL_MARKERS)
             for reply in reply_bodies
+        ):
+            continue
+        if reopen == _DISPUTE_REJECTED_MARKER and not all(
+            _DEALT_WITH_RE.match(reply) for reply in reply_bodies
         ):
             continue
         resolvable.append(thread_id)
@@ -2293,7 +2369,8 @@ def _route_bug_comments(
     # Reply-completion delta (#2893): unresolved, un-replied threads GitHub
     # flagged ``isOutdated`` — the reply-needed selection minus the
     # fix-routing selection above. Fix routing (``_eligible_bug_comments``)
-    # excludes outdated threads so stale findings never re-open a lap, but
+    # excludes outdated threads the reviewer did not just confirm, so stale
+    # findings never re-open a lap, but
     # an outdated thread that never received a terminal reply keeps counting
     # as outstanding and, under a merge-or-close standdown, freezes the PR.
     # Pure GraphQL read (no SDK) — one extra pass over the already-fetched

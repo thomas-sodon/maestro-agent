@@ -1265,14 +1265,16 @@ def test_bug_comments_problem_carries_disagreement_and_tracked_issue_paths() -> 
     unprovable defects and the tracked-issue-on-failure path for fixes that
     cannot land (proposal 063, step 2)."""
     from maestro.agent import _format_bug_comments_problem
+    from maestro.evolution_tend import _DISPUTE_REJECTED_MARKER
 
     directive = _format_bug_comments_problem(
         7, [(100, "maestro/agent.py", "Off-by-one", "bug")],
     )
-    # Disagreement reply wording (_DISAGREEMENT_MARKER) so the next reviewer
-    # run escalates an unprovable defect to an issue.
+    # Disagreement reply wording (_DISAGREEMENT_MARKER), whose reason the next
+    # reviewer run judges, and what to do once it has rejected one.
     assert "Could not prove this defect" in directive
-    assert "escalates it to a tracked issue" in directive
+    assert "check against the code" in directive
+    assert _DISPUTE_REJECTED_MARKER in directive
     # Tracked-issue-on-failure path with the "Tracked in #" terminal marker
     # and dedup against existing open issues.
     assert "Tracked in #N" in directive

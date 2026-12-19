@@ -178,10 +178,11 @@ class DirtyWorkingTreeError(VCSError):
 # check for review *opinions*, not a broken build, so a conflicting PR whose
 # only red check is ``review`` must still reach conflict resolution (#2440).
 # The ``replies`` entry names the deterministic reply-coverage gate, which shows
-# red by design whenever a reviewer finding still lacks a reply — the job of
+# red by design whenever a reviewer finding still lacks an answer — the job of
 # that name runs after each push's review in ``code-review.yml`` and again on
 # every reply or review in ``code-review-replies.yml``. The loop answers that
-# red by routing the unreplied threads, never as a CI failure. The
+# red by routing the unanswered threads, never as a CI failure (an outdated
+# thread only if the reviewer just confirmed its defect or the PR is stood down). The
 # ``reply-coverage`` name is kept as forward-cover for status rollups that
 # still carry a legacy ``reply-coverage`` run — PRs whose head predates the
 # two-part workflow, plus the surviving dispatch-only ``reply-coverage.yml``
