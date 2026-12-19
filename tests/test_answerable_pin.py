@@ -67,7 +67,7 @@ def _committed_sources() -> dict[str, str]:
     return {str(path.relative_to(_REPO_ROOT)): path.read_text(encoding="utf-8") for path in paths}
 
 
-_SHA = "a8ddd89a5292db98e1a92f2e02629db00d0d1147"
+_SHA = "00e78d70023397b360059d1ca3ad928cfebc47fb"
 
 
 def _spec(ref: str) -> str:

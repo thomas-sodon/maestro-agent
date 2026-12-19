@@ -153,14 +153,18 @@ Answerable's two-part workflow:
 Both jobs run `answerable --require-comment-replies`, which switches the CLI to
 its check-only mode: `PRReviewer.find_unreplied_comments` audits the PR's current
 comment state and exits `1` if any of the reviewer's own findings — inline review
-threads or thread-less overflow findings — still lack a reply, or a thread's last
-reply is the reviewer's own "defect persists" or "resolved automatically" one.
+threads or thread-less overflow findings — still lack an answer. Any reply used
+to do; since 0.3.0 it has to state one, by someone with write access, after the
+reviewer's own latest reply (see [review-process.md](review-process.md)).
 The audit makes **no Claude call and posts nothing**: each job gets only a
 `pull-requests: read` / `contents: read` `GITHUB_TOKEN` and no Claude token.
 
 For branch protection, require both `review` and `replies`. Maestro's own loop
 reads both as advisory via `ADVISORY_CHECK_NAMES` in `maestro/vcs.py` — it
-answers an unreplied finding by routing the thread, never as a CI failure.
+answers an unanswered finding by routing the thread, never as a CI failure. It
+routes an outdated thread for a fix only if its last reply is the reviewer's,
+saying the defect is still there, and for a reply only on a stood-down PR, so one nobody ever answered can keep `replies` red until the
+reviewer or a person settles it.
 
 The standalone `.github/workflows/reply-coverage.yml` survives as a
 **`workflow_dispatch`-only** workflow for ad-hoc audits of an arbitrary PR (a
