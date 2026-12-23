@@ -220,20 +220,13 @@ answerable --repo owner/repo --pr 42 --dry-run
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report security issues privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
-## Support & hire
+## Support
 
 If this project saves you time, you can support its maintenance:
 
 - **[Support my open-source AI tools](https://buy.stripe.com/6oUaEQ2Rq0dScUyerDebu00)**: pay what you want, from $1.
 
-Want help putting AI review and agents to work on your own code?
-
-- **[AI PR review setup for your repo, from $40](https://www.upwork.com/services/product/development-it-ai-code-review-on-your-github-pull-requests-with-claude-set-up-and-tested-2131489827983511439)**: I add
-  [answerable-ai-review](https://github.com/thomas-sodon/answerable-ai-review) to your GitHub repository and test it on a real pull request.
-- **[30-minute Claude agent consult, $49](https://thomassodon.com/#services)**: Claude Agent SDK, Claude Code
-  workflows, or agent design.
-
-Services are paid through Upwork. The support link above goes through Stripe.
+More about my work: [github.com/thomas-sodon](https://github.com/thomas-sodon).
 
 ## License
 
