@@ -30,6 +30,7 @@ from maestro import audit_checks, audit_checks_phantom, deed_ledger, escalation_
 from maestro.ci_diagnosis import diagnose_ci_failure, render_ci_failure_section
 from maestro.escalation_bridge import UnlandedCureHandoff, deliver_handoff_cfg
 from maestro.evolution_tend import (
+    _DISPUTE_REJECTED_MARKER,
     _OVERFLOW_ACK_SENTINEL,
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
@@ -493,8 +494,11 @@ def _format_bug_comments_problem(
             'context." for that thread, followed by a one-line description of the '
             "fix. If you cannot prove a defect, leave the code unchanged and "
             'record the disagreement reply "Could not prove this defect" for that '
-            "thread, followed by your reasoning, so the next reviewer run "
-            "escalates it to a tracked issue. If a defect is confirmed but you "
+            "thread, followed by your reasoning, which the reviewer may "
+            "check against the code. A thread whose latest reviewer reply opens "
+            f'with "{_DISPUTE_REJECTED_MARKER}" had its dispute checked and '
+            "rejected: read that reply, and dispute again only with evidence it "
+            "missed. If a defect is confirmed but you "
             "cannot land a fix (too large, or otherwise blocked), do not weaken "
             "or fake it: open a deduplicated GitHub issue for it (search the open "
             "issues first and reuse a matching one rather than filing a "
@@ -1819,8 +1823,8 @@ class PrRemediationController:
         # entry is ``(pr_number, pr_title, bug_comments, plan_id, pr_body, pr_url,
         # head_ref)``; ``bug_comments`` (index 2) is the list of
         # ``(comment_id, path, title, comment_type)`` tuples from
-        # ``_eligible_bug_comments``, which already excludes resolved, outdated,
-        # and terminally-answered threads — so every id here is reviewer work the
+        # ``_eligible_bug_comments``, which already excludes resolved, stale
+        # outdated, and terminally-answered threads — so every id here is reviewer work the
         # loop has never answered. Overflow findings (``bug_overflow_routed``) are
         # deliberately out of scope: they key on a string ``fingerprint``, not the
         # int ``databaseId`` the serviced set tracks, so an overflow-only new
@@ -3659,7 +3663,7 @@ class PrRemediationController:
         approval or Tend's push), the work is done and the PR is in Thomas's
         court. The readiness fact is recomputed live each pop, so a reappearing
         blocker re-admits the PR immediately. A reply-completion goal returns
-        ``False`` before observing: readiness counts only non-outdated threads,
+        ``False`` before observing: readiness counts no stale outdated thread,
         so it cannot see the outdated threads a reply lap answers (#4122).
 
         Gated behind ``[loop] observed_ready_standdown_enabled`` (default on):

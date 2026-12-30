@@ -615,6 +615,25 @@ def mem_fs() -> Generator[dict[str, str]]:
             return
         _real_close(fd)
 
+    _real_os_open = _os.open
+    _os_write_flags = (
+        _os.O_WRONLY | _os.O_RDWR | _os.O_CREAT | _os.O_APPEND | _os.O_TRUNC
+    )
+
+    def fake_os_open(file: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        # A read-only open of a real file this fixture doesn't hold falls
+        # through, as ``fake_open`` does for source reads: Starlette 1.11
+        # serves static assets with ``os.open`` + ``os.fstat``, and ``fstat``
+        # on the fake descriptor raises EBADF. Writes and held paths stay fake.
+        path = _os.fspath(file)
+        if (
+            not flags & _os_write_flags
+            and str(path) not in files
+            and _os.path.isfile(path)
+        ):
+            return _real_os_open(file, flags, *args, **kwargs)
+        return _MEM_FS_OPEN_FD
+
     # Drop the cost-tracking module-level TTL cache so a stale snapshot from
     # an earlier test (whose ``mem_fs`` is now torn down) cannot leak into
     # this test's view of the file.  ``mem_fs`` does not move ``mtime``
@@ -631,7 +650,7 @@ def mem_fs() -> Generator[dict[str, str]]:
          patch.object(Path, "unlink", fake_unlink), \
          patch("tempfile.mkstemp", side_effect=fake_mkstemp), \
          patch("os.close", side_effect=fake_close), \
-         patch("os.open", return_value=_MEM_FS_OPEN_FD), \
+         patch("os.open", side_effect=fake_os_open), \
          patch("fcntl.flock"):
         yield files
     _clear_cost_rate_cache()

@@ -47,7 +47,7 @@ dev = [
     # and tests/test_tend_bug_comments.py imports this package to pin those copies
     # to the real producer. Pinned to the same full commit SHA the workflows
     # install, kept equal by tests/test_answerable_pin.py; bump them together.
-    "answerable @ git+https://github.com/thomas-sodon/answerable-ai-review@a8ddd89a5292db98e1a92f2e02629db00d0d1147",
+    "answerable @ git+https://github.com/thomas-sodon/answerable-ai-review@00e78d70023397b360059d1ca3ad928cfebc47fb",
 ]
 browser = [
     "playwright>=1.65.3",

@@ -1775,7 +1775,7 @@ async def test_run_remediation_delivers_recorded_thread_replies(
 
     assert record.task_id == task_id
     assert agent.evolution.code_host.reply_to_review_comment.call_args_list == [
-        call(91, 100, "Fixed locally with implementation-plan context. — patched"),
+        call(91, 100, "Fixed locally with implementation-plan context.\n\nNote: patched"),
         call(91, 200, "Tracked in #5"),
     ]
 
@@ -1963,7 +1963,7 @@ async def test_run_remediation_completeness_clears_after_reply_delivery(
     perpetual "still lack a terminal reply marker" count. The PR is still OPEN,
     so the git-grounded authority records the landing verdict ``partial``
     (proposal 105)."""
-    marker = "Fixed locally with implementation-plan context. — done"
+    marker = "Fixed locally with implementation-plan context.\n\ndone"
 
     agent = make_agent()
     agent.config.enable_session_reuse = False

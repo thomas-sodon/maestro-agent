@@ -30,7 +30,12 @@ reviewer's open threads against the current code: a thread whose defect is gone
 is resolved with a reply opening "Resolved automatically: this defect is no
 longer present", and a resolved thread whose defect persists gets a reply
 opening "This finding was previously resolved, but the defect persists" and is
-unresolved.
+unresolved. Since 0.3.0 the same check judges a dispute ("Could not prove this
+defect", `disputed: <reason>`) against the code: if the reason holds, the thread
+is resolved with a reply opening "Dispute accepted"; if the code contradicts it,
+the thread gets a reply opening "Dispute not accepted" and the dispute stops
+counting; otherwise it stands. This happens when a review runs, not when the
+reply is posted.
 
 ### How Maestro runs it
 
@@ -46,6 +51,12 @@ bump them together. Answerable's built-in defaults (diff and file caps, `gh`
 timeout) are the values Maestro used to set in `maestro.toml`'s retired
 `[review]` table, so no `answerable.toml` is needed.
 
+Since 0.2.0, Answerable doesn't load the checkout's `CLAUDE.md`, Claude Code
+settings, hooks or MCP servers into its sessions, because a pull request could use
+them to steer its own review or run commands in the job that holds the token. The
+reviewer can open `CLAUDE.md` as a file but isn't told to, so don't count on it to
+enforce the invariants there.
+
 ### The wire contract the loop depends on
 
 Maestro never imports Answerable at runtime. The autonomous loop reads the
@@ -54,12 +65,16 @@ the comment icons and bold-title shape, the terminal reply markers, the
 `<!-- answerable:overflow -->` sentinel pair around the overflow block, the
 legacy `**Additional findings**` header, the `of-<hash>` fingerprint scheme and
 title stop-list, the `<!-- answerable:overflow-ack -->` acknowledgement
-sentinel, and the openings of the reviewer's own "defect persists" and
-"resolved automatically" replies. The loop counts a terminal verdict only when
+sentinel, and the openings of the reviewer's own "defect persists", "resolved
+automatically", "dispute accepted" and "dispute not accepted" replies. The loop counts a terminal verdict only when
 it comes after the reviewer's latest such reply
 (`maestro/evolution_tend.py::_replies_since_reopen`), so a thread the reviewer
 reopens is routed again, and it never resolves a thread someone unresolved after
-the reviewer resolved it as fixed. `tests/test_tend_bug_comments.py` imports the pinned `answerable` dev
+the reviewer resolved it. After a rejected dispute it resolves the thread only
+once the finding is fixed or tracked: the reviewer takes a resolve by the loop's
+login for a person overruling it, and then never reopens the thread. It posts
+each terminal marker on a line of its own, because the reviewer reads that line to
+its end and the wording of a note there could make it discount the answer. `tests/test_tend_bug_comments.py` imports the pinned `answerable` dev
 dependency and asserts each copy equals the producer's, so a reviewer bump that
 changes the contract fails the suite instead of silently blinding the loop. Because the
 suite depends on that package, `maestro/gate_environment.py`'s
@@ -85,14 +100,16 @@ posts nothing**.
 
 A finding is "answered" by kind:
 
-- **Inline** — an open, non-outdated thread (both exempt, matching
-  `/process-comments` eligibility) is *unreplied* iff its root comment is an AI
-  finding (the reviewer's icon + bold title) and it carries no reply, or its
-  last reply is the reviewer's own "defect persists" or "resolved automatically"
-  reply — the reviewer's own reply never counts as the answer.
+- **Inline** — an open thread, outdated ones included, is *unreplied* iff its root comment is an AI
+  finding (the reviewer's icon + bold title) and no reply since the reviewer's
+  own latest one states an answer. Since 0.3.0 that takes a line such as
+  `fixed in <commit>`, `disputed: <reason>`, `tracked in #N` or one of the
+  terminal markers, written by someone with write access (both
+  `maestro-ai-agent` and `thomas-sodon` have it).
 - **Overflow** — a thread-less finding listed in the review body is *unreplied*
   iff its `of-<hash>` fingerprint is absent from the `<!-- answerable:overflow-ack -->`
-  acknowledgement roll-up on a line carrying a terminal verdict.
+  acknowledgement roll-up, written by someone with write access, on a line
+  carrying a terminal verdict.
 
 The gate covers the **reviewer's own findings only** — human comments are out of
 scope. It exits `1` if any such finding is still unanswered, `0` otherwise, and
@@ -122,15 +139,16 @@ discipline (`maestro/agent.py::_format_bug_comments_problem`).
 ### Flow
 
 1. Fetch unresolved review threads on the PR
-2. Skip **outdated** threads (the commented code has changed)
+2. Skip **outdated** threads (the commented code has changed), unless the
+   last reply is the reviewer's, saying the defect is still there
 3. Skip non-AI comments — only those matching the reviewer's emoji-prefixed
    format are processed
 4. Skip **terminally processed** findings (already received "Could not prove",
    "Fixed automatically", "Fixed locally", or "Tracked in #").
    The legacy phrase "Could not prove this bug" is still recognized so threads
    closed under the old wording stay closed. A verdict posted before the
-   reviewer's latest "defect persists" or "resolved automatically" reply no
-   longer counts: the reviewer reopened the thread, so it needs a new answer.
+   reviewer's latest own reply ("defect persists", "resolved automatically" or a
+   dispute verdict) no longer counts: the thread needs a new answer.
 5. **Validate**: Try to build a failing test that proves the defect exists.
    If a test cannot practically be written, fall back to static analysis.
    - If validation fails: reply `Could not prove this defect …`, leave the
@@ -151,10 +169,11 @@ discipline (`maestro/agent.py::_format_bug_comments_problem`).
 This applies uniformly across severities.
 
 - **Defect not proven at all**: Reply explaining why, leaving the thread
-  **unresolved**. The next reviewer run interprets that reply as a
-  disagreement signal; if it reproduces the finding, it escalates to an issue
-  (see Stage 1, step 6). If it does not reproduce the finding, the thread is
-  treated as terminally agreed and left alone.
+  **unresolved**. The next reviewer run checks the reason against the code and
+  accepts or rejects it (see Stage 1). In the autonomous path the loop usually
+  resolves the thread right after its first dispute, and the reviewer checks only
+  open threads, so there it reopens the thread if it finds the bug again instead. If it can't tell and finds the bug again,
+  it escalates the finding to an issue.
 - **Defect proven by static analysis**: A fix is attempted normally — there is
   simply no validation test to carry into the fix, so one is written with the
   fix instead. If the fix passes quality gates, it ships and the thread

@@ -25,8 +25,10 @@ import pytest
 from maestro import evolution_tend
 from maestro.evolution_tend import (
     _AI_BUG_COMMENT_RE,
+    _ALL_COMMENT_TERMINAL_MARKERS,
     _BUG_COMMENT_TERMINAL_MARKERS,
     _eligible_bug_comments,
+    _marker_on_own_line,
 )
 from maestro.vcs import VCSError
 from tests.support.merge_truth import merge_oracle
@@ -296,18 +298,176 @@ def test_unresolvable_after_auto_resolve_was_undone() -> None:
     assert _resolvable_thread_ids([thread], {18}) == []
 
 
+_ACCEPTED_REPLY = (
+    "Dispute accepted: the current code bears out the reason, so this thread was resolved."
+)
+_REJECTED_REPLY = (
+    "Dispute not accepted: the current code contradicts the reason, so it no longer answers this finding."
+)
+_DISPUTE = "Could not prove this defect — no repro found."
+_FIXED = "Fixed locally with implementation-plan context.\n\npatched"
+
+
+@pytest.mark.parametrize("reviewer_reply", [_ACCEPTED_REPLY, _REJECTED_REPLY])
+def test_dispute_verdict_reroutes_an_open_thread(reviewer_reply: str) -> None:
+    """A rejected dispute, or an accepted one whose thread someone unresolved,
+    needs a new answer; one posted after the verdict closes the thread again."""
+    thread = _thread(comment_id=30, path="a.py", replies=[_DISPUTE, reviewer_reply])
+    assert _eligible_bug_comments([thread]) == [(30, "a.py", "Off-by-one in loop", "bug")]
+    answered = _thread(comment_id=30, replies=[_DISPUTE, reviewer_reply, _DISPUTE])
+    assert _eligible_bug_comments([answered]) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "resolvable"),
+    [
+        (_FIXED, True),
+        ("Fixed automatically", True),
+        ("Tracked in #12\n\nToo large to fix here.", True),
+        (_DISPUTE, False),
+        ("Could not prove this defect\n\nThe wider cleanup is Tracked in #12.", False),
+        ("Fixed locally with implementation-plan context. Reverted the cache change.", False),
+        ("Confirmed. Fixed locally with implementation-plan context.", False),
+        ("Declined with implementation-plan context. — by design", False),
+    ],
+)
+def test_loop_never_overrules_a_rejected_dispute(answer: str, resolvable: bool) -> None:
+    """The reviewer takes the loop's resolve for a person overruling it."""
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    thread = _thread(comment_id=31, replies=[_DISPUTE, _REJECTED_REPLY, answer])
+    assert _resolvable_thread_ids([thread], {31}) == (["PRRT_31"] if resolvable else [])
+
+
+@pytest.mark.parametrize("resolve_reply", [_ACCEPTED_REPLY, _AUTO_RESOLVED_REPLY])
+def test_undone_reviewer_resolve_outlasts_a_rejected_dispute(resolve_reply: str) -> None:
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    undone = _thread(comment_id=32, replies=[resolve_reply, _FIXED])
+    assert _resolvable_thread_ids([undone], {32}) == []
+    rejected = _thread(comment_id=32, replies=[resolve_reply, _DISPUTE, _REJECTED_REPLY, _FIXED])
+    assert _resolvable_thread_ids([rejected], {32}) == []
+
+
+def test_persists_reopen_supersedes_an_accepted_dispute() -> None:
+    from maestro.evolution_tend import _resolvable_thread_ids
+
+    thread = _thread(comment_id=33, replies=[_ACCEPTED_REPLY, _PERSISTS_REPLY, _FIXED])
+    assert _resolvable_thread_ids([thread], {33}) == ["PRRT_33"]
+
+
+@pytest.mark.parametrize("reviewer_reply", [_PERSISTS_REPLY, _REJECTED_REPLY])
+def test_outdated_thread_the_reviewer_just_confirmed_is_routed(reviewer_reply: str) -> None:
+    """The reviewer reopens the old thread rather than posting a new one, so
+    skipping it as stale would leave a live defect without a fix lap."""
+    live = _thread(comment_id=34, path="a.py", is_outdated=True, replies=[_FIXED, reviewer_reply])
+    assert _eligible_bug_comments([live]) == [(34, "a.py", "Off-by-one in loop", "bug")]
+    for answer in (_FIXED, "Answered with implementation-plan context.", "disputed: it is never None"):
+        answered = _thread(comment_id=34, is_outdated=True, replies=[reviewer_reply, answer])
+        assert _eligible_bug_comments([answered]) == []
+
+
+@pytest.mark.parametrize("reviewer_reply", [_AUTO_RESOLVED_REPLY, _ACCEPTED_REPLY])
+def test_outdated_thread_the_reviewer_closed_stays_out_of_fix_routing(reviewer_reply: str) -> None:
+    thread = _thread(comment_id=35, is_outdated=True, replies=[_DISPUTE, reviewer_reply])
+    assert _eligible_bug_comments([thread]) == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "posted"),
+    [
+        (
+            "Fixed locally with implementation-plan context. Reverted the cache change.",
+            "Fixed locally with implementation-plan context.\n\nNote: Reverted the cache change.",
+        ),
+        (
+            "Could not prove this defect \u2014 can it be None? No.\nSee x.",
+            "Could not prove this defect\n\nNote: can it be None? No.\nSee x.",
+        ),
+        ("Tracked in #12: too large.", "Tracked in #12\n\nNote: too large."),
+        ("Tracked in #12.", "Tracked in #12"),
+        ("**Tracked in #12** \u2014 too large.", "Tracked in #12\n\nNote: too large."),
+        ("\u2705 Fixed automatically", "Fixed automatically"),
+        (
+            "Could not prove this defect: --no-verify is blocked.",
+            "Could not prove this defect\n\nNote: --no-verify is blocked.",
+        ),
+        (
+            "Fixed locally with implementation-plan context. -1 is returned.",
+            "Fixed locally with implementation-plan context.\n\nNote: -1 is returned.",
+        ),
+        ("Fixed automatically\n\nnote", "Fixed automatically\n\nnote"),
+        ("A note without a marker", "A note without a marker"),
+    ],
+)
+def test_marker_moves_to_its_own_line(reply: str, posted: str) -> None:
+    assert _marker_on_own_line(reply) == posted
+
+
+@pytest.mark.parametrize("note", ["Reverted the early return.", "Once reloaded, it clears.", "Is it None? No."])
+@pytest.mark.parametrize(
+    "marker",
+    [*(m for m in _ALL_COMMENT_TERMINAL_MARKERS if not m.endswith("#")), "Tracked in #12"],
+)
+def test_reviewer_counts_every_delivered_marker(marker: str, note: str) -> None:
+    """The reviewer must read each reply the loop posts as the answer the loop
+    takes it for, whatever the note after the marker says."""
+    from answerable.review import _read_reply, _states_change
+
+    from maestro.evolution_tend import _DEALT_WITH_RE
+
+    posted = _marker_on_own_line(f"{marker} {note}")
+    assert _read_reply(posted) == "answers"
+    assert bool(_DEALT_WITH_RE.match(posted)) == _states_change(posted)
+
+
+@pytest.mark.parametrize("note", ["Tracked in #12 for the rest.", "fixed in 1a2b3c4 on main.", "Reopened read-only."])
+def test_note_is_never_read_as_an_answer_itself(note: str) -> None:
+    """Else a partial fix reads as tracked, so the reviewer never reopens the
+    thread, and a dispute reads as a fix, so it is never judged."""
+    from answerable.review import _names_issue, _read_reply, _states_dispute
+
+    fixed = _marker_on_own_line(f"Fixed locally with implementation-plan context. {note}")
+    disputed = _marker_on_own_line(f"Could not prove this defect \u2014 {note}")
+    assert _read_reply(fixed) == _read_reply(disputed) == "answers"
+    assert not _names_issue(fixed)
+    assert not _names_issue(disputed)
+    assert _states_dispute(disputed)
+
+
 def test_reviewer_reply_markers_match_review() -> None:
-    """The loop's copies of the reviewer's reopen/auto-resolve reply openings
-    must equal the producer's, or a reopened thread stays closed to the loop."""
+    """The loop's copies of the reviewer's own reply openings must equal the
+    producer's, and cover all of them, or a thread it reopened, or whose dispute
+    it rejected, stays closed to the loop."""
     from answerable.markers import (
         _AUTO_RESOLVED_MARKER as review_auto_resolved,
     )
     from answerable.markers import (
         _DEFECT_PERSISTS_MARKER as review_persists,
     )
+    from answerable.markers import (
+        _DISPUTE_ACCEPTED_MARKER as review_accepted,
+    )
+    from answerable.markers import (
+        _DISPUTE_REJECTED_MARKER as review_rejected,
+    )
+    from answerable.markers import (
+        _REVIEWER_NOTE_MARKERS as review_notes,
+    )
 
-    from maestro.evolution_tend import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
+    from maestro.evolution_tend import (
+        _AUTO_RESOLVED_MARKER,
+        _DEFECT_PERSISTS_MARKER,
+        _DISPUTE_ACCEPTED_MARKER,
+        _DISPUTE_REJECTED_MARKER,
+        _REVIEWER_REOPEN_MARKERS,
+    )
 
+    assert review_accepted == _DISPUTE_ACCEPTED_MARKER
+    assert review_rejected == _DISPUTE_REJECTED_MARKER
+    assert set(review_notes) == set(_REVIEWER_REOPEN_MARKERS)
+    assert _ACCEPTED_REPLY.startswith(review_accepted)
+    assert _REJECTED_REPLY.startswith(review_rejected)
     assert review_persists == _DEFECT_PERSISTS_MARKER
     assert review_auto_resolved == _AUTO_RESOLVED_MARKER
     assert _PERSISTS_REPLY.startswith(review_persists)
